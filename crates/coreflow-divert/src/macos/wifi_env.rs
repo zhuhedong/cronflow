@@ -1,5 +1,8 @@
+#[cfg(any(unix, test))]
 use std::collections::HashMap;
+#[cfg(unix)]
 use std::net::{Ipv4Addr, Ipv6Addr};
+#[cfg(target_os = "macos")]
 use std::process::Command;
 
 use serde::{Deserialize, Serialize};
@@ -46,6 +49,7 @@ pub struct InterfaceAddressSnapshot {
     pub ipv6: Vec<String>,
 }
 
+#[cfg(any(target_os = "macos", test))]
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum HardwarePortMedium {
     Wifi,
@@ -53,6 +57,7 @@ enum HardwarePortMedium {
     Other,
 }
 
+#[cfg(any(target_os = "macos", test))]
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 struct IpconfigSummary {
     interface_type: Option<String>,
@@ -388,6 +393,7 @@ pub fn detect_network_environment() -> NetworkEnvironment {
     }
 }
 
+#[cfg(unix)]
 fn is_virtual_or_ignored_interface(name: &str) -> bool {
     const IGNORED_PREFIXES: &[&str] = &[
         "lo", "utun", "tun", "tap", "gif", "stf", "awdl", "llw", "anpi", "pktap", "ipsec", "ppp",
@@ -396,6 +402,7 @@ fn is_virtual_or_ignored_interface(name: &str) -> bool {
     IGNORED_PREFIXES.iter().any(|p| name.starts_with(p))
 }
 
+#[cfg(unix)]
 fn is_ipv6_link_local(ip: Ipv6Addr) -> bool {
     (ip.segments()[0] & 0xffc0) == 0xfe80
 }
@@ -472,6 +479,7 @@ fn query_default_physical_interface() -> Option<String> {
     parse_route_default_interface(&text)
 }
 
+#[cfg(any(target_os = "macos", test))]
 fn parse_ipconfig_summary(text: &str) -> IpconfigSummary {
     let mut summary = IpconfigSummary::default();
     for line in text.lines() {
@@ -497,6 +505,7 @@ fn parse_ipconfig_summary(text: &str) -> IpconfigSummary {
     summary
 }
 
+#[cfg(any(target_os = "macos", test))]
 fn parse_networksetup_airport(text: &str) -> Option<String> {
     for line in text.lines() {
         let trimmed = line.trim();
@@ -512,6 +521,7 @@ fn parse_networksetup_airport(text: &str) -> Option<String> {
     None
 }
 
+#[cfg(any(target_os = "macos", test))]
 fn parse_hardware_ports(text: &str) -> HashMap<String, HardwarePortMedium> {
     let mut map = HashMap::new();
     let mut current_port: Option<String> = None;
@@ -546,6 +556,7 @@ fn parse_hardware_ports(text: &str) -> HashMap<String, HardwarePortMedium> {
     map
 }
 
+#[cfg(any(target_os = "macos", test))]
 fn parse_route_default_interface(text: &str) -> Option<String> {
     for line in text.lines() {
         if let Some(rest) = line.trim().strip_prefix("interface:") {

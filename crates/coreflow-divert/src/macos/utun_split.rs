@@ -1,5 +1,6 @@
 use std::collections::HashSet;
 use std::net::{IpAddr, Ipv4Addr, Ipv6Addr, SocketAddr, ToSocketAddrs};
+#[cfg(target_os = "macos")]
 use std::process::Command;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
@@ -291,6 +292,7 @@ fn teardown_routes_list(routes: Vec<InstalledRoute>) {
     let _ = routes;
 }
 
+#[cfg(target_os = "macos")]
 fn record_installed_route(routes: &Mutex<Vec<InstalledRoute>>, route: InstalledRoute) {
     let mut guard = routes.lock();
     if let Some(existing) = guard

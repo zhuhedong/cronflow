@@ -1,7 +1,9 @@
 //! Event-driven macOS host network & power state listener using `SystemConfiguration` (`SCDynamicStore`)
 //! and `IOKit` (`IORegisterForSystemPower`).
 
+#[cfg(target_os = "macos")]
 use std::sync::Arc;
+#[cfg(target_os = "macos")]
 use parking_lot::Mutex;
 
 #[derive(Debug, Clone, PartialEq, Eq)]
