@@ -242,26 +242,13 @@ pub async fn dial_direct_bound_tcp(
     dst: SocketAddr,
     outbound_interface: Option<&str>,
 ) -> Result<TcpStream> {
-    let domain = if dst.is_ipv4() {
-        Domain::IPV4
-    } else {
-        Domain::IPV6
-    };
-    let sock = Socket::new(domain, Type::STREAM, Some(Protocol::TCP))?;
-    sock.set_nonblocking(true)?;
-    bind_socket_to_interface(&sock, dst.is_ipv4(), outbound_interface)?;
-
-    match sock.connect(&dst.into()) {
-        Ok(()) => {}
-        #[cfg(unix)]
-        Err(err) if err.raw_os_error() == Some(libc::EINPROGRESS) => {}
-        Err(err) if err.kind() == std::io::ErrorKind::WouldBlock => {}
-        Err(err) => return Err(DivertError::Io(err)),
-    }
-
-    let std_stream: std::net::TcpStream = sock.into();
-    let stream = TcpStream::from_std(std_stream)?;
-    tokio::time::timeout(std::time::Duration::from_secs(10), stream.writable())
+    #[cfg(not(unix))]
+    {
+        let _ = outbound_interface;
+        let stream = tokio::time::timeout(
+            std::time::Duration::from_secs(10),
+            TcpStream::connect(dst),
+        )
         .await
         .map_err(|_| {
             DivertError::Io(std::io::Error::new(
@@ -269,11 +256,44 @@ pub async fn dial_direct_bound_tcp(
                 "直连 TCP 握手超时",
             ))
         })??;
-    if let Some(err) = stream.take_error()? {
-        return Err(DivertError::Io(err));
+        let _ = stream.set_nodelay(true);
+        Ok(stream)
     }
-    let _ = stream.set_nodelay(true);
-    Ok(stream)
+
+    #[cfg(unix)]
+    {
+        let domain = if dst.is_ipv4() {
+            Domain::IPV4
+        } else {
+            Domain::IPV6
+        };
+        let sock = Socket::new(domain, Type::STREAM, Some(Protocol::TCP))?;
+        sock.set_nonblocking(true)?;
+        bind_socket_to_interface(&sock, dst.is_ipv4(), outbound_interface)?;
+
+        match sock.connect(&dst.into()) {
+            Ok(()) => {}
+            Err(err) if err.raw_os_error() == Some(libc::EINPROGRESS) => {}
+            Err(err) if err.kind() == std::io::ErrorKind::WouldBlock => {}
+            Err(err) => return Err(DivertError::Io(err)),
+        }
+
+        let std_stream: std::net::TcpStream = sock.into();
+        let stream = TcpStream::from_std(std_stream)?;
+        tokio::time::timeout(std::time::Duration::from_secs(10), stream.writable())
+            .await
+            .map_err(|_| {
+                DivertError::Io(std::io::Error::new(
+                    std::io::ErrorKind::TimedOut,
+                    "直连 TCP 握手超时",
+                ))
+            })??;
+        if let Some(err) = stream.take_error()? {
+            return Err(DivertError::Io(err));
+        }
+        let _ = stream.set_nodelay(true);
+        Ok(stream)
+    }
 }
 
 /// Opens a direct outbound UDP socket bound to a specific physical network interface.

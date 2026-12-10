@@ -514,7 +514,8 @@ async fn test_smoltcp_no_deadlock_under_tiny_channels_and_rst_on_upstream_refusa
         .unwrap();
 
     let mut saw_closed = false;
-    let deadline = StdInstant::now() + Duration::from_secs(2);
+    // Windows Winsock retries loopback SYN for ~2.0s before returning WSAECONNREFUSED.
+    let deadline = StdInstant::now() + Duration::from_secs(6);
     while StdInstant::now() < deadline {
         let now = SmolInstant::from_millis(epoch.elapsed().as_millis() as i64);
         client_iface.poll(now, &mut client_dev, &mut client_sockets);
