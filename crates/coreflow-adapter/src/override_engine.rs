@@ -642,10 +642,10 @@ fn eval_js_expression(source: &str) -> Result<String> {
 
         let mut stdout = String::new();
         let mut stderr = String::new();
-        if let Some(mut out_pipe) = child.stdout.take() {
+        if let Some(out_pipe) = child.stdout.take() {
             let _ = out_pipe.take(8 * 1024 * 1024).read_to_string(&mut stdout);
         }
-        if let Some(mut err_pipe) = child.stderr.take() {
+        if let Some(err_pipe) = child.stderr.take() {
             let _ = err_pipe.take(64 * 1024).read_to_string(&mut stderr);
         }
 
