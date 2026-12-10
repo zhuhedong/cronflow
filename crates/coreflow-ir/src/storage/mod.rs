@@ -1,0 +1,1848 @@
+use std::collections::HashMap;
+use std::fs;
+use std::path::{Path, PathBuf};
+use std::sync::OnceLock;
+
+use chrono::{DateTime, Utc};
+use parking_lot::Mutex;
+use regex::Regex;
+use rusqlite::{Connection, OptionalExtension, params};
+use uuid::Uuid;
+
+use crate::{
+    AppRule, ChainId, CoreBinary, GroupId, IrError, NodeId, NodeSecretPayload, OnDemandRule,
+    ProxyChain, ProxyGroup, Result, RuleId, RuleProvider, RuntimeConfig, SecretVault,
+    StandaloneNode, SubId, SubscriptionProfile, TrafficRule, TrafficRuleId, UnifiedIrBundle,
+};
+
+pub struct CoreFlowStore {
+    conn: Mutex<Connection>,
+    vault: SecretVault,
+    db_path: PathBuf,
+}
+
+const CURRENT_SCHEMA_VERSION: u32 = 3;
+const MAX_LATENCY_HISTORY_ROWS: i64 = 5_000;
+
+fn harden_unix_mode(path: &Path, mode: u32) {
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        if path.exists() {
+            let _ = fs::set_permissions(path, fs::Permissions::from_mode(mode));
+        }
+    }
+    #[cfg(not(unix))]
+    let _ = (path, mode);
+}
+
+impl CoreFlowStore {
+    pub fn default_data_dir() -> PathBuf {
+        dirs::data_dir()
+            .unwrap_or_else(|| PathBuf::from("."))
+            .join("CoreFlow")
+    }
+
+    pub fn open_default() -> Result<Self> {
+        let dir = Self::default_data_dir();
+        fs::create_dir_all(&dir)
+            .map_err(|e| IrError::Storage(format!("创建数据目录失败: {e}")))?;
+        harden_unix_mode(&dir, 0o700);
+        let vault = SecretVault::open_default(&dir)?;
+        Self::open_with_vault(dir.join("coreflow.db"), vault)
+    }
+
+    pub fn open_with_vault(db_path: impl Into<PathBuf>, vault: SecretVault) -> Result<Self> {
+        let db_path = db_path.into();
+        if let Some(parent) = db_path.parent() {
+            fs::create_dir_all(parent)
+                .map_err(|e| IrError::Storage(format!("创建数据库目录失败: {e}")))?;
+            harden_unix_mode(parent, 0o700);
+        }
+        let conn = Connection::open(&db_path)
+            .map_err(|e| IrError::Storage(format!("打开 SQLite 数据库失败: {e}")))?;
+        conn.execute_batch(
+            "PRAGMA busy_timeout = 5000;
+             PRAGMA journal_mode = WAL;
+             PRAGMA synchronous = NORMAL;
+             PRAGMA foreign_keys = ON;",
+        )
+        .map_err(|e| IrError::Storage(format!("配置 SQLite WAL 失败: {e}")))?;
+        harden_unix_mode(&db_path, 0o600);
+        if let Some(name) = db_path.file_name().and_then(|s| s.to_str()) {
+            harden_unix_mode(&db_path.with_file_name(format!("{name}-wal")), 0o600);
+            harden_unix_mode(&db_path.with_file_name(format!("{name}-shm")), 0o600);
+        }
+
+        let store = Self {
+            conn: Mutex::new(conn),
+            vault,
+            db_path,
+        };
+        store.migrate()?;
+        Ok(store)
+    }
+
+    pub fn db_path(&self) -> &Path {
+        &self.db_path
+    }
+
+    fn migrate(&self) -> Result<()> {
+        let mut conn = self.conn.lock();
+        let tx = conn
+            .transaction()
+            .map_err(|e| IrError::Storage(format!("开启迁移事务失败: {e}")))?;
+
+        tx.execute_batch(
+            "CREATE TABLE IF NOT EXISTS schema_meta (
+                key TEXT PRIMARY KEY,
+                value TEXT NOT NULL
+            );",
+        )
+        .map_err(|e| IrError::Storage(format!("初始化 schema_meta 失败: {e}")))?;
+
+        let existing_ver: Option<u32> = tx
+            .query_row(
+                "SELECT value FROM schema_meta WHERE key = 'version'",
+                [],
+                |row| row.get::<_, String>(0),
+            )
+            .optional()
+            .map_err(|e| IrError::Storage(format!("读取数据库版本失败: {e}")))?
+            .and_then(|v| v.trim().parse::<u32>().ok());
+
+        if let Some(ver) = existing_ver
+            && ver > CURRENT_SCHEMA_VERSION
+        {
+            return Err(IrError::Storage(format!(
+                "数据库架构版本 v{ver} 高于当前程序支持的版本 v{CURRENT_SCHEMA_VERSION}，请升级 CoreFlow"
+            )));
+        }
+
+        tx.execute_batch(
+            "CREATE TABLE IF NOT EXISTS nodes (
+                id TEXT PRIMARY KEY,
+                name TEXT NOT NULL,
+                grp TEXT NOT NULL,
+                protocol TEXT NOT NULL,
+                public_json TEXT NOT NULL,
+                secret_blob BLOB NOT NULL,
+                created_at TEXT NOT NULL,
+                updated_at TEXT NOT NULL
+            );
+            CREATE TABLE IF NOT EXISTS proxy_chains (
+                id TEXT PRIMARY KEY,
+                name TEXT NOT NULL,
+                chain_json TEXT NOT NULL,
+                created_at TEXT NOT NULL,
+                updated_at TEXT NOT NULL
+            );
+            CREATE TABLE IF NOT EXISTS app_rules (
+                id TEXT PRIMARY KEY,
+                priority INTEGER NOT NULL,
+                enabled INTEGER NOT NULL,
+                rule_json TEXT NOT NULL,
+                created_at TEXT NOT NULL,
+                updated_at TEXT NOT NULL
+            );
+            CREATE TABLE IF NOT EXISTS core_binaries (
+                id TEXT PRIMARY KEY,
+                kind TEXT NOT NULL,
+                version TEXT NOT NULL,
+                binary_json TEXT NOT NULL,
+                is_active INTEGER NOT NULL
+            );
+            CREATE TABLE IF NOT EXISTS runtime_settings (
+                key TEXT PRIMARY KEY,
+                value_json TEXT NOT NULL,
+                updated_at TEXT NOT NULL
+            );
+            CREATE TABLE IF NOT EXISTS latency_history (
+                id INTEGER PRIMARY KEY AUTOINCREMENT,
+                node_id TEXT NOT NULL,
+                tcping_ms INTEGER,
+                http204_ms INTEGER,
+                checked_at TEXT NOT NULL
+            );
+            CREATE INDEX IF NOT EXISTS idx_latency_history_node_time
+                ON latency_history (node_id, checked_at DESC);
+            CREATE TABLE IF NOT EXISTS secret_kv (
+                key TEXT PRIMARY KEY,
+                secret_blob BLOB NOT NULL,
+                updated_at TEXT NOT NULL
+            );
+            CREATE TABLE IF NOT EXISTS subscriptions (
+                id TEXT PRIMARY KEY,
+                name TEXT NOT NULL,
+                enabled INTEGER NOT NULL,
+                sub_json TEXT NOT NULL,
+                updated_at TEXT NOT NULL
+            );
+            CREATE TABLE IF NOT EXISTS proxy_groups (
+                id TEXT PRIMARY KEY,
+                name TEXT NOT NULL,
+                group_json TEXT NOT NULL,
+                updated_at TEXT NOT NULL
+            );
+            CREATE TABLE IF NOT EXISTS traffic_rules (
+                id TEXT PRIMARY KEY,
+                priority INTEGER NOT NULL,
+                enabled INTEGER NOT NULL,
+                rule_json TEXT NOT NULL,
+                updated_at TEXT NOT NULL
+            );
+            CREATE TABLE IF NOT EXISTS rule_providers (
+                name TEXT PRIMARY KEY,
+                enabled INTEGER NOT NULL,
+                provider_json TEXT NOT NULL,
+                updated_at TEXT NOT NULL
+            );
+            CREATE TABLE IF NOT EXISTS on_demand_rules (
+                id TEXT PRIMARY KEY,
+                name TEXT NOT NULL,
+                enabled INTEGER NOT NULL,
+                rule_json TEXT NOT NULL,
+                updated_at TEXT NOT NULL
+            );",
+        )
+        .map_err(|e| IrError::Storage(format!("执行数据库迁移失败: {e}")))?;
+
+        tx.execute(
+            "INSERT OR REPLACE INTO schema_meta (key, value) VALUES ('version', ?1)",
+            params![CURRENT_SCHEMA_VERSION.to_string()],
+        )
+        .map_err(|e| IrError::Storage(format!("更新数据库版本号失败: {e}")))?;
+
+        tx.commit()
+            .map_err(|e| IrError::Storage(format!("提交数据库迁移事务失败: {e}")))?;
+        Ok(())
+    }
+
+    // ---- Nodes ----
+
+    pub fn upsert_node(&self, node: &StandaloneNode) -> Result<()> {
+        let (scrubbed, secrets) = node.split_for_storage();
+        let public_json =
+            serde_json::to_string(&scrubbed).map_err(|e| IrError::Serialization(e.to_string()))?;
+        let aad = format!("node:{}:v1", node.id);
+        let secret_blob = self.vault.encrypt_json(&aad, &secrets)?;
+
+        let conn = self.conn.lock();
+        conn.execute(
+            "INSERT INTO nodes (id, name, grp, protocol, public_json, secret_blob, created_at, updated_at)
+             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8)
+             ON CONFLICT(id) DO UPDATE SET
+                name = excluded.name,
+                grp = excluded.grp,
+                protocol = excluded.protocol,
+                public_json = excluded.public_json,
+                secret_blob = excluded.secret_blob,
+                updated_at = excluded.updated_at",
+            params![
+                node.id.to_string(),
+                node.name,
+                node.group,
+                node.protocol_kind().short_badge(),
+                public_json,
+                secret_blob,
+                node.created_at.to_rfc3339(),
+                Utc::now().to_rfc3339(),
+            ],
+        )
+        .map_err(|e| IrError::Storage(format!("保存节点失败: {e}")))?;
+        Ok(())
+    }
+
+    pub fn list_nodes(&self) -> Result<Vec<StandaloneNode>> {
+        let conn = self.conn.lock();
+        let mut stmt = conn
+            .prepare("SELECT id, public_json, secret_blob FROM nodes ORDER BY created_at ASC")
+            .map_err(|e| IrError::Storage(e.to_string()))?;
+        let rows = stmt
+            .query_map([], |row| {
+                let id: String = row.get(0)?;
+                let public_json: String = row.get(1)?;
+                let secret_blob: Vec<u8> = row.get(2)?;
+                Ok((id, public_json, secret_blob))
+            })
+            .map_err(|e| IrError::Storage(e.to_string()))?;
+
+        let mut nodes = Vec::new();
+        for row in rows {
+            let (id, public_json, secret_blob) =
+                row.map_err(|e| IrError::Storage(e.to_string()))?;
+            let mut node: StandaloneNode = serde_json::from_str(&public_json)
+                .map_err(|e| IrError::Serialization(e.to_string()))?;
+            let aad = format!("node:{id}:v1");
+            let secrets: NodeSecretPayload = self.vault.decrypt_json(&aad, &secret_blob)?;
+            node.rehydrate_secrets(secrets);
+            nodes.push(node);
+        }
+        Ok(nodes)
+    }
+
+    pub fn delete_node(&self, node_id: NodeId) -> Result<()> {
+        let mut conn = self.conn.lock();
+        let tx = conn
+            .transaction()
+            .map_err(|e| IrError::Storage(format!("开启删除节点事务失败: {e}")))?;
+        let chains = Self::read_chains_with_conn(&tx)?;
+        if let Some(used) = chains.iter().find(|c| c.hops.contains(&node_id)) {
+            return Err(IrError::InvalidChain(format!(
+                "节点正被链式代理「{}」引用，请先调整或删除对应链路",
+                used.name
+            )));
+        }
+        tx.execute("DELETE FROM nodes WHERE id = ?1", params![node_id.to_string()])
+            .map_err(|e| IrError::Storage(e.to_string()))?;
+        tx.execute(
+            "DELETE FROM latency_history WHERE node_id = ?1",
+            params![node_id.to_string()],
+        )
+        .map_err(|e| IrError::Storage(e.to_string()))?;
+        tx.commit()
+            .map_err(|e| IrError::Storage(format!("提交删除节点事务失败: {e}")))?;
+        Ok(())
+    }
+
+    pub fn upsert_nodes_batch(&self, nodes: &[StandaloneNode]) -> Result<()> {
+        if nodes.is_empty() {
+            return Ok(());
+        }
+        let now = Utc::now().to_rfc3339();
+        let mut prepared = Vec::with_capacity(nodes.len());
+        for node in nodes {
+            let (scrubbed, secrets) = node.split_for_storage();
+            let public_json = serde_json::to_string(&scrubbed)
+                .map_err(|e| IrError::Serialization(e.to_string()))?;
+            let aad = format!("node:{}:v1", node.id);
+            let secret_blob = self.vault.encrypt_json(&aad, &secrets)?;
+            prepared.push((node, public_json, secret_blob));
+        }
+
+        let mut conn = self.conn.lock();
+        let tx = conn
+            .transaction()
+            .map_err(|e| IrError::Storage(format!("开启节点批量事务失败: {e}")))?;
+        {
+            let mut stmt = tx
+                .prepare_cached(
+                    "INSERT INTO nodes (id, name, grp, protocol, public_json, secret_blob, created_at, updated_at)
+                     VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8)
+                     ON CONFLICT(id) DO UPDATE SET
+                        name = excluded.name,
+                        grp = excluded.grp,
+                        protocol = excluded.protocol,
+                        public_json = excluded.public_json,
+                        secret_blob = excluded.secret_blob,
+                        updated_at = excluded.updated_at",
+                )
+                .map_err(|e| IrError::Storage(e.to_string()))?;
+            for (node, public_json, secret_blob) in prepared {
+                stmt.execute(params![
+                    node.id.to_string(),
+                    node.name,
+                    node.group,
+                    node.protocol_kind().short_badge(),
+                    public_json,
+                    secret_blob,
+                    node.created_at.to_rfc3339(),
+                    &now,
+                ])
+                .map_err(|e| IrError::Storage(format!("批量保存节点失败: {e}")))?;
+            }
+        }
+        tx.commit()
+            .map_err(|e| IrError::Storage(format!("提交节点批量事务失败: {e}")))?;
+        Ok(())
+    }
+
+    pub fn delete_nodes_batch(&self, node_ids: &[NodeId]) -> Result<()> {
+        if node_ids.is_empty() {
+            return Ok(());
+        }
+        let mut conn = self.conn.lock();
+        let tx = conn
+            .transaction()
+            .map_err(|e| IrError::Storage(format!("开启节点批量删除事务失败: {e}")))?;
+        let chains = Self::read_chains_with_conn(&tx)?;
+        let chain_hops: std::collections::HashSet<NodeId> =
+            chains.iter().flat_map(|c| c.hops.iter().copied()).collect();
+        {
+            let mut stmt = tx
+                .prepare_cached("DELETE FROM nodes WHERE id = ?1")
+                .map_err(|e| IrError::Storage(e.to_string()))?;
+            let mut hist_stmt = tx
+                .prepare_cached("DELETE FROM latency_history WHERE node_id = ?1")
+                .map_err(|e| IrError::Storage(e.to_string()))?;
+            for nid in node_ids {
+                if !chain_hops.contains(nid) {
+                    let id_str = nid.to_string();
+                    stmt.execute(params![&id_str])
+                        .map_err(|e| IrError::Storage(e.to_string()))?;
+                    hist_stmt
+                        .execute(params![&id_str])
+                        .map_err(|e| IrError::Storage(e.to_string()))?;
+                }
+            }
+        }
+        tx.commit()
+            .map_err(|e| IrError::Storage(format!("提交节点批量删除事务失败: {e}")))?;
+        Ok(())
+    }
+
+    /// Updates `public_json` probe cache and appends `latency_history` rows in a single SQLite
+    /// transaction without re-encrypting unchanged node secrets.
+    pub fn record_probe_results_batch(
+        &self,
+        updates: &[(&StandaloneNode, DateTime<Utc>)],
+    ) -> Result<()> {
+        if updates.is_empty() {
+            return Ok(());
+        }
+        let now = Utc::now().to_rfc3339();
+        let mut serialized = Vec::with_capacity(updates.len());
+        for (node, checked_at) in updates {
+            let (scrubbed, _) = node.split_for_storage();
+            let public_json = serde_json::to_string(&scrubbed)
+                .map_err(|e| IrError::Serialization(e.to_string()))?;
+            serialized.push((*node, public_json, checked_at.to_rfc3339()));
+        }
+
+        let mut conn = self.conn.lock();
+        let tx = conn
+            .transaction()
+            .map_err(|e| IrError::Storage(format!("开启测速回写事务失败: {e}")))?;
+        {
+            let mut upd_stmt = tx
+                .prepare_cached("UPDATE nodes SET public_json = ?1, updated_at = ?2 WHERE id = ?3")
+                .map_err(|e| IrError::Storage(e.to_string()))?;
+            let mut hist_stmt = tx
+                .prepare_cached(
+                    "INSERT INTO latency_history (node_id, tcping_ms, http204_ms, checked_at)
+                     VALUES (?1, ?2, ?3, ?4)",
+                )
+                .map_err(|e| IrError::Storage(e.to_string()))?;
+
+            for (node, public_json, checked_str) in serialized {
+                let id_str = node.id.to_string();
+                upd_stmt
+                    .execute(params![public_json, &now, &id_str])
+                    .map_err(|e| IrError::Storage(e.to_string()))?;
+                hist_stmt
+                    .execute(params![
+                        &id_str,
+                        node.probe_cache.tcping_ms.map(i64::from),
+                        node.probe_cache.http204_ms.map(i64::from),
+                        checked_str,
+                    ])
+                    .map_err(|e| IrError::Storage(e.to_string()))?;
+            }
+            tx.execute(
+                "DELETE FROM latency_history WHERE id NOT IN (
+                    SELECT id FROM latency_history ORDER BY id DESC LIMIT ?1
+                 )",
+                params![MAX_LATENCY_HISTORY_ROWS],
+            )
+            .map_err(|e| IrError::Storage(e.to_string()))?;
+        }
+        tx.commit()
+            .map_err(|e| IrError::Storage(format!("提交测速回写事务失败: {e}")))?;
+        Ok(())
+    }
+
+    // ---- Chains ----
+
+    fn read_nodes_with_conn(&self, conn: &Connection) -> Result<Vec<StandaloneNode>> {
+        let mut stmt = conn
+            .prepare("SELECT id, public_json, secret_blob FROM nodes ORDER BY created_at ASC")
+            .map_err(|e| IrError::Storage(e.to_string()))?;
+        let rows = stmt
+            .query_map([], |row| {
+                let id: String = row.get(0)?;
+                let public_json: String = row.get(1)?;
+                let secret_blob: Vec<u8> = row.get(2)?;
+                Ok((id, public_json, secret_blob))
+            })
+            .map_err(|e| IrError::Storage(e.to_string()))?;
+
+        let mut nodes = Vec::new();
+        for row in rows {
+            let (id, public_json, secret_blob) =
+                row.map_err(|e| IrError::Storage(e.to_string()))?;
+            let mut node: StandaloneNode = serde_json::from_str(&public_json)
+                .map_err(|e| IrError::Serialization(e.to_string()))?;
+            let aad = format!("node:{id}:v1");
+            let secrets: NodeSecretPayload = self.vault.decrypt_json(&aad, &secret_blob)?;
+            node.rehydrate_secrets(secrets);
+            nodes.push(node);
+        }
+        Ok(nodes)
+    }
+
+    fn read_chains_with_conn(conn: &Connection) -> Result<Vec<ProxyChain>> {
+        let mut stmt = conn
+            .prepare("SELECT chain_json FROM proxy_chains ORDER BY created_at ASC")
+            .map_err(|e| IrError::Storage(e.to_string()))?;
+        let rows = stmt
+            .query_map([], |row| row.get::<_, String>(0))
+            .map_err(|e| IrError::Storage(e.to_string()))?;
+        let mut chains = Vec::new();
+        for row in rows {
+            let json = row.map_err(|e| IrError::Storage(e.to_string()))?;
+            let chain: ProxyChain =
+                serde_json::from_str(&json).map_err(|e| IrError::Serialization(e.to_string()))?;
+            chains.push(chain);
+        }
+        Ok(chains)
+    }
+
+    pub fn upsert_chain(&self, chain: &ProxyChain) -> Result<()> {
+        let json =
+            serde_json::to_string(chain).map_err(|e| IrError::Serialization(e.to_string()))?;
+        let mut conn = self.conn.lock();
+        let tx = conn
+            .transaction()
+            .map_err(|e| IrError::Storage(format!("开启链式代理事务失败: {e}")))?;
+        let nodes: HashMap<NodeId, StandaloneNode> = self
+            .read_nodes_with_conn(&tx)?
+            .into_iter()
+            .map(|n| (n.id, n))
+            .collect();
+        chain.validate(&nodes)?;
+        tx.execute(
+            "INSERT INTO proxy_chains (id, name, chain_json, created_at, updated_at)
+             VALUES (?1, ?2, ?3, ?4, ?5)
+             ON CONFLICT(id) DO UPDATE SET
+                name = excluded.name,
+                chain_json = excluded.chain_json,
+                updated_at = excluded.updated_at",
+            params![
+                chain.id.to_string(),
+                chain.name,
+                json,
+                chain.created_at.to_rfc3339(),
+                Utc::now().to_rfc3339(),
+            ],
+        )
+        .map_err(|e| IrError::Storage(format!("保存链式代理失败: {e}")))?;
+        tx.commit()
+            .map_err(|e| IrError::Storage(format!("提交链式代理事务失败: {e}")))?;
+        Ok(())
+    }
+
+    pub fn list_chains(&self) -> Result<Vec<ProxyChain>> {
+        let conn = self.conn.lock();
+        let mut stmt = conn
+            .prepare("SELECT chain_json FROM proxy_chains ORDER BY created_at ASC")
+            .map_err(|e| IrError::Storage(e.to_string()))?;
+        let rows = stmt
+            .query_map([], |row| row.get::<_, String>(0))
+            .map_err(|e| IrError::Storage(e.to_string()))?;
+
+        let mut chains = Vec::new();
+        for row in rows {
+            let json = row.map_err(|e| IrError::Storage(e.to_string()))?;
+            let chain: ProxyChain =
+                serde_json::from_str(&json).map_err(|e| IrError::Serialization(e.to_string()))?;
+            chains.push(chain);
+        }
+        Ok(chains)
+    }
+
+    pub fn delete_chain(&self, chain_id: ChainId) -> Result<()> {
+        let conn = self.conn.lock();
+        conn.execute(
+            "DELETE FROM proxy_chains WHERE id = ?1",
+            params![chain_id.to_string()],
+        )
+        .map_err(|e| IrError::Storage(e.to_string()))?;
+        Ok(())
+    }
+
+    // ---- App Rules ----
+
+    pub fn upsert_app_rule(&self, rule: &AppRule) -> Result<()> {
+        let json = serde_json::to_string(rule).map_err(|e| IrError::Serialization(e.to_string()))?;
+        let conn = self.conn.lock();
+        conn.execute(
+            "INSERT INTO app_rules (id, priority, enabled, rule_json, created_at, updated_at)
+             VALUES (?1, ?2, ?3, ?4, ?5, ?6)
+             ON CONFLICT(id) DO UPDATE SET
+                priority = excluded.priority,
+                enabled = excluded.enabled,
+                rule_json = excluded.rule_json,
+                updated_at = excluded.updated_at",
+            params![
+                rule.id.to_string(),
+                rule.priority,
+                i32::from(rule.enabled),
+                json,
+                rule.created_at.to_rfc3339(),
+                Utc::now().to_rfc3339(),
+            ],
+        )
+        .map_err(|e| IrError::Storage(format!("保存应用分流规则失败: {e}")))?;
+        Ok(())
+    }
+
+    pub fn list_app_rules(&self) -> Result<Vec<AppRule>> {
+        let conn = self.conn.lock();
+        let mut stmt = conn
+            .prepare("SELECT rule_json FROM app_rules ORDER BY priority ASC, created_at ASC")
+            .map_err(|e| IrError::Storage(e.to_string()))?;
+        let rows = stmt
+            .query_map([], |row| row.get::<_, String>(0))
+            .map_err(|e| IrError::Storage(e.to_string()))?;
+
+        let mut rules = Vec::new();
+        for row in rows {
+            let json = row.map_err(|e| IrError::Storage(e.to_string()))?;
+            let rule: AppRule =
+                serde_json::from_str(&json).map_err(|e| IrError::Serialization(e.to_string()))?;
+            rules.push(rule);
+        }
+        Ok(rules)
+    }
+
+    pub fn delete_app_rule(&self, rule_id: RuleId) -> Result<()> {
+        let conn = self.conn.lock();
+        conn.execute(
+            "DELETE FROM app_rules WHERE id = ?1",
+            params![rule_id.to_string()],
+        )
+        .map_err(|e| IrError::Storage(e.to_string()))?;
+        Ok(())
+    }
+
+    // ---- Core Binaries ----
+
+    pub fn upsert_core_binary(&self, binary: &CoreBinary) -> Result<()> {
+        let json = serde_json::to_string(binary).map_err(|e| IrError::Serialization(e.to_string()))?;
+        let conn = self.conn.lock();
+        conn.execute(
+            "INSERT INTO core_binaries (id, kind, version, binary_json, is_active)
+             VALUES (?1, ?2, ?3, ?4, ?5)
+             ON CONFLICT(id) DO UPDATE SET
+                version = excluded.version,
+                binary_json = excluded.binary_json,
+                is_active = excluded.is_active",
+            params![
+                binary.id.to_string(),
+                binary.kind.binary_name(),
+                binary.version,
+                json,
+                i32::from(binary.is_active),
+            ],
+        )
+        .map_err(|e| IrError::Storage(e.to_string()))?;
+        Ok(())
+    }
+
+    pub fn list_core_binaries(&self) -> Result<Vec<CoreBinary>> {
+        let conn = self.conn.lock();
+        let mut stmt = conn
+            .prepare("SELECT binary_json FROM core_binaries ORDER BY kind ASC, version DESC")
+            .map_err(|e| IrError::Storage(e.to_string()))?;
+        let rows = stmt
+            .query_map([], |row| row.get::<_, String>(0))
+            .map_err(|e| IrError::Storage(e.to_string()))?;
+        let mut out = Vec::new();
+        for row in rows {
+            let json = row.map_err(|e| IrError::Storage(e.to_string()))?;
+            out.push(
+                serde_json::from_str(&json).map_err(|e| IrError::Serialization(e.to_string()))?,
+            );
+        }
+        Ok(out)
+    }
+
+    pub fn delete_core_binary(&self, id: Uuid) -> Result<()> {
+        let conn = self.conn.lock();
+        conn.execute("DELETE FROM core_binaries WHERE id = ?1", params![id.to_string()])
+            .map_err(|e| IrError::Storage(e.to_string()))?;
+        Ok(())
+    }
+
+    // ---- Subscriptions ----
+
+    pub fn upsert_subscription(&self, sub: &SubscriptionProfile) -> Result<()> {
+        let mut scrubbed = sub.clone();
+        let url_secret = std::mem::take(&mut scrubbed.url);
+        let json =
+            serde_json::to_string(&scrubbed).map_err(|e| IrError::Serialization(e.to_string()))?;
+        let secret_key = format!("sub_url:{}", sub.id);
+        let url_blob = if url_secret.is_empty() {
+            None
+        } else {
+            let aad = format!("sub:url:{}:v1", sub.id);
+            Some(self.vault.encrypt_json(&aad, &url_secret)?)
+        };
+        let now = Utc::now().to_rfc3339();
+
+        let mut conn = self.conn.lock();
+        let tx = conn
+            .transaction()
+            .map_err(|e| IrError::Storage(format!("开启订阅保存事务失败: {e}")))?;
+        tx.execute(
+            "INSERT INTO subscriptions (id, name, enabled, sub_json, updated_at)
+             VALUES (?1, ?2, ?3, ?4, ?5)
+             ON CONFLICT(id) DO UPDATE SET
+                name = excluded.name,
+                enabled = excluded.enabled,
+                sub_json = excluded.sub_json,
+                updated_at = excluded.updated_at",
+            params![sub.id.to_string(), sub.name, i32::from(sub.enabled), json, &now],
+        )
+        .map_err(|e| IrError::Storage(format!("保存机场订阅失败: {e}")))?;
+        if let Some(blob) = url_blob {
+            tx.execute(
+                "INSERT INTO secret_kv (key, secret_blob, updated_at)
+                 VALUES (?1, ?2, ?3)
+                 ON CONFLICT(key) DO UPDATE SET
+                    secret_blob = excluded.secret_blob,
+                    updated_at = excluded.updated_at",
+                params![secret_key, blob, &now],
+            )
+            .map_err(|e| IrError::Storage(format!("保存订阅加密地址失败: {e}")))?;
+        } else {
+            tx.execute("DELETE FROM secret_kv WHERE key = ?1", params![secret_key])
+                .map_err(|e| IrError::Storage(e.to_string()))?;
+        }
+        tx.commit()
+            .map_err(|e| IrError::Storage(format!("提交订阅保存事务失败: {e}")))?;
+        Ok(())
+    }
+
+    fn read_subscriptions_with_conn(&self, conn: &Connection) -> Result<Vec<SubscriptionProfile>> {
+        let mut stmt = conn
+            .prepare("SELECT sub_json FROM subscriptions ORDER BY rowid ASC")
+            .map_err(|e| IrError::Storage(e.to_string()))?;
+        let rows = stmt
+            .query_map([], |row| row.get::<_, String>(0))
+            .map_err(|e| IrError::Storage(e.to_string()))?;
+        let mut out = Vec::new();
+        for row in rows {
+            let json = row.map_err(|e| IrError::Storage(e.to_string()))?;
+            let mut sub: SubscriptionProfile =
+                serde_json::from_str(&json).map_err(|e| IrError::Serialization(e.to_string()))?;
+            let secret_key = format!("sub_url:{}", sub.id);
+            let secret_blob: Option<Vec<u8>> = conn
+                .query_row(
+                    "SELECT secret_blob FROM secret_kv WHERE key = ?1",
+                    params![secret_key],
+                    |row| row.get(0),
+                )
+                .optional()
+                .map_err(|e| IrError::Storage(e.to_string()))?;
+            if let Some(blob) = secret_blob {
+                let aad = format!("sub:url:{}:v1", sub.id);
+                sub.url = self.vault.decrypt_json(&aad, &blob)?;
+            }
+            out.push(sub);
+        }
+        Ok(out)
+    }
+
+    pub fn list_subscriptions(&self) -> Result<Vec<SubscriptionProfile>> {
+        let conn = self.conn.lock();
+        self.read_subscriptions_with_conn(&conn)
+    }
+
+    pub fn delete_subscription(&self, sub_id: SubId) -> Result<()> {
+        let mut conn = self.conn.lock();
+        let tx = conn
+            .transaction()
+            .map_err(|e| IrError::Storage(format!("开启订阅删除事务失败: {e}")))?;
+        tx.execute(
+            "DELETE FROM subscriptions WHERE id = ?1",
+            params![sub_id.to_string()],
+        )
+        .map_err(|e| IrError::Storage(e.to_string()))?;
+        tx.execute(
+            "DELETE FROM secret_kv WHERE key = ?1",
+            params![format!("sub_url:{sub_id}")],
+        )
+        .map_err(|e| IrError::Storage(e.to_string()))?;
+        tx.commit()
+            .map_err(|e| IrError::Storage(format!("提交订阅删除事务失败: {e}")))?;
+        Ok(())
+    }
+
+    // ---- Proxy Groups ----
+
+    fn read_proxy_groups_with_conn(conn: &Connection) -> Result<Vec<ProxyGroup>> {
+        let mut stmt = conn
+            .prepare("SELECT group_json FROM proxy_groups ORDER BY rowid ASC")
+            .map_err(|e| IrError::Storage(e.to_string()))?;
+        let rows = stmt
+            .query_map([], |row| row.get::<_, String>(0))
+            .map_err(|e| IrError::Storage(e.to_string()))?;
+        let mut out = Vec::new();
+        for row in rows {
+            let json = row.map_err(|e| IrError::Storage(e.to_string()))?;
+            out.push(
+                serde_json::from_str(&json).map_err(|e| IrError::Serialization(e.to_string()))?,
+            );
+        }
+        Ok(out)
+    }
+
+    pub fn upsert_proxy_group(&self, group: &ProxyGroup) -> Result<()> {
+        let json =
+            serde_json::to_string(group).map_err(|e| IrError::Serialization(e.to_string()))?;
+        let mut conn = self.conn.lock();
+        let tx = conn
+            .transaction()
+            .map_err(|e| IrError::Storage(format!("开启策略组事务失败: {e}")))?;
+        let mut merged = Self::read_proxy_groups_with_conn(&tx)?;
+        merged.retain(|g| g.id != group.id);
+        merged.push(group.clone());
+        ProxyGroup::validate_dag(&merged)?;
+        tx.execute(
+            "INSERT INTO proxy_groups (id, name, group_json, updated_at)
+             VALUES (?1, ?2, ?3, ?4)
+             ON CONFLICT(id) DO UPDATE SET
+                name = excluded.name,
+                group_json = excluded.group_json,
+                updated_at = excluded.updated_at",
+            params![
+                group.id.to_string(),
+                group.name,
+                json,
+                Utc::now().to_rfc3339(),
+            ],
+        )
+        .map_err(|e| IrError::Storage(format!("保存策略组失败: {e}")))?;
+        tx.commit()
+            .map_err(|e| IrError::Storage(format!("提交策略组事务失败: {e}")))?;
+        Ok(())
+    }
+
+    pub fn list_proxy_groups(&self) -> Result<Vec<ProxyGroup>> {
+        let conn = self.conn.lock();
+        Self::read_proxy_groups_with_conn(&conn)
+    }
+
+    pub fn delete_proxy_group(&self, group_id: GroupId) -> Result<()> {
+        let conn = self.conn.lock();
+        conn.execute(
+            "DELETE FROM proxy_groups WHERE id = ?1",
+            params![group_id.to_string()],
+        )
+        .map_err(|e| IrError::Storage(e.to_string()))?;
+        Ok(())
+    }
+
+    pub fn upsert_proxy_groups_batch(&self, groups: &[ProxyGroup]) -> Result<()> {
+        if groups.is_empty() {
+            return Ok(());
+        }
+        let now = Utc::now().to_rfc3339();
+        let mut prepared = Vec::with_capacity(groups.len());
+        for group in groups {
+            let json = serde_json::to_string(group)
+                .map_err(|e| IrError::Serialization(e.to_string()))?;
+            prepared.push((group, json));
+        }
+        let mut conn = self.conn.lock();
+        let tx = conn
+            .transaction()
+            .map_err(|e| IrError::Storage(format!("开启策略组批量事务失败: {e}")))?;
+        let incoming_ids: std::collections::HashSet<GroupId> =
+            groups.iter().map(|g| g.id).collect();
+        let mut merged = Self::read_proxy_groups_with_conn(&tx)?;
+        merged.retain(|g| !incoming_ids.contains(&g.id));
+        merged.extend(groups.iter().cloned());
+        ProxyGroup::validate_dag(&merged)?;
+        {
+            let mut stmt = tx
+                .prepare_cached(
+                    "INSERT INTO proxy_groups (id, name, group_json, updated_at)
+                     VALUES (?1, ?2, ?3, ?4)
+                     ON CONFLICT(id) DO UPDATE SET
+                        name = excluded.name,
+                        group_json = excluded.group_json,
+                        updated_at = excluded.updated_at",
+                )
+                .map_err(|e| IrError::Storage(e.to_string()))?;
+            for (group, json) in prepared {
+                stmt.execute(params![group.id.to_string(), group.name, json, &now])
+                    .map_err(|e| IrError::Storage(format!("批量保存策略组失败: {e}")))?;
+            }
+        }
+        tx.commit()
+            .map_err(|e| IrError::Storage(format!("提交策略组批量事务失败: {e}")))?;
+        Ok(())
+    }
+
+    pub fn delete_proxy_groups_batch(&self, group_ids: &[GroupId]) -> Result<()> {
+        if group_ids.is_empty() {
+            return Ok(());
+        }
+        let mut conn = self.conn.lock();
+        let tx = conn
+            .transaction()
+            .map_err(|e| IrError::Storage(format!("开启策略组批量删除事务失败: {e}")))?;
+        {
+            let mut stmt = tx
+                .prepare_cached("DELETE FROM proxy_groups WHERE id = ?1")
+                .map_err(|e| IrError::Storage(e.to_string()))?;
+            for gid in group_ids {
+                stmt.execute(params![gid.to_string()])
+                    .map_err(|e| IrError::Storage(e.to_string()))?;
+            }
+        }
+        tx.commit()
+            .map_err(|e| IrError::Storage(format!("提交策略组批量删除事务失败: {e}")))?;
+        Ok(())
+    }
+
+    // ---- Traffic & Geo Rules ----
+
+    pub fn upsert_traffic_rule(&self, rule: &TrafficRule) -> Result<()> {
+        let json =
+            serde_json::to_string(rule).map_err(|e| IrError::Serialization(e.to_string()))?;
+        let conn = self.conn.lock();
+        conn.execute(
+            "INSERT INTO traffic_rules (id, priority, enabled, rule_json, updated_at)
+             VALUES (?1, ?2, ?3, ?4, ?5)
+             ON CONFLICT(id) DO UPDATE SET
+                priority = excluded.priority,
+                enabled = excluded.enabled,
+                rule_json = excluded.rule_json,
+                updated_at = excluded.updated_at",
+            params![
+                rule.id.to_string(),
+                rule.priority,
+                i32::from(rule.enabled),
+                json,
+                Utc::now().to_rfc3339(),
+            ],
+        )
+        .map_err(|e| IrError::Storage(format!("保存流量规则失败: {e}")))?;
+        Ok(())
+    }
+
+    pub fn list_traffic_rules(&self) -> Result<Vec<TrafficRule>> {
+        let conn = self.conn.lock();
+        let mut stmt = conn
+            .prepare("SELECT rule_json FROM traffic_rules ORDER BY priority ASC, rowid ASC")
+            .map_err(|e| IrError::Storage(e.to_string()))?;
+        let rows = stmt
+            .query_map([], |row| row.get::<_, String>(0))
+            .map_err(|e| IrError::Storage(e.to_string()))?;
+        let mut out = Vec::new();
+        for row in rows {
+            let json = row.map_err(|e| IrError::Storage(e.to_string()))?;
+            out.push(
+                serde_json::from_str(&json).map_err(|e| IrError::Serialization(e.to_string()))?,
+            );
+        }
+        Ok(out)
+    }
+
+    pub fn delete_traffic_rule(&self, rule_id: TrafficRuleId) -> Result<()> {
+        let conn = self.conn.lock();
+        conn.execute(
+            "DELETE FROM traffic_rules WHERE id = ?1",
+            params![rule_id.to_string()],
+        )
+        .map_err(|e| IrError::Storage(e.to_string()))?;
+        Ok(())
+    }
+
+    pub fn upsert_traffic_rules_batch(&self, rules: &[TrafficRule]) -> Result<()> {
+        if rules.is_empty() {
+            return Ok(());
+        }
+        let now = Utc::now().to_rfc3339();
+        let mut prepared = Vec::with_capacity(rules.len());
+        for rule in rules {
+            let json = serde_json::to_string(rule)
+                .map_err(|e| IrError::Serialization(e.to_string()))?;
+            prepared.push((rule, json));
+        }
+        let mut conn = self.conn.lock();
+        let tx = conn
+            .transaction()
+            .map_err(|e| IrError::Storage(format!("开启流量规则批量事务失败: {e}")))?;
+        {
+            let mut stmt = tx
+                .prepare_cached(
+                    "INSERT INTO traffic_rules (id, priority, enabled, rule_json, updated_at)
+                     VALUES (?1, ?2, ?3, ?4, ?5)
+                     ON CONFLICT(id) DO UPDATE SET
+                        priority = excluded.priority,
+                        enabled = excluded.enabled,
+                        rule_json = excluded.rule_json,
+                        updated_at = excluded.updated_at",
+                )
+                .map_err(|e| IrError::Storage(e.to_string()))?;
+            for (rule, json) in prepared {
+                stmt.execute(params![
+                    rule.id.to_string(),
+                    rule.priority,
+                    i32::from(rule.enabled),
+                    json,
+                    &now,
+                ])
+                .map_err(|e| IrError::Storage(format!("批量保存流量规则失败: {e}")))?;
+            }
+        }
+        tx.commit()
+            .map_err(|e| IrError::Storage(format!("提交流量规则批量事务失败: {e}")))?;
+        Ok(())
+    }
+
+    pub fn delete_traffic_rules_batch(&self, rule_ids: &[TrafficRuleId]) -> Result<()> {
+        if rule_ids.is_empty() {
+            return Ok(());
+        }
+        let mut conn = self.conn.lock();
+        let tx = conn
+            .transaction()
+            .map_err(|e| IrError::Storage(format!("开启流量规则批量删除事务失败: {e}")))?;
+        {
+            let mut stmt = tx
+                .prepare_cached("DELETE FROM traffic_rules WHERE id = ?1")
+                .map_err(|e| IrError::Storage(e.to_string()))?;
+            for rid in rule_ids {
+                stmt.execute(params![rid.to_string()])
+                    .map_err(|e| IrError::Storage(e.to_string()))?;
+            }
+        }
+        tx.commit()
+            .map_err(|e| IrError::Storage(format!("提交流量规则批量删除事务失败: {e}")))?;
+        Ok(())
+    }
+
+    // ---- Rule Providers ----
+
+    pub fn upsert_rule_provider(&self, provider: &RuleProvider) -> Result<()> {
+        let json =
+            serde_json::to_string(provider).map_err(|e| IrError::Serialization(e.to_string()))?;
+        let conn = self.conn.lock();
+        conn.execute(
+            "INSERT INTO rule_providers (name, enabled, provider_json, updated_at)
+             VALUES (?1, ?2, ?3, ?4)
+             ON CONFLICT(name) DO UPDATE SET
+                enabled = excluded.enabled,
+                provider_json = excluded.provider_json,
+                updated_at = excluded.updated_at",
+            params![
+                provider.name,
+                i32::from(provider.enabled),
+                json,
+                Utc::now().to_rfc3339(),
+            ],
+        )
+        .map_err(|e| IrError::Storage(format!("保存规则提供者失败: {e}")))?;
+        Ok(())
+    }
+
+    pub fn list_rule_providers(&self) -> Result<Vec<RuleProvider>> {
+        let conn = self.conn.lock();
+        let mut stmt = conn
+            .prepare("SELECT provider_json FROM rule_providers ORDER BY rowid ASC")
+            .map_err(|e| IrError::Storage(e.to_string()))?;
+        let rows = stmt
+            .query_map([], |row| row.get::<_, String>(0))
+            .map_err(|e| IrError::Storage(e.to_string()))?;
+        let mut out = Vec::new();
+        for row in rows {
+            let json = row.map_err(|e| IrError::Storage(e.to_string()))?;
+            out.push(
+                serde_json::from_str(&json).map_err(|e| IrError::Serialization(e.to_string()))?,
+            );
+        }
+        Ok(out)
+    }
+
+    pub fn delete_rule_provider(&self, name: &str) -> Result<()> {
+        let conn = self.conn.lock();
+        conn.execute("DELETE FROM rule_providers WHERE name = ?1", params![name])
+            .map_err(|e| IrError::Storage(e.to_string()))?;
+        Ok(())
+    }
+
+    pub fn upsert_rule_providers_batch(&self, providers: &[RuleProvider]) -> Result<()> {
+        if providers.is_empty() {
+            return Ok(());
+        }
+        let now = Utc::now().to_rfc3339();
+        let mut prepared = Vec::with_capacity(providers.len());
+        for provider in providers {
+            let json = serde_json::to_string(provider)
+                .map_err(|e| IrError::Serialization(e.to_string()))?;
+            prepared.push((provider, json));
+        }
+        let mut conn = self.conn.lock();
+        let tx = conn
+            .transaction()
+            .map_err(|e| IrError::Storage(format!("开启规则集批量事务失败: {e}")))?;
+        {
+            let mut stmt = tx
+                .prepare_cached(
+                    "INSERT INTO rule_providers (name, enabled, provider_json, updated_at)
+                     VALUES (?1, ?2, ?3, ?4)
+                     ON CONFLICT(name) DO UPDATE SET
+                        enabled = excluded.enabled,
+                        provider_json = excluded.provider_json,
+                        updated_at = excluded.updated_at",
+                )
+                .map_err(|e| IrError::Storage(e.to_string()))?;
+            for (provider, json) in prepared {
+                stmt.execute(params![
+                    provider.name,
+                    i32::from(provider.enabled),
+                    json,
+                    &now,
+                ])
+                .map_err(|e| IrError::Storage(format!("批量保存规则集失败: {e}")))?;
+            }
+        }
+        tx.commit()
+            .map_err(|e| IrError::Storage(format!("提交规则集批量事务失败: {e}")))?;
+        Ok(())
+    }
+
+    pub fn delete_rule_providers_batch(&self, names: &[String]) -> Result<()> {
+        if names.is_empty() {
+            return Ok(());
+        }
+        let mut conn = self.conn.lock();
+        let tx = conn
+            .transaction()
+            .map_err(|e| IrError::Storage(format!("开启规则集批量删除事务失败: {e}")))?;
+        {
+            let mut stmt = tx
+                .prepare_cached("DELETE FROM rule_providers WHERE name = ?1")
+                .map_err(|e| IrError::Storage(e.to_string()))?;
+            for name in names {
+                stmt.execute(params![name])
+                    .map_err(|e| IrError::Storage(e.to_string()))?;
+            }
+        }
+        tx.commit()
+            .map_err(|e| IrError::Storage(format!("提交规则集批量删除事务失败: {e}")))?;
+        Ok(())
+    }
+
+    // ---- On-Demand Rules ----
+
+    pub fn upsert_on_demand_rule(&self, rule: &OnDemandRule) -> Result<()> {
+        let json =
+            serde_json::to_string(rule).map_err(|e| IrError::Serialization(e.to_string()))?;
+        let conn = self.conn.lock();
+        conn.execute(
+            "INSERT INTO on_demand_rules (id, name, enabled, rule_json, updated_at)
+             VALUES (?1, ?2, ?3, ?4, ?5)
+             ON CONFLICT(id) DO UPDATE SET
+                name = excluded.name,
+                enabled = excluded.enabled,
+                rule_json = excluded.rule_json,
+                updated_at = excluded.updated_at",
+            params![
+                rule.id.to_string(),
+                rule.name,
+                i32::from(rule.enabled),
+                json,
+                Utc::now().to_rfc3339(),
+            ],
+        )
+        .map_err(|e| IrError::Storage(format!("保存按需规则失败: {e}")))?;
+        Ok(())
+    }
+
+    pub fn list_on_demand_rules(&self) -> Result<Vec<OnDemandRule>> {
+        let conn = self.conn.lock();
+        let mut stmt = conn
+            .prepare("SELECT rule_json FROM on_demand_rules ORDER BY rowid ASC")
+            .map_err(|e| IrError::Storage(e.to_string()))?;
+        let rows = stmt
+            .query_map([], |row| row.get::<_, String>(0))
+            .map_err(|e| IrError::Storage(e.to_string()))?;
+        let mut out = Vec::new();
+        for row in rows {
+            let json = row.map_err(|e| IrError::Storage(e.to_string()))?;
+            out.push(
+                serde_json::from_str(&json).map_err(|e| IrError::Serialization(e.to_string()))?,
+            );
+        }
+        Ok(out)
+    }
+
+    pub fn delete_on_demand_rule(&self, rule_id: Uuid) -> Result<()> {
+        let conn = self.conn.lock();
+        conn.execute(
+            "DELETE FROM on_demand_rules WHERE id = ?1",
+            params![rule_id.to_string()],
+        )
+        .map_err(|e| IrError::Storage(e.to_string()))?;
+        Ok(())
+    }
+
+    // ---- Runtime Config & Snapshot ----
+
+    fn write_runtime_config_with_conn(
+        &self,
+        conn: &Connection,
+        cfg: &RuntimeConfig,
+        now: &str,
+    ) -> Result<()> {
+        let mut scrubbed = cfg.clone();
+        let webdav_pw = std::mem::take(&mut scrubbed.webdav.password);
+        let webdav_url_has_creds = scrubbed.webdav.url.contains('@');
+        let webdav_url_secret = if webdav_url_has_creds {
+            Some(std::mem::take(&mut scrubbed.webdav.url))
+        } else {
+            None
+        };
+        let json =
+            serde_json::to_string(&scrubbed).map_err(|e| IrError::Serialization(e.to_string()))?;
+
+        conn.execute(
+            "INSERT INTO runtime_settings (key, value_json, updated_at)
+             VALUES ('runtime_config', ?1, ?2)
+             ON CONFLICT(key) DO UPDATE SET
+                value_json = excluded.value_json,
+                updated_at = excluded.updated_at",
+            params![json, now],
+        )
+        .map_err(|e| IrError::Storage(e.to_string()))?;
+
+        if webdav_pw.is_empty() {
+            conn.execute("DELETE FROM secret_kv WHERE key = 'webdav_password'", [])
+                .map_err(|e| IrError::Storage(e.to_string()))?;
+        } else {
+            let blob = self
+                .vault
+                .encrypt_json("runtime:webdav_password:v1", &webdav_pw)?;
+            conn.execute(
+                "INSERT INTO secret_kv (key, secret_blob, updated_at)
+                 VALUES ('webdav_password', ?1, ?2)
+                 ON CONFLICT(key) DO UPDATE SET
+                    secret_blob = excluded.secret_blob,
+                    updated_at = excluded.updated_at",
+                params![blob, now],
+            )
+            .map_err(|e| IrError::Storage(e.to_string()))?;
+        }
+
+        if let Some(url_secret) = webdav_url_secret {
+            let blob = self
+                .vault
+                .encrypt_json("runtime:webdav_url:v1", &url_secret)?;
+            conn.execute(
+                "INSERT INTO secret_kv (key, secret_blob, updated_at)
+                 VALUES ('webdav_url', ?1, ?2)
+                 ON CONFLICT(key) DO UPDATE SET
+                    secret_blob = excluded.secret_blob,
+                    updated_at = excluded.updated_at",
+                params![blob, now],
+            )
+            .map_err(|e| IrError::Storage(e.to_string()))?;
+        } else {
+            conn.execute("DELETE FROM secret_kv WHERE key = 'webdav_url'", [])
+                .map_err(|e| IrError::Storage(e.to_string()))?;
+        }
+        Ok(())
+    }
+
+    pub fn save_runtime_config(&self, cfg: &RuntimeConfig) -> Result<()> {
+        let now = Utc::now().to_rfc3339();
+        let mut conn = self.conn.lock();
+        let tx = conn
+            .transaction()
+            .map_err(|e| IrError::Storage(format!("开启运行配置事务失败: {e}")))?;
+        self.write_runtime_config_with_conn(&tx, cfg, &now)?;
+        tx.commit()
+            .map_err(|e| IrError::Storage(format!("提交运行配置事务失败: {e}")))?;
+        Ok(())
+    }
+
+    fn read_runtime_config_with_conn(&self, conn: &Connection) -> Result<RuntimeConfig> {
+        let val: Option<String> = conn
+            .query_row(
+                "SELECT value_json FROM runtime_settings WHERE key = 'runtime_config'",
+                [],
+                |row| row.get(0),
+            )
+            .optional()
+            .map_err(|e| IrError::Storage(e.to_string()))?;
+        let mut cfg = match val {
+            Some(json) => serde_json::from_str::<RuntimeConfig>(&json)
+                .map_err(|e| IrError::Serialization(e.to_string()))?,
+            None => RuntimeConfig::default(),
+        };
+
+        let secret_blob: Option<Vec<u8>> = conn
+            .query_row(
+                "SELECT secret_blob FROM secret_kv WHERE key = 'webdav_password'",
+                [],
+                |row| row.get(0),
+            )
+            .optional()
+            .map_err(|e| IrError::Storage(e.to_string()))?;
+        if let Some(blob) = secret_blob {
+            let pw: String = self.vault.decrypt_json("runtime:webdav_password:v1", &blob)?;
+            cfg.webdav.password = pw;
+        }
+        let url_blob: Option<Vec<u8>> = conn
+            .query_row(
+                "SELECT secret_blob FROM secret_kv WHERE key = 'webdav_url'",
+                [],
+                |row| row.get(0),
+            )
+            .optional()
+            .map_err(|e| IrError::Storage(e.to_string()))?;
+        if let Some(blob) = url_blob {
+            let u: String = self.vault.decrypt_json("runtime:webdav_url:v1", &blob)?;
+            cfg.webdav.url = u;
+        }
+        Ok(cfg)
+    }
+
+    pub fn load_runtime_config(&self) -> Result<RuntimeConfig> {
+        let conn = self.conn.lock();
+        self.read_runtime_config_with_conn(&conn)
+    }
+
+    pub fn record_latency(
+        &self,
+        node_id: NodeId,
+        tcping_ms: Option<u32>,
+        http204_ms: Option<u32>,
+        checked_at: DateTime<Utc>,
+    ) -> Result<()> {
+        let mut conn = self.conn.lock();
+        let tx = conn
+            .transaction()
+            .map_err(|e| IrError::Storage(e.to_string()))?;
+        tx.execute(
+            "INSERT INTO latency_history (node_id, tcping_ms, http204_ms, checked_at)
+             VALUES (?1, ?2, ?3, ?4)",
+            params![
+                node_id.to_string(),
+                tcping_ms.map(i64::from),
+                http204_ms.map(i64::from),
+                checked_at.to_rfc3339()
+            ],
+        )
+        .map_err(|e| IrError::Storage(e.to_string()))?;
+        tx.execute(
+            "DELETE FROM latency_history WHERE id NOT IN (
+                SELECT id FROM latency_history ORDER BY id DESC LIMIT ?1
+             )",
+            params![MAX_LATENCY_HISTORY_ROWS],
+        )
+        .map_err(|e| IrError::Storage(e.to_string()))?;
+        tx.commit().map_err(|e| IrError::Storage(e.to_string()))?;
+        Ok(())
+    }
+
+    pub fn load_bundle(&self) -> Result<UnifiedIrBundle> {
+        let mut conn = self.conn.lock();
+        let tx = conn
+            .transaction()
+            .map_err(|e| IrError::Storage(format!("开启快照读取事务失败: {e}")))?;
+
+        let nodes = self.read_nodes_with_conn(&tx)?;
+        let chains = Self::read_chains_with_conn(&tx)?;
+
+        let app_rules = {
+            let mut stmt = tx
+                .prepare("SELECT rule_json FROM app_rules ORDER BY priority ASC, created_at ASC")
+                .map_err(|e| IrError::Storage(e.to_string()))?;
+            let rows = stmt
+                .query_map([], |row| row.get::<_, String>(0))
+                .map_err(|e| IrError::Storage(e.to_string()))?;
+            let mut out = Vec::new();
+            for row in rows {
+                let json = row.map_err(|e| IrError::Storage(e.to_string()))?;
+                out.push(
+                    serde_json::from_str(&json).map_err(|e| IrError::Serialization(e.to_string()))?,
+                );
+            }
+            out
+        };
+
+        let runtime = self.read_runtime_config_with_conn(&tx)?;
+        let subscriptions = self.read_subscriptions_with_conn(&tx)?;
+        let proxy_groups = Self::read_proxy_groups_with_conn(&tx)?;
+
+        let traffic_rules = {
+            let mut stmt = tx
+                .prepare("SELECT rule_json FROM traffic_rules ORDER BY priority ASC, rowid ASC")
+                .map_err(|e| IrError::Storage(e.to_string()))?;
+            let rows = stmt
+                .query_map([], |row| row.get::<_, String>(0))
+                .map_err(|e| IrError::Storage(e.to_string()))?;
+            let mut out = Vec::new();
+            for row in rows {
+                let json = row.map_err(|e| IrError::Storage(e.to_string()))?;
+                out.push(
+                    serde_json::from_str(&json).map_err(|e| IrError::Serialization(e.to_string()))?,
+                );
+            }
+            out
+        };
+
+        let rule_providers = {
+            let mut stmt = tx
+                .prepare("SELECT provider_json FROM rule_providers ORDER BY rowid ASC")
+                .map_err(|e| IrError::Storage(e.to_string()))?;
+            let rows = stmt
+                .query_map([], |row| row.get::<_, String>(0))
+                .map_err(|e| IrError::Storage(e.to_string()))?;
+            let mut out = Vec::new();
+            for row in rows {
+                let json = row.map_err(|e| IrError::Storage(e.to_string()))?;
+                out.push(
+                    serde_json::from_str(&json).map_err(|e| IrError::Serialization(e.to_string()))?,
+                );
+            }
+            out
+        };
+
+        let on_demand_rules = {
+            let mut stmt = tx
+                .prepare("SELECT rule_json FROM on_demand_rules ORDER BY rowid ASC")
+                .map_err(|e| IrError::Storage(e.to_string()))?;
+            let rows = stmt
+                .query_map([], |row| row.get::<_, String>(0))
+                .map_err(|e| IrError::Storage(e.to_string()))?;
+            let mut out = Vec::new();
+            for row in rows {
+                let json = row.map_err(|e| IrError::Storage(e.to_string()))?;
+                out.push(
+                    serde_json::from_str(&json).map_err(|e| IrError::Serialization(e.to_string()))?,
+                );
+            }
+            out
+        };
+
+        Ok(UnifiedIrBundle {
+            nodes,
+            chains,
+            app_rules,
+            runtime,
+            subscriptions,
+            proxy_groups,
+            traffic_rules,
+            rule_providers,
+            on_demand_rules,
+        })
+    }
+
+    fn write_bundle_in_tx(&self, tx: &Connection, bundle: &UnifiedIrBundle) -> Result<()> {
+        let now = Utc::now().to_rfc3339();
+
+        // Pre-prepare & encrypt all entities before mutating SQLite rows
+        let mut prepared_nodes = Vec::with_capacity(bundle.nodes.len());
+        for node in &bundle.nodes {
+            let (scrubbed, secrets) = node.split_for_storage();
+            let public_json = serde_json::to_string(&scrubbed)
+                .map_err(|e| IrError::Serialization(e.to_string()))?;
+            let aad = format!("node:{}:v1", node.id);
+            let secret_blob = self.vault.encrypt_json(&aad, &secrets)?;
+            prepared_nodes.push((node, public_json, secret_blob));
+        }
+
+        let mut prepared_chains = Vec::with_capacity(bundle.chains.len());
+        for chain in &bundle.chains {
+            let json = serde_json::to_string(chain)
+                .map_err(|e| IrError::Serialization(e.to_string()))?;
+            prepared_chains.push((chain, json));
+        }
+
+        let mut prepared_app_rules = Vec::with_capacity(bundle.app_rules.len());
+        for rule in &bundle.app_rules {
+            let json = serde_json::to_string(rule)
+                .map_err(|e| IrError::Serialization(e.to_string()))?;
+            prepared_app_rules.push((rule, json));
+        }
+
+        let mut prepared_subs = Vec::with_capacity(bundle.subscriptions.len());
+        for sub in &bundle.subscriptions {
+            let mut scrubbed = sub.clone();
+            let url_secret = std::mem::take(&mut scrubbed.url);
+            let json = serde_json::to_string(&scrubbed)
+                .map_err(|e| IrError::Serialization(e.to_string()))?;
+            let url_blob = if url_secret.is_empty() {
+                None
+            } else {
+                let aad = format!("sub:url:{}:v1", sub.id);
+                Some(self.vault.encrypt_json(&aad, &url_secret)?)
+            };
+            prepared_subs.push((sub, json, url_blob));
+        }
+
+        let mut prepared_groups = Vec::with_capacity(bundle.proxy_groups.len());
+        for group in &bundle.proxy_groups {
+            let json = serde_json::to_string(group)
+                .map_err(|e| IrError::Serialization(e.to_string()))?;
+            prepared_groups.push((group, json));
+        }
+
+        let mut prepared_traffic = Vec::with_capacity(bundle.traffic_rules.len());
+        for rule in &bundle.traffic_rules {
+            let json = serde_json::to_string(rule)
+                .map_err(|e| IrError::Serialization(e.to_string()))?;
+            prepared_traffic.push((rule, json));
+        }
+
+        let mut prepared_providers = Vec::with_capacity(bundle.rule_providers.len());
+        for prov in &bundle.rule_providers {
+            let json = serde_json::to_string(prov)
+                .map_err(|e| IrError::Serialization(e.to_string()))?;
+            prepared_providers.push((prov, json));
+        }
+
+        let mut prepared_od = Vec::with_capacity(bundle.on_demand_rules.len());
+        for od in &bundle.on_demand_rules {
+            let json = serde_json::to_string(od)
+                .map_err(|e| IrError::Serialization(e.to_string()))?;
+            prepared_od.push((od, json));
+        }
+
+        {
+            let mut stmt = tx
+                .prepare_cached(
+                    "INSERT INTO nodes (id, name, grp, protocol, public_json, secret_blob, created_at, updated_at)
+                     VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8)
+                     ON CONFLICT(id) DO UPDATE SET
+                        name = excluded.name,
+                        grp = excluded.grp,
+                        protocol = excluded.protocol,
+                        public_json = excluded.public_json,
+                        secret_blob = excluded.secret_blob,
+                        updated_at = excluded.updated_at",
+                )
+                .map_err(|e| IrError::Storage(e.to_string()))?;
+            for (node, public_json, secret_blob) in prepared_nodes {
+                stmt.execute(params![
+                    node.id.to_string(),
+                    node.name,
+                    node.group,
+                    node.protocol_kind().short_badge(),
+                    public_json,
+                    secret_blob,
+                    node.created_at.to_rfc3339(),
+                    &now,
+                ])
+                .map_err(|e| IrError::Storage(format!("写入节点失败: {e}")))?;
+            }
+        }
+
+        {
+            let mut stmt = tx
+                .prepare_cached(
+                    "INSERT INTO proxy_chains (id, name, chain_json, created_at, updated_at)
+                     VALUES (?1, ?2, ?3, ?4, ?5)
+                     ON CONFLICT(id) DO UPDATE SET
+                        name = excluded.name,
+                        chain_json = excluded.chain_json,
+                        updated_at = excluded.updated_at",
+                )
+                .map_err(|e| IrError::Storage(e.to_string()))?;
+            for (chain, json) in prepared_chains {
+                stmt.execute(params![
+                    chain.id.to_string(),
+                    chain.name,
+                    json,
+                    chain.created_at.to_rfc3339(),
+                    &now,
+                ])
+                .map_err(|e| IrError::Storage(format!("写入链式代理失败: {e}")))?;
+            }
+        }
+
+        {
+            let mut stmt = tx
+                .prepare_cached(
+                    "INSERT INTO app_rules (id, priority, enabled, rule_json, created_at, updated_at)
+                     VALUES (?1, ?2, ?3, ?4, ?5, ?6)
+                     ON CONFLICT(id) DO UPDATE SET
+                        priority = excluded.priority,
+                        enabled = excluded.enabled,
+                        rule_json = excluded.rule_json,
+                        updated_at = excluded.updated_at",
+                )
+                .map_err(|e| IrError::Storage(e.to_string()))?;
+            for (rule, json) in prepared_app_rules {
+                stmt.execute(params![
+                    rule.id.to_string(),
+                    rule.priority,
+                    i32::from(rule.enabled),
+                    json,
+                    rule.created_at.to_rfc3339(),
+                    &now,
+                ])
+                .map_err(|e| IrError::Storage(format!("写入应用规则失败: {e}")))?;
+            }
+        }
+
+        {
+            let mut sub_stmt = tx
+                .prepare_cached(
+                    "INSERT INTO subscriptions (id, name, enabled, sub_json, updated_at)
+                     VALUES (?1, ?2, ?3, ?4, ?5)
+                     ON CONFLICT(id) DO UPDATE SET
+                        name = excluded.name,
+                        enabled = excluded.enabled,
+                        sub_json = excluded.sub_json,
+                        updated_at = excluded.updated_at",
+                )
+                .map_err(|e| IrError::Storage(e.to_string()))?;
+            let mut kv_stmt = tx
+                .prepare_cached(
+                    "INSERT INTO secret_kv (key, secret_blob, updated_at)
+                     VALUES (?1, ?2, ?3)
+                     ON CONFLICT(key) DO UPDATE SET
+                        secret_blob = excluded.secret_blob,
+                        updated_at = excluded.updated_at",
+                )
+                .map_err(|e| IrError::Storage(e.to_string()))?;
+            for (sub, json, url_blob) in prepared_subs {
+                sub_stmt
+                    .execute(params![
+                        sub.id.to_string(),
+                        sub.name,
+                        i32::from(sub.enabled),
+                        json,
+                        &now,
+                    ])
+                    .map_err(|e| IrError::Storage(format!("写入订阅失败: {e}")))?;
+                let secret_key = format!("sub_url:{}", sub.id);
+                if let Some(blob) = url_blob {
+                    kv_stmt
+                        .execute(params![secret_key, blob, &now])
+                        .map_err(|e| IrError::Storage(format!("写入订阅加密地址失败: {e}")))?;
+                }
+            }
+        }
+
+        {
+            let mut stmt = tx
+                .prepare_cached(
+                    "INSERT INTO proxy_groups (id, name, group_json, updated_at)
+                     VALUES (?1, ?2, ?3, ?4)
+                     ON CONFLICT(id) DO UPDATE SET
+                        name = excluded.name,
+                        group_json = excluded.group_json,
+                        updated_at = excluded.updated_at",
+                )
+                .map_err(|e| IrError::Storage(e.to_string()))?;
+            for (group, json) in prepared_groups {
+                stmt.execute(params![group.id.to_string(), group.name, json, &now])
+                    .map_err(|e| IrError::Storage(format!("写入策略组失败: {e}")))?;
+            }
+        }
+
+        {
+            let mut stmt = tx
+                .prepare_cached(
+                    "INSERT INTO traffic_rules (id, priority, enabled, rule_json, updated_at)
+                     VALUES (?1, ?2, ?3, ?4, ?5)
+                     ON CONFLICT(id) DO UPDATE SET
+                        priority = excluded.priority,
+                        enabled = excluded.enabled,
+                        rule_json = excluded.rule_json,
+                        updated_at = excluded.updated_at",
+                )
+                .map_err(|e| IrError::Storage(e.to_string()))?;
+            for (rule, json) in prepared_traffic {
+                stmt.execute(params![
+                    rule.id.to_string(),
+                    rule.priority,
+                    i32::from(rule.enabled),
+                    json,
+                    &now,
+                ])
+                .map_err(|e| IrError::Storage(format!("写入流量规则失败: {e}")))?;
+            }
+        }
+
+        {
+            let mut stmt = tx
+                .prepare_cached(
+                    "INSERT INTO rule_providers (name, enabled, provider_json, updated_at)
+                     VALUES (?1, ?2, ?3, ?4)
+                     ON CONFLICT(name) DO UPDATE SET
+                        enabled = excluded.enabled,
+                        provider_json = excluded.provider_json,
+                        updated_at = excluded.updated_at",
+                )
+                .map_err(|e| IrError::Storage(e.to_string()))?;
+            for (prov, json) in prepared_providers {
+                stmt.execute(params![prov.name, i32::from(prov.enabled), json, &now])
+                    .map_err(|e| IrError::Storage(format!("写入规则提供者失败: {e}")))?;
+            }
+        }
+
+        {
+            let mut stmt = tx
+                .prepare_cached(
+                    "INSERT INTO on_demand_rules (id, name, enabled, rule_json, updated_at)
+                     VALUES (?1, ?2, ?3, ?4, ?5)
+                     ON CONFLICT(id) DO UPDATE SET
+                        name = excluded.name,
+                        enabled = excluded.enabled,
+                        rule_json = excluded.rule_json,
+                        updated_at = excluded.updated_at",
+                )
+                .map_err(|e| IrError::Storage(e.to_string()))?;
+            for (od, json) in prepared_od {
+                stmt.execute(params![
+                    od.id.to_string(),
+                    od.name,
+                    i32::from(od.enabled),
+                    json,
+                    &now,
+                ])
+                .map_err(|e| IrError::Storage(format!("写入按需规则失败: {e}")))?;
+            }
+        }
+
+        self.write_runtime_config_with_conn(tx, &bundle.runtime, &now)?;
+        Ok(())
+    }
+
+    pub fn import_bundle(&self, bundle: &UnifiedIrBundle) -> Result<()> {
+        ProxyGroup::validate_dag(&bundle.proxy_groups)?;
+        let mut conn = self.conn.lock();
+        let tx = conn
+            .transaction()
+            .map_err(|e| IrError::Storage(format!("开启导入事务失败: {e}")))?;
+
+        let mut nodes_map: HashMap<NodeId, StandaloneNode> = self
+            .read_nodes_with_conn(&tx)?
+            .into_iter()
+            .map(|n| (n.id, n))
+            .collect();
+        for n in &bundle.nodes {
+            nodes_map.insert(n.id, n.clone());
+        }
+        ProxyChain::validate_all(&bundle.chains, &nodes_map)?;
+
+        self.write_bundle_in_tx(&tx, bundle)?;
+        tx.commit()
+            .map_err(|e| IrError::Storage(format!("提交导入事务失败: {e}")))?;
+        Ok(())
+    }
+
+    /// Atomically replaces all stored IR entities with `bundle` (for `.cfbak` or WebDAV full restore)
+    /// inside a single SQLite transaction so any failure rolls back completely without data loss.
+    pub fn restore_bundle(&self, bundle: &UnifiedIrBundle) -> Result<()> {
+        let nodes_map: HashMap<NodeId, StandaloneNode> =
+            bundle.nodes.iter().map(|n| (n.id, n.clone())).collect();
+        ProxyChain::validate_all(&bundle.chains, &nodes_map)?;
+        ProxyGroup::validate_dag(&bundle.proxy_groups)?;
+
+        let mut conn = self.conn.lock();
+        let tx = conn
+            .transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)
+            .map_err(|e| IrError::Storage(format!("开启全量恢复事务失败: {e}")))?;
+
+        tx.execute_batch(
+            "DELETE FROM proxy_chains;
+             DELETE FROM nodes;
+             DELETE FROM app_rules;
+             DELETE FROM subscriptions;
+             DELETE FROM proxy_groups;
+             DELETE FROM traffic_rules;
+             DELETE FROM rule_providers;
+             DELETE FROM on_demand_rules;
+             DELETE FROM latency_history;
+             DELETE FROM secret_kv;",
+        )
+        .map_err(|e| IrError::Storage(format!("清空旧数据失败: {e}")))?;
+
+        self.write_bundle_in_tx(&tx, bundle)?;
+        tx.commit()
+            .map_err(|e| IrError::Storage(format!("提交全量恢复事务失败: {e}")))?;
+        Ok(())
+    }
+}
+
+/// Masks a server IP/domain when privacy mode is active in the UI.
+pub fn mask_host(host: &str) -> String {
+    if host.is_empty() {
+        return String::new();
+    }
+    let parts: Vec<&str> = host.split('.').collect();
+    if parts.len() == 4 && parts.iter().all(|p| p.parse::<u8>().is_ok()) {
+        return format!("{}.*.*.***", parts[0]);
+    }
+    if parts.len() >= 2 {
+        let last = parts.last().copied().unwrap_or("");
+        return format!("***.{last}");
+    }
+    "***".to_string()
+}
+
+/// Redacts IPs (IPv4 & IPv6), UUIDs, URI userinfo, Bearer tokens, JSON/quoted key-value secrets,
+/// and key parameters from diagnostic logs before display or export.
+pub fn sanitize_log_line(line: &str) -> String {
+    static RE_UUID: OnceLock<Regex> = OnceLock::new();
+    static RE_URI_CREDS: OnceLock<Regex> = OnceLock::new();
+    static RE_BEARER: OnceLock<Regex> = OnceLock::new();
+    static RE_SECRET: OnceLock<Regex> = OnceLock::new();
+    static RE_IPV4: OnceLock<Regex> = OnceLock::new();
+    static RE_IPV6: OnceLock<Regex> = OnceLock::new();
+
+    let re_uuid = RE_UUID.get_or_init(|| {
+        Regex::new(r"(?i)\b[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}\b")
+            .expect("valid uuid regex")
+    });
+    let re_uri_creds = RE_URI_CREDS.get_or_init(|| {
+        Regex::new(r"(?i)(://)([^\s/@]+)(@)").expect("valid uri creds regex")
+    });
+    let re_bearer = RE_BEARER.get_or_init(|| {
+        Regex::new(r"(?i)\b(Bearer|Basic)\s+[A-Za-z0-9\-._~+/]+=*")
+            .expect("valid bearer regex")
+    });
+    let re_secret = RE_SECRET.get_or_init(|| {
+        Regex::new(
+            r#"(?i)(["']?(?:password|passwd|psk|pbk|private_key|public_key|secret|token|authorization|auth_str|api_key|cookie|short_id|sid)["']?\s*[:=]\s*)(?:["']([^"'\r\n]+)["']|([^\s,&"'\}\]]+))"#,
+        )
+        .expect("valid secret regex")
+    });
+    let re_ipv4 = RE_IPV4.get_or_init(|| {
+        Regex::new(r"\b(?:(?:25[0-5]|2[0-4]\d|1\d\d|[1-9]?\d)\.){3}(?:25[0-5]|2[0-4]\d|1\d\d|[1-9]?\d)\b")
+            .expect("valid ipv4 regex")
+    });
+    let re_ipv6 = RE_IPV6.get_or_init(|| {
+        Regex::new(
+            r"(?i)\b(?:[0-9a-f]{1,4}:){2,7}[0-9a-f]{1,4}\b|\b(?:[0-9a-f]{1,4}:){1,6}:[0-9a-f]{0,4}\b",
+        )
+        .expect("valid ipv6 regex")
+    });
+
+    let step1 = re_uuid.replace_all(line, "[REDACTED_UUID]");
+    let step2 = re_uri_creds.replace_all(&step1, "${1}[REDACTED_SECRET]${3}");
+    let step3 = re_bearer.replace_all(&step2, "${1} [REDACTED_SECRET]");
+    let step4 = re_secret.replace_all(&step3, "${1}[REDACTED_SECRET]");
+    let step5 = re_ipv4.replace_all(&step4, |caps: &regex::Captures<'_>| {
+        let ip = &caps[0];
+        if ip.starts_with("127.") || ip.starts_with("198.18.") || ip == "0.0.0.0" {
+            ip.to_string()
+        } else {
+            "[REDACTED_IP]".to_string()
+        }
+    });
+    let step6 = re_ipv6.replace_all(&step5, |caps: &regex::Captures<'_>| {
+        let ip = &caps[0];
+        let lower = ip.to_ascii_lowercase();
+        if lower == "::1" || lower.starts_with("fc00:") || lower.starts_with("fe80:") {
+            ip.to_string()
+        } else if ip.parse::<std::net::Ipv6Addr>().is_ok() {
+            "[REDACTED_IP]".to_string()
+        } else {
+            ip.to_string()
+        }
+    });
+    step6.into_owned()
+}

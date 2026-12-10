@@ -1,0 +1,100 @@
+<svg xmlns="http://www.w3.org/2000/svg" width="1024" height="1024" viewBox="0 0 1024 1024" fill="none">
+  <defs>
+    <!-- Apple HIG Continuous-Curvature Squircle (824x824 centered at 100..924, R=185.4) -->
+    <path
+      id="apple-squircle"
+      d="M 337.67 100.00 L 686.33 100.00 C 768.98 100.00, 798.94 108.69, 822.77 120.21 C 857.66 137.98, 886.02 166.34, 903.79 201.23 C 915.31 225.06, 924.00 255.02, 924.00 337.67 L 924.00 686.33 C 924.00 768.98, 915.31 798.94, 903.79 822.77 C 886.02 857.66, 857.66 886.02, 822.77 903.79 C 798.94 915.31, 768.98 924.00, 686.33 924.00 L 337.67 924.00 C 255.02 924.00, 225.06 915.31, 201.23 903.79 C 166.34 886.02, 137.98 857.66, 120.21 822.77 C 108.69 798.94, 100.00 768.98, 100.00 686.33 L 100.00 337.67 C 100.00 255.02, 108.69 225.06, 120.21 201.23 C 137.98 166.34, 166.34 137.98, 201.23 120.21 C 225.06 108.69, 255.02 100.00, 337.67 100.00 Z"
+    />
+
+    <clipPath id="squircle-clip">
+      <use href="#apple-squircle" />
+    </clipPath>
+
+    <filter id="dock-shadow" x="2%" y="2%" width="96%" height="98%">
+      <feDropShadow dx="0" dy="12" stdDeviation="14" flood-color="#000000" flood-opacity="0.28" />
+    </filter>
+
+    <linearGradient id="slate-surface" x1="512" y1="100" x2="512" y2="924" gradientUnits="userSpaceOnUse">
+      <stop offset="0%" stop-color="#11161F" />
+      <stop offset="100%" stop-color="#0B0E14" />
+    </linearGradient>
+
+    <radialGradient id="top-sheen" cx="512" cy="230" r="480" gradientUnits="userSpaceOnUse">
+      <stop offset="0%" stop-color="#38BDF8" stop-opacity="0.05" />
+      <stop offset="100%" stop-color="#38BDF8" stop-opacity="0" />
+    </radialGradient>
+
+    <linearGradient id="rim-highlight" x1="512" y1="100" x2="512" y2="924" gradientUnits="userSpaceOnUse">
+      <stop offset="0%" stop-color="#FFFFFF" stop-opacity="0.12" />
+      <stop offset="35%" stop-color="#FFFFFF" stop-opacity="0.04" />
+      <stop offset="100%" stop-color="#FFFFFF" stop-opacity="0.015" />
+    </linearGradient>
+
+    <linearGradient id="orbital-ring-grad" x1="254" y1="254" x2="770" y2="770" gradientUnits="userSpaceOnUse">
+      <stop offset="0%" stop-color="#94A3B8" stop-opacity="0.44" />
+      <stop offset="100%" stop-color="#64748B" stop-opacity="0.24" />
+    </linearGradient>
+
+    <linearGradient id="primary-cyan-cobalt" x1="371" y1="600" x2="657" y2="298" gradientUnits="userSpaceOnUse">
+      <stop offset="0%" stop-color="#2563EB" />
+      <stop offset="48%" stop-color="#0EA5E9" />
+      <stop offset="100%" stop-color="#38BDF8" />
+    </linearGradient>
+
+    <linearGradient id="secondary-silver-ice" x1="368" y1="726" x2="653" y2="424" gradientUnits="userSpaceOnUse">
+      <stop offset="0%" stop-color="#CBD5E1" stop-opacity="0.76" />
+      <stop offset="100%" stop-color="#E2E8F0" stop-opacity="0.86" />
+    </linearGradient>
+  </defs>
+
+  <!-- Soft Neutral macOS Drop Shadow -->
+  <use href="#apple-squircle" fill="#0B0E14" filter="url(#dock-shadow)" />
+
+  <!-- Squircle Interior -->
+  <g clip-path="url(#squircle-clip)">
+    <rect x="100" y="100" width="824" height="824" fill="url(#slate-surface)" />
+    <rect x="100" y="100" width="824" height="824" fill="url(#top-sheen)" />
+
+    <!-- Subtle Recessed Instrument Coordinate Track -->
+    <circle cx="512" cy="512" r="330" stroke="#FFFFFF" stroke-opacity="0.032" stroke-width="2" />
+
+    <!-- Precision Broken Orbital Ring (Concentric R=258) -->
+    <path
+      d="M 423.76 269.56 A 258 258 0 0 0 263.99 583.11"
+      stroke="url(#orbital-ring-grad)"
+      stroke-width="26"
+      stroke-linecap="round"
+    />
+    <path
+      d="M 600.24 754.44 A 258 258 0 0 0 760.01 440.89"
+      stroke="url(#orbital-ring-grad)"
+      stroke-width="26"
+      stroke-linecap="round"
+    />
+
+    <!-- Secondary Split-Bypass Stream (Silver-Ice #E2E8F0 @ ~82%) -->
+    <path
+      d="M 367.43 726.15 L 557.76 671.57 A 166 166 0 0 0 652.78 424.03"
+      stroke="url(#secondary-silver-ice)"
+      stroke-width="48"
+      stroke-linecap="round"
+      stroke-linejoin="round"
+    />
+
+    <!-- Primary Multi-Hop Tunnel Stream (Ocean-Cyan #38BDF8 <-> Cobalt #2563EB) -->
+    <path
+      d="M 371.22 599.97 A 166 166 0 0 1 466.24 352.43 L 656.57 297.85"
+      stroke="url(#primary-cyan-cobalt)"
+      stroke-width="56"
+      stroke-linecap="round"
+      stroke-linejoin="round"
+    />
+
+    <!-- Luminous Central Core Node -->
+    <circle cx="512" cy="512" r="66" fill="#38BDF8" fill-opacity="0.20" stroke="#38BDF8" stroke-opacity="0.74" stroke-width="8" />
+    <circle cx="512" cy="512" r="50" fill="#F8FAFC" />
+
+    <!-- Crisp 1.5px Inner Rim Highlight (3px stroke clipped half-inside squircle) -->
+    <use href="#apple-squircle" stroke="url(#rim-highlight)" stroke-width="3" fill="none" />
+  </g>
+</svg>

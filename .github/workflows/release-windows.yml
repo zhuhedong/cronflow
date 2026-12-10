@@ -1,0 +1,269 @@
+name: Build & Release Windows
+
+on:
+  workflow_dispatch:
+    inputs:
+      bundle_cores:
+        description: "Bundle official Windows proxy cores (sing-box, mihomo, xray)"
+        required: false
+        default: true
+        type: boolean
+  push:
+    branches:
+      - main
+    tags:
+      - "v*"
+  pull_request:
+    branches:
+      - main
+
+permissions:
+  contents: write
+
+concurrency:
+  group: windows-release-${{ github.ref }}
+  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
+
+env:
+  CARGO_TERM_COLOR: always
+  RUST_BACKTRACE: "1"
+
+jobs:
+  build-windows:
+    name: Windows x86_64 (MSVC)
+    runs-on: windows-latest
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Install Rust stable toolchain
+        uses: dtolnay/rust-toolchain@stable
+        with:
+          targets: x86_64-pc-windows-msvc
+          components: clippy
+
+      - name: Cache Cargo artifacts
+        uses: Swatinem/rust-cache@v2
+
+      - name: Run Clippy (deny warnings)
+        run: cargo clippy --workspace --all-targets -- -D warnings
+
+      - name: Run workspace tests
+        run: cargo test --workspace
+
+      - name: Download and verify official Windows proxy cores
+        if: ${{ github.event_name != 'workflow_dispatch' || inputs.bundle_cores }}
+        shell: pwsh
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: |
+          $ErrorActionPreference = "Stop"
+          Add-Type -AssemblyName System.IO.Compression.FileSystem
+
+          $coresDir = Join-Path $PWD "cores"
+          $tmpDir = Join-Path ([System.IO.Path]::GetTempPath()) ("coreflow-cores-" + [Guid]::NewGuid().ToString("N"))
+          New-Item -ItemType Directory -Force -Path $coresDir, $tmpDir | Out-Null
+
+          $headers = @{
+            "User-Agent" = "CoreFlow-CI"
+            "Accept"     = "application/vnd.github+json"
+          }
+          if ($env:GH_TOKEN) {
+            $headers["Authorization"] = "Bearer $($env:GH_TOKEN)"
+          }
+
+          function Read-ResponseText {
+            param($Resp)
+            if ($Resp.Content -is [byte[]]) {
+              return [System.Text.Encoding]::UTF8.GetString($Resp.Content)
+            }
+            return [string]$Resp.Content
+          }
+
+          function Get-ExpectedSha256 {
+            param($Asset, $AllAssets)
+            if ($Asset.digest -and ($Asset.digest -match '^sha256:([0-9a-fA-F]{64})$')) {
+              return $Matches[1].ToLowerInvariant()
+            }
+            $dgstAsset = $AllAssets | Where-Object { $_.name -eq "$($Asset.name).dgst" } | Select-Object -First 1
+            if ($dgstAsset) {
+              $txt = Read-ResponseText (Invoke-WebRequest -Uri $dgstAsset.browser_download_url -Headers $headers)
+              if ($txt -match 'SHA2-256\s*=\s*([0-9a-fA-F]{64})') {
+                return $Matches[1].ToLowerInvariant()
+              }
+            }
+            $sumAsset = $AllAssets | Where-Object { $_.name -match '(?i)(checksum|sha256).*\.txt$' } | Select-Object -First 1
+            if ($sumAsset) {
+              $txt = Read-ResponseText (Invoke-WebRequest -Uri $sumAsset.browser_download_url -Headers $headers)
+              $escaped = [regex]::Escape($Asset.name)
+              if ($txt -match "(?m)([0-9a-fA-F]{64})\s+\*?$escaped\b") {
+                return $Matches[1].ToLowerInvariant()
+              }
+            }
+            return $null
+          }
+
+          function Install-OfficialCore {
+            param(
+              [string]$Repo,
+              [string[]]$AssetRegexes,
+              [string]$ExeRegex,
+              [string]$OutName
+            )
+            Write-Host "Fetching latest release metadata from $Repo..."
+            $release = Invoke-RestMethod -Uri "https://api.github.com/repos/$Repo/releases/latest" -Headers $headers
+            $asset = $null
+            foreach ($rx in $AssetRegexes) {
+              $asset = $release.assets | Where-Object { $_.name -match $rx } | Select-Object -First 1
+              if ($asset) { break }
+            }
+            if (-not $asset) {
+              throw "Could not find matching Windows amd64 archive in $Repo ($($release.tag_name))"
+            }
+            if (-not $asset.browser_download_url.StartsWith("https://github.com/")) {
+              throw "Untrusted download URL: $($asset.browser_download_url)"
+            }
+
+            $zipPath = Join-Path $tmpDir $asset.name
+            Write-Host "Downloading $($asset.name) ($($release.tag_name))..."
+            Invoke-WebRequest -Uri $asset.browser_download_url -Headers $headers -OutFile $zipPath
+
+            $actualHash = (Get-FileHash -Algorithm SHA256 -Path $zipPath).Hash.ToLowerInvariant()
+            $expectedHash = Get-ExpectedSha256 -Asset $asset -AllAssets $release.assets
+            if ($expectedHash) {
+              if ($actualHash -ne $expectedHash) {
+                throw "SHA-256 mismatch for $($asset.name): expected $expectedHash, got $actualHash"
+              }
+              Write-Host "SHA-256 verified for $($asset.name): $actualHash"
+            } else {
+              Write-Warning "Upstream release $Repo ($($release.tag_name)) did not publish a SHA-256 digest for $($asset.name); archive SHA-256: $actualHash"
+            }
+
+            $dstPath = Join-Path $coresDir $OutName
+            $zip = [System.IO.Compression.ZipFile]::OpenRead($zipPath)
+            try {
+              $entry = $zip.Entries | Where-Object {
+                -not $_.FullName.EndsWith("/") -and
+                $_.FullName -notmatch '(^|[\\/])\.\.([\\/]|$)' -and
+                $_.Name -match $ExeRegex
+              } | Select-Object -First 1
+              if (-not $entry) {
+                throw "Executable matching '$ExeRegex' not found inside $($asset.name)"
+              }
+              [System.IO.Compression.ZipFileExtensions]::ExtractToFile($entry, $dstPath, $true)
+            } finally {
+              $zip.Dispose()
+            }
+
+            $magic = [System.IO.File]::ReadAllBytes($dstPath)[0..1]
+            if ($magic[0] -ne 0x4D -or $magic[1] -ne 0x5A) {
+              throw "$OutName is not a valid Windows PE binary (missing MZ header)"
+            }
+            $binHash = (Get-FileHash -Algorithm SHA256 -Path $dstPath).Hash.ToLowerInvariant()
+            $sizeMB = [math]::Round((Get-Item $dstPath).Length / 1MB, 2)
+            Write-Host "Staged $OutName ($sizeMB MB, sha256=$binHash)"
+          }
+
+          try {
+            Install-OfficialCore `
+              -Repo "SagerNet/sing-box" `
+              -AssetRegexes @('^sing-box-[0-9.]+-windows-amd64\.zip$') `
+              -ExeRegex '^sing-box\.exe$' `
+              -OutName "sing-box.exe"
+
+            Install-OfficialCore `
+              -Repo "MetaCubeX/mihomo" `
+              -AssetRegexes @(
+                '^mihomo-windows-amd64-compatible-v[0-9.]+\.zip$',
+                '^mihomo-windows-amd64-v[0-9.]+\.zip$'
+              ) `
+              -ExeRegex '^mihomo.*\.exe$' `
+              -OutName "mihomo.exe"
+
+            Install-OfficialCore `
+              -Repo "XTLS/Xray-core" `
+              -AssetRegexes @('^Xray-windows-64\.zip$') `
+              -ExeRegex '^xray\.exe$' `
+              -OutName "xray.exe"
+          } finally {
+            Remove-Item -Recurse -Force -ErrorAction SilentlyContinue $tmpDir
+          }
+
+      - name: Build and bundle Windows release
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = "Stop"
+          if (Test-Path ".\cores") {
+            cargo run -p xtask -- bundle-windows --release --cores-dir .\cores
+          } else {
+            cargo run -p xtask -- bundle-windows --release
+          }
+
+      - name: Package portable ZIP and SHA-256 checksum
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = "Stop"
+          $bundleDir = Join-Path $PWD "target\bundle\coreflow-windows"
+          $guiExe = Join-Path $bundleDir "coreflow-gui.exe"
+          $svcExe = Join-Path $bundleDir "coreflow-service.exe"
+
+          if (-not (Test-Path $guiExe)) { throw "Missing $guiExe" }
+          if (-not (Test-Path $svcExe)) { throw "Missing $svcExe" }
+
+          $readme = @'
+          CoreFlow Windows Portable Edition (x86_64)
+          ==========================================
+
+          1. Quick Start
+             - Double-click coreflow-gui.exe to launch CoreFlow.
+             - coreflow-gui.exe automatically starts coreflow-service.exe in the background
+               over a local Windows Named Pipe (\\.\pipe\coreflow-service) authenticated
+               with a per-user 256-bit token.
+             - System Proxy mode works immediately without Administrator privileges.
+
+          2. TUN Mode (Optional)
+             - Place wintun.dll (from https://www.wintun.net/) next to coreflow-service.exe
+               and run CoreFlow as Administrator.
+
+          3. Bundled Proxy Cores
+             - Pre-bundled cores (if enabled during CI build) live in .\cores\
+               (sing-box.exe, mihomo.exe, xray.exe).
+
+          4. Emergency Network Recovery
+             - If Windows proxy settings ever remain active after an abrupt shutdown, run:
+                 .\coreflow-service.exe --recover-network
+          '@
+          Set-Content -Path (Join-Path $bundleDir "README-WINDOWS.txt") -Value $readme -Encoding UTF8
+
+          $distDir = Join-Path $PWD "dist"
+          New-Item -ItemType Directory -Force -Path $distDir | Out-Null
+
+          $versionTag = if ($env:GITHUB_REF_TYPE -eq "tag") { $env:GITHUB_REF_NAME } else { "windows-x86_64" }
+          $zipName = if ($env:GITHUB_REF_TYPE -eq "tag") { "CoreFlow-$versionTag-windows-x86_64.zip" } else { "CoreFlow-windows-x86_64.zip" }
+          $zipPath = Join-Path $distDir $zipName
+
+          Compress-Archive -Path (Join-Path $bundleDir "*") -DestinationPath $zipPath -Force
+          $hash = (Get-FileHash -Algorithm SHA256 -Path $zipPath).Hash.ToLowerInvariant()
+          Set-Content -Path "$zipPath.sha256" -Value "$hash  $zipName" -Encoding ASCII
+
+          Write-Host "Packaged: $zipName"
+          Write-Host "SHA-256 : $hash"
+          Get-ChildItem -Path $bundleDir -Recurse | Format-Table Name, Length -AutoSize
+
+      - name: Upload Windows build artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: CoreFlow-windows-x86_64
+          path: |
+            dist/CoreFlow-*.zip
+            dist/CoreFlow-*.zip.sha256
+          retention-days: 30
+
+      - name: Publish GitHub Release on tag push
+        if: startsWith(github.ref, 'refs/tags/v')
+        uses: softprops/action-gh-release@v2
+        with:
+          files: |
+            dist/CoreFlow-*.zip
+            dist/CoreFlow-*.zip.sha256
+          generate_release_notes: true

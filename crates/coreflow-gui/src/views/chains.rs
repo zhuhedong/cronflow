@@ -1,0 +1,413 @@
+use std::collections::HashMap;
+use std::ops::Range;
+
+use coreflow_ir::{CoreKind, NodeId, OutboundTarget};
+use gpui_kit::base::Scrollbar;
+use gpui_kit::component::button::{Button, ButtonVariants as _};
+use gpui_kit::component::input::Input;
+use gpui_kit::component::{
+    ActiveTheme as _, Disableable as _, Sizable as _, StyledExt as _, h_flex, v_flex,
+};
+use gpui_kit::prelude::FluentBuilder as _;
+use gpui_kit::*;
+
+use crate::app::CoreFlowApp;
+use crate::i18n::{strings, tr};
+use crate::kubai::{KubaiHoverExt as _, KubaiIcon, KubaiIconName};
+use crate::views::{
+    btn_icon, btn_icon_muted, btn_icon_primary, empty_state_row, list_container, list_row,
+    live_dot, mono_tag, page_header_with_icon, section_bar_with_icon, status_pill,
+};
+
+const CHAIN_PICKER_COLS: usize = 3;
+const CHAIN_PICKER_ROW_HEIGHT: f32 = 34.0;
+
+pub fn render_chains(app: &CoreFlowApp, cx: &mut Context<CoreFlowApp>) -> impl IntoElement {
+    let theme = cx.theme().clone();
+    let store = &app.store;
+    let lang = store.ui_lang;
+    let dict = strings(lang);
+
+    let core_mechanism = match store.bundle.runtime.active_core {
+        CoreKind::SingBox => "sing-box 使用 detour 串联多跳出站",
+        CoreKind::Mihomo => "Mihomo 使用 dialer-proxy 串联多跳出站",
+        CoreKind::Xray => "Xray-core 使用 streamSettings.sockopt.dialerProxy 串联多跳出站",
+    };
+
+    let has_draft = !store.selected_chain_draft.is_empty();
+    let can_reverse = store.selected_chain_draft.len() >= 2;
+
+    // 1. Standard Page Header
+    let header = page_header_with_icon(
+        "hdr-ico-chains",
+        KubaiIconName::Waypoints,
+        dict.chains_title,
+        format!("{} · {core_mechanism}", dict.chains_subtitle),
+        h_flex()
+            .items_center()
+            .gap_2()
+            .when(can_reverse, |el| {
+                el.child(
+                    Button::new("chain-reverse-draft")
+                        .small()
+                        .ghost()
+                        .child(btn_icon_muted(
+                            "ico-chain-reverse",
+                            KubaiIconName::ArrowLeftRight,
+                            cx,
+                        ))
+                        .child(tr(lang, "反转顺序", "Reverse"))
+                        .on_click(cx.listener(|this, _, _, cx| {
+                            this.store.reverse_chain_draft();
+                            cx.notify();
+                        }))
+                        .with_kubai_hover(),
+                )
+            })
+            .when(has_draft, |el| {
+                el.child(
+                    Button::new("chain-clear-draft")
+                        .small()
+                        .outline()
+                        .child(btn_icon("ico-chain-clear", KubaiIconName::Trash, cx))
+                        .child(tr(lang, "清空草稿", "Clear"))
+                        .on_click(cx.listener(|this, _, _, cx| {
+                            this.store.selected_chain_draft.clear();
+                            cx.notify();
+                        }))
+                        .with_kubai_hover(),
+                )
+            }),
+        cx,
+    );
+
+    // 2. Unified Multi-Hop Chain Composer
+    let composer = list_container(cx)
+        .child(
+            h_flex()
+                .w_full()
+                .min_w_0()
+                .flex_wrap()
+                .justify_between()
+                .items_center()
+                .gap_3()
+                .px_4()
+                .py_3()
+                .bg(theme.background.opacity(0.45))
+                .border_b_1()
+                .border_color(theme.border.opacity(0.65))
+                .child(
+                    h_flex()
+                        .flex_1()
+                        .min_w(px(220.))
+                        .flex_wrap()
+                        .items_center()
+                        .gap_2()
+                        .when(!has_draft, |el| {
+                            el.child(
+                                div()
+                                    .text_xs()
+                                    .text_color(theme.muted_foreground)
+                                    .child("在下方依次点击至少 2 个节点（第 1 跳为入口中转，末跳为落地出口）"),
+                            )
+                        })
+                        .children(
+                            store
+                                .selected_chain_draft
+                                .iter()
+                                .enumerate()
+                                .map(|(idx, nid)| {
+                                    let name = store
+                                        .bundle
+                                        .nodes
+                                        .iter()
+                                        .find(|n| n.id == *nid)
+                                        .map(|n| n.name.clone())
+                                        .unwrap_or_else(|| "未知节点".to_string());
+                                    let role = if idx == 0 {
+                                        "入口"
+                                    } else if idx + 1 == store.selected_chain_draft.len() {
+                                        "落地"
+                                    } else {
+                                        "中转"
+                                    };
+                                    h_flex()
+                                        .items_center()
+                                        .gap_2()
+                                        .when(idx > 0, |el| {
+                                            el.child(
+                                                KubaiIcon::new(
+                                                    SharedString::from(format!(
+                                                        "ico-chain-arrow-{idx}"
+                                                    )),
+                                                    KubaiIconName::CircleArrowRight,
+                                                )
+                                                .size(px(14.))
+                                                .color(theme.primary)
+                                                .surface(theme.background),
+                                            )
+                                        })
+                                        .child(
+                                            Button::new(SharedString::from(format!(
+                                                "draft-hop-rm-{idx}"
+                                            )))
+                                            .xsmall()
+                                            .outline()
+                                            .label(format!("{role} · {name} ×"))
+                                            .on_click(cx.listener(move |this, _, _, cx| {
+                                                this.store.remove_chain_draft_hop(idx);
+                                                cx.notify();
+                                            })),
+                                        )
+                                }),
+                        ),
+                )
+                .child(
+                    h_flex()
+                        .flex_wrap()
+                        .items_center()
+                        .gap_2()
+                        .child(
+                            div()
+                                .w(px(220.))
+                                .child(Input::new(&app.chain_name_input)),
+                        )
+                        .child(
+                            Button::new("chain-create-btn")
+                                .small()
+                                .primary()
+                                .child(btn_icon_primary(
+                                    "ico-chain-save",
+                                    KubaiIconName::Save,
+                                    cx,
+                                ))
+                                .child("保存链路")
+                                .on_click(cx.listener(|this, _, window, cx| {
+                                    let name =
+                                        this.chain_name_input.read(cx).value().to_string();
+                                    if this.store.create_chain_from_draft(&name) {
+                                        this.chain_name_input.update(cx, |s, cx| {
+                                            s.set_value("", window, cx);
+                                        });
+                                    }
+                                    cx.notify();
+                                }))
+                                .with_kubai_hover(),
+                        ),
+                ),
+        )
+        .child(if store.bundle.nodes.is_empty() {
+            div()
+                .w_full()
+                .px_4()
+                .py_3()
+                .text_xs()
+                .text_color(theme.muted_foreground)
+                .child("请先在「节点池」添加至少 2 个节点")
+                .into_any_element()
+        } else {
+            let row_count = store.bundle.nodes.len().div_ceil(CHAIN_PICKER_COLS);
+            let list_h = px((CHAIN_PICKER_ROW_HEIGHT * row_count as f32).min(180.0) + 16.0);
+            let scroll_handle = app.chain_picker_scroll_handle.clone();
+            div()
+                .relative()
+                .w_full()
+                .h(list_h)
+                .child(
+                    uniform_list(
+                        "chain-member-picker-list",
+                        row_count,
+                        cx.processor(move |this, range: Range<usize>, _, cx| {
+                            let mut rows = Vec::with_capacity(range.end - range.start);
+                            for row_ix in range {
+                                let start = row_ix * CHAIN_PICKER_COLS;
+                                let end = (start + CHAIN_PICKER_COLS)
+                                    .min(this.store.bundle.nodes.len());
+                                let mut row_el = h_flex()
+                                    .w_full()
+                                    .h(px(CHAIN_PICKER_ROW_HEIGHT))
+                                    .min_w_0()
+                                    .px_4()
+                                    .items_center()
+                                    .gap_2();
+                                for idx in start..end {
+                                    let node = &this.store.bundle.nodes[idx];
+                                    let nid = node.id;
+                                    let already = this.store.selected_chain_draft.contains(&nid);
+                                    let label = format!(
+                                        "+ {} [{}]",
+                                        node.name,
+                                        node.protocol_kind().short_badge()
+                                    );
+                                    row_el = row_el.child(
+                                        div().flex_1().min_w_0().overflow_hidden().child(
+                                            Button::new(SharedString::from(format!(
+                                                "chain-pick-{nid}"
+                                            )))
+                                            .xsmall()
+                                            .outline()
+                                            .w_full()
+                                            .label(label)
+                                            .disabled(already)
+                                            .on_click(cx.listener(move |this, _, _, cx| {
+                                                if !this.store.selected_chain_draft.contains(&nid) {
+                                                    this.store.selected_chain_draft.push(nid);
+                                                    cx.notify();
+                                                }
+                                            })),
+                                        ),
+                                    );
+                                }
+                                for _ in (end - start)..CHAIN_PICKER_COLS {
+                                    row_el = row_el.child(div().flex_1().min_w_0());
+                                }
+                                rows.push(row_el);
+                            }
+                            rows
+                        }),
+                    )
+                    .size_full()
+                    .py_2()
+                    .track_scroll(&scroll_handle),
+                )
+                .child(Scrollbar::vertical(&scroll_handle))
+                .into_any_element()
+        });
+
+    // 3. Saved Proxy Chains List
+    let node_names: HashMap<NodeId, &str> = store
+        .bundle
+        .nodes
+        .iter()
+        .map(|n| (n.id, n.name.as_str()))
+        .collect();
+    let mut chains_list = list_container(cx);
+    if store.bundle.chains.is_empty() {
+        chains_list = chains_list.child(empty_state_row("暂无已保存的链式代理", cx));
+    } else {
+        chains_list = chains_list.children(store.bundle.chains.iter().enumerate().map(
+            |(idx, chain)| {
+                let cid = chain.id;
+                let is_default =
+                    store.bundle.runtime.default_outbound == OutboundTarget::Chain(cid);
+                let hop_path = chain
+                    .hops
+                    .iter()
+                    .map(|hid| node_names.get(hid).copied().unwrap_or("缺失节点"))
+                    .collect::<Vec<_>>()
+                    .join("  →  ");
+
+                list_row(idx, cx)
+                    .child(
+                        h_flex()
+                            .min_w(px(220.))
+                            .flex_1()
+                            .items_center()
+                            .gap_3()
+                            .child(live_dot(if is_default {
+                                theme.success
+                            } else {
+                                theme.border
+                            }))
+                            .child(
+                                v_flex()
+                                    .flex_1()
+                                    .min_w_0()
+                                    .gap(px(2.))
+                                    .child(
+                                        h_flex()
+                                            .flex_wrap()
+                                            .items_center()
+                                            .gap_2()
+                                            .child(
+                                                div()
+                                                    .text_sm()
+                                                    .font_medium()
+                                                    .text_color(theme.foreground)
+                                                    .child(chain.name.clone()),
+                                            )
+                                            .child(mono_tag(
+                                                format!("{} 跳", chain.hops.len()),
+                                                cx,
+                                            ))
+                                            .when(is_default, |el| {
+                                                el.child(status_pill("默认出口", theme.success))
+                                            }),
+                                    )
+                                    .child(
+                                        div()
+                                            .text_xs()
+                                            .text_color(theme.muted_foreground)
+                                            .child(hop_path),
+                                    ),
+                            ),
+                    )
+                    .child(
+                        h_flex()
+                            .flex_wrap()
+                            .items_center()
+                            .gap_1p5()
+                            .when(!is_default, |el| {
+                                el.child(
+                                    Button::new(SharedString::from(format!(
+                                        "chain-default-{cid}"
+                                    )))
+                                    .xsmall()
+                                    .ghost()
+                                    .child(btn_icon_muted(
+                                        SharedString::from(format!("ico-chain-def-{cid}")),
+                                        KubaiIconName::CircleCheck,
+                                        cx,
+                                    ))
+                                    .child("设为默认")
+                                    .on_click(cx.listener(move |this, _, _, cx| {
+                                        this.store
+                                            .set_default_outbound(OutboundTarget::Chain(cid));
+                                        cx.notify();
+                                    }))
+                                    .with_kubai_hover(),
+                                )
+                            })
+                            .child(
+                                Button::new(SharedString::from(format!("chain-del-{cid}")))
+                                    .xsmall()
+                                    .ghost()
+                                    .child(btn_icon_muted(
+                                        SharedString::from(format!("ico-chain-del-{cid}")),
+                                        KubaiIconName::Trash,
+                                        cx,
+                                    ))
+                                    .child("删除")
+                                    .on_click(cx.listener(move |this, _, _, cx| {
+                                        this.store.delete_chain(cid);
+                                        cx.notify();
+                                    }))
+                                    .with_kubai_hover(),
+                            ),
+                    )
+            },
+        ));
+    }
+
+    let saved_section = v_flex()
+        .w_full()
+        .min_w_0()
+        .gap_2p5()
+        .child(section_bar_with_icon(
+            "sec-ico-saved-chains",
+            KubaiIconName::Route,
+            "已保存链路",
+            Some(SharedString::from(store.bundle.chains.len().to_string())),
+            None,
+            cx,
+        ))
+        .child(chains_list);
+
+    v_flex()
+        .gap_6()
+        .w_full()
+        .min_w_0()
+        .child(header)
+        .child(composer)
+        .child(saved_section)
+}

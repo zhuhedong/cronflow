@@ -1,0 +1,26 @@
+[package]
+name = "coreflow-divert"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+
+[dependencies]
+coreflow-ir.workspace = true
+tokio.workspace = true
+async-trait.workspace = true
+serde.workspace = true
+serde_json.workspace = true
+chrono.workspace = true
+plist.workspace = true
+socket2.workspace = true
+tun-rs.workspace = true
+smoltcp.workspace = true
+libc.workspace = true
+thiserror.workspace = true
+tracing.workspace = true
+parking_lot.workspace = true
+dirs.workspace = true
+rand.workspace = true
+
+[dev-dependencies]
+uuid.workspace = true

@@ -1,0 +1,54 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
+<plist version="1.0">
+<dict>
+    <key>CFBundleDevelopmentRegion</key>
+    <string>en</string>
+    <key>CFBundleDisplayName</key>
+    <string>CoreFlow</string>
+    <key>CFBundleExecutable</key>
+    <string>coreflow-gui</string>
+    <key>CFBundleIconFile</key>
+    <string>AppIcon</string>
+    <key>CFBundleIconName</key>
+    <string>AppIcon</string>
+    <key>CFBundleIdentifier</key>
+    <string>com.coreflow.gui</string>
+    <key>CFBundleInfoDictionaryVersion</key>
+    <string>6.0</string>
+    <key>CFBundleName</key>
+    <string>CoreFlow</string>
+    <key>CFBundlePackageType</key>
+    <string>APPL</string>
+    <key>CFBundleShortVersionString</key>
+    <string>0.1.0</string>
+    <key>CFBundleVersion</key>
+    <string>1</string>
+    <key>LSMinimumSystemVersion</key>
+    <string>13.0</string>
+    <key>NSHighResolutionCapable</key>
+    <true/>
+    <key>NSSupportsAutomaticGraphicsSwitching</key>
+    <true/>
+    <key>NSLocalNetworkUsageDescription</key>
+    <string>CoreFlow needs local network access to communicate with your local proxy daemon, detect intranet gateways, and bypass LAN traffic safely.</string>
+    <key>NSLocationUsageDescription</key>
+    <string>CoreFlow uses Wi-Fi SSID detection only to evaluate your local On-Demand network rules automatically.</string>
+    <key>CFBundleURLTypes</key>
+    <array>
+        <dict>
+            <key>CFBundleTypeRole</key>
+            <string>Viewer</string>
+            <key>CFBundleURLName</key>
+            <string>com.coreflow.gui.deeplink</string>
+            <key>CFBundleURLSchemes</key>
+            <array>
+                <string>coreflow</string>
+                <string>clash</string>
+                <string>clashmeta</string>
+                <string>flclash</string>
+            </array>
+        </dict>
+    </array>
+</dict>
+</plist>
