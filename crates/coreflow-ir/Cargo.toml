@@ -25,6 +25,8 @@ thiserror.workspace = true
 tracing.workspace = true
 dirs.workspace = true
 parking_lot.workspace = true
+
+[target.'cfg(unix)'.dependencies]
 libc.workspace = true
 
 [target.'cfg(target_os = "macos")'.dependencies]

@@ -6,6 +6,7 @@ use std::sync::Arc;
 #[cfg(target_os = "macos")]
 use parking_lot::Mutex;
 
+#[allow(dead_code)]
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum HostSystemEvent {
     NetworkTopologyChanged { changed_keys: Vec<String> },
