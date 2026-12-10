@@ -1,10 +1,12 @@
 use std::collections::VecDeque;
 use std::fs;
+use std::io::Write;
 use std::path::{Path, PathBuf};
+#[cfg(target_os = "macos")]
 use std::process::Command;
 
 use base64::Engine as _;
-use chrono::{DateTime, Utc};
+use chrono::{DateTime, Datelike, Days, Utc};
 use parking_lot::Mutex;
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
@@ -13,24 +15,6 @@ pub const HTTP_CAPTURE_RING_CAP: usize = 200;
 pub const CA_CERT_FILENAME: &str = "coreflow-ca.crt";
 pub const CA_KEY_FILENAME: &str = "coreflow-ca.key";
 pub const CA_COMMON_NAME: &str = "CoreFlow Local MITM Root CA";
-
-const OPENSSL_V3_CA_CONFIG: &str = "\
-[req]
-distinguished_name = req_dn
-x509_extensions = v3_ca
-prompt = no
-
-[req_dn]
-CN = CoreFlow Local MITM Root CA
-O = CoreFlow
-
-[v3_ca]
-subjectKeyIdentifier = hash
-authorityKeyIdentifier = keyid:always,issuer
-basicConstraints = critical, CA:true, pathlen:0
-keyUsage = critical, digitalSignature, cRLSign, keyCertSign
-extendedKeyUsage = serverAuth
-";
 
 /// Metadata & filesystem paths for CoreFlow's local self-signed MITM Root CA.
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -70,8 +54,8 @@ pub fn ensure_or_generate_mitm_ca(
             set_unix_mode(&key_path, 0o600)?;
             set_unix_mode(&cert_path, 0o644)?;
             return Ok(MitmCaMaterial {
-                trust_command: build_macos_trust_command(&cert_path),
-                untrust_command: build_macos_untrust_command(&cert_path),
+                trust_command: build_platform_trust_command(&cert_path),
+                untrust_command: build_platform_untrust_command(&cert_path),
                 system_trusted: check_macos_system_keychain_trusted(&cert_path),
                 cert_pem_path: cert_path,
                 key_pem_path: key_path,
@@ -87,8 +71,8 @@ pub fn ensure_or_generate_mitm_ca(
     let fingerprint = compute_pem_cert_sha256_fingerprint(&cert_pem)?;
 
     Ok(MitmCaMaterial {
-        trust_command: build_macos_trust_command(&cert_path),
-        untrust_command: build_macos_untrust_command(&cert_path),
+        trust_command: build_platform_trust_command(&cert_path),
+        untrust_command: build_platform_untrust_command(&cert_path),
         system_trusted: check_macos_system_keychain_trusted(&cert_path),
         cert_pem_path: cert_path,
         key_pem_path: key_path,
@@ -97,20 +81,7 @@ pub fn ensure_or_generate_mitm_ca(
     })
 }
 
-fn resolve_openssl_bin() -> Result<&'static str, String> {
-    for cand in ["/usr/bin/openssl", "/opt/homebrew/bin/openssl", "/usr/local/bin/openssl"] {
-        if Path::new(cand).is_file() {
-            return Ok(cand);
-        }
-    }
-    #[cfg(unix)]
-    if unsafe { libc::geteuid() } == 0 {
-        return Err("特权模式下未找到受信绝对路径的 openssl 二进制".to_string());
-    }
-    Ok("openssl")
-}
-
-fn precreate_restricted_file(path: &Path, mode: u32) -> Result<(), String> {
+fn write_restricted_file(path: &Path, content: &[u8], mode: u32) -> Result<(), String> {
     let mut opts = fs::OpenOptions::new();
     opts.write(true).create_new(true);
     #[cfg(unix)]
@@ -120,77 +91,76 @@ fn precreate_restricted_file(path: &Path, mode: u32) -> Result<(), String> {
     }
     #[cfg(not(unix))]
     let _ = mode;
-    opts.open(path)
-        .map(|_| ())
-        .map_err(|e| format!("创建受限临时文件失败 ({}): {e}", path.display()))
+    let mut file = opts
+        .open(path)
+        .map_err(|e| format!("创建受限临时文件失败 ({}): {e}", path.display()))?;
+    file.write_all(content)
+        .and_then(|_| file.sync_all())
+        .map_err(|e| format!("写入受限临时文件失败 ({}): {e}", path.display()))?;
+    Ok(())
 }
 
+/// Generates a self-signed X.509 v3 ECDSA P-256 Root CA purely in Rust (`rcgen` + `ring`),
+/// requiring zero external `openssl` binary across Windows, macOS, and Linux.
 fn generate_x509_v3_ec_ca(
     mitm_dir: &Path,
     cert_path: &Path,
     key_path: &Path,
 ) -> Result<(), String> {
+    let today = Utc::now().date_naive();
+    let start = today.checked_sub_days(Days::new(1)).unwrap_or(today);
+    let end = today.checked_add_days(Days::new(825)).unwrap_or(today);
+
+    let mut params = rcgen::CertificateParams::default();
+    params.not_before = rcgen::date_time_ymd(start.year(), start.month() as u8, start.day() as u8);
+    params.not_after = rcgen::date_time_ymd(end.year(), end.month() as u8, end.day() as u8);
+    params.is_ca = rcgen::IsCa::Ca(rcgen::BasicConstraints::Constrained(0));
+    params.use_authority_key_identifier_extension = true;
+    params.key_usages = vec![
+        rcgen::KeyUsagePurpose::DigitalSignature,
+        rcgen::KeyUsagePurpose::KeyCertSign,
+        rcgen::KeyUsagePurpose::CrlSign,
+    ];
+    params.extended_key_usages = vec![rcgen::ExtendedKeyUsagePurpose::ServerAuth];
+    let mut dn = rcgen::DistinguishedName::new();
+    dn.push(rcgen::DnType::CommonName, CA_COMMON_NAME);
+    dn.push(rcgen::DnType::OrganizationName, "CoreFlow");
+    params.distinguished_name = dn;
+
+    let key_pair = rcgen::KeyPair::generate_for(&rcgen::PKCS_ECDSA_P256_SHA256)
+        .map_err(|e| format!("生成 EC P-256 Root CA 私钥失败: {e}"))?;
+    let cert = params
+        .self_signed(&key_pair)
+        .map_err(|e| format!("签发 X.509 v3 Root CA 证书失败: {e}"))?;
+    let key_pem = key_pair.serialize_pem();
+    let cert_pem = cert.pem();
+
     let nonce = uuid::Uuid::new_v4().simple();
-    let cnf_path = mitm_dir.join(format!(".coreflow-ca-{nonce}.cnf"));
     let tmp_cert = mitm_dir.join(format!(".coreflow-ca-{nonce}.crt.tmp"));
     let tmp_key = mitm_dir.join(format!(".coreflow-ca-{nonce}.key.tmp"));
 
-    precreate_restricted_file(&cnf_path, 0o600)?;
-    fs::write(&cnf_path, OPENSSL_V3_CA_CONFIG)
-        .map_err(|e| format!("写入临时 X.509 v3 配置文件失败: {e}"))?;
-    // Pre-create key file with 0o600 + O_NOFOLLOW BEFORE invoking openssl so private key is never world-readable.
-    precreate_restricted_file(&tmp_key, 0o600)?;
-    precreate_restricted_file(&tmp_cert, 0o644)?;
-
-    let openssl_bin = resolve_openssl_bin()?;
-
-    let output = Command::new(openssl_bin)
-        .arg("req")
-        .arg("-x509")
-        .arg("-newkey")
-        .arg("ec")
-        .arg("-pkeyopt")
-        .arg("ec_paramgen_curve:prime256v1")
-        .arg("-days")
-        .arg("825")
-        .arg("-nodes")
-        .arg("-sha256")
-        .arg("-config")
-        .arg(&cnf_path)
-        .arg("-extensions")
-        .arg("v3_ca")
-        .arg("-keyout")
-        .arg(&tmp_key)
-        .arg("-out")
-        .arg(&tmp_cert)
-        .output();
-
-    let _ = fs::remove_file(&cnf_path);
-
-    let output = output.map_err(|e| {
-        let _ = fs::remove_file(&tmp_cert);
+    if let Err(err) = write_restricted_file(&tmp_key, key_pem.as_bytes(), 0o600) {
         let _ = fs::remove_file(&tmp_key);
-        format!("调用系统 {openssl_bin} 生成 EC Root CA 失败: {e}")
-    })?;
-
-    if !output.status.success() {
-        let stderr = String::from_utf8_lossy(&output.stderr);
-        let _ = fs::remove_file(&tmp_cert);
+        return Err(err);
+    }
+    if let Err(err) = write_restricted_file(&tmp_cert, cert_pem.as_bytes(), 0o644) {
         let _ = fs::remove_file(&tmp_key);
-        return Err(format!(
-            "生成 X.509 v3 Root CA 失败 (exit={}): {}",
-            output.status,
-            stderr.trim()
-        ));
+        let _ = fs::remove_file(&tmp_cert);
+        return Err(err);
     }
 
     set_unix_mode(&tmp_key, 0o600)?;
     set_unix_mode(&tmp_cert, 0o644)?;
 
-    fs::rename(&tmp_key, key_path)
-        .map_err(|e| format!("落盘 CA 私钥失败 ({}): {e}", key_path.display()))?;
-    fs::rename(&tmp_cert, cert_path)
-        .map_err(|e| format!("落盘 CA 证书失败 ({}): {e}", cert_path.display()))?;
+    fs::rename(&tmp_key, key_path).map_err(|e| {
+        let _ = fs::remove_file(&tmp_key);
+        let _ = fs::remove_file(&tmp_cert);
+        format!("落盘 CA 私钥失败 ({}): {e}", key_path.display())
+    })?;
+    fs::rename(&tmp_cert, cert_path).map_err(|e| {
+        let _ = fs::remove_file(&tmp_cert);
+        format!("落盘 CA 证书失败 ({}): {e}", cert_path.display())
+    })?;
 
     set_unix_mode(key_path, 0o600)?;
     set_unix_mode(cert_path, 0o644)?;
@@ -227,6 +197,49 @@ pub fn compute_pem_cert_sha256_fingerprint(pem_text: &str) -> Result<String, Str
     let digest = Sha256::digest(&der_bytes);
     let parts: Vec<String> = digest.iter().map(|b| format!("{b:02X}")).collect();
     Ok(parts.join(":"))
+}
+
+/// Builds the platform-native root certificate trust command for the current OS.
+pub fn build_platform_trust_command(cert_path: &Path) -> String {
+    #[cfg(target_os = "macos")]
+    {
+        build_macos_trust_command(cert_path)
+    }
+    #[cfg(target_os = "windows")]
+    {
+        let clean: String = cert_path
+            .to_string_lossy()
+            .chars()
+            .filter(|c| !c.is_control() && *c != '"')
+            .collect();
+        format!("certutil -addstore -user Root \"{clean}\"")
+    }
+    #[cfg(not(any(target_os = "macos", target_os = "windows")))]
+    {
+        let quoted = shell_quote_path(cert_path);
+        format!(
+            "sudo cp {quoted} /usr/local/share/ca-certificates/coreflow-ca.crt && sudo update-ca-certificates"
+        )
+    }
+}
+
+/// Builds the platform-native root certificate removal command for the current OS.
+pub fn build_platform_untrust_command(cert_path: &Path) -> String {
+    #[cfg(target_os = "macos")]
+    {
+        build_macos_untrust_command(cert_path)
+    }
+    #[cfg(target_os = "windows")]
+    {
+        let _ = cert_path;
+        format!("certutil -delstore -user Root \"{CA_COMMON_NAME}\"")
+    }
+    #[cfg(not(any(target_os = "macos", target_os = "windows")))]
+    {
+        let _ = cert_path;
+        "sudo rm -f /usr/local/share/ca-certificates/coreflow-ca.crt && sudo update-ca-certificates"
+            .to_string()
+    }
 }
 
 /// Builds the exact macOS System Keychain root trust command with shell-safe path quoting.
@@ -508,23 +521,27 @@ mod tests {
             "coreflow_mitm_test_{}",
             uuid::Uuid::new_v4().simple()
         ));
-        let info1 = match ensure_or_generate_mitm_ca(&tmp_dir, false) {
-            Ok(i) => i,
-            Err(err) if !cfg!(target_os = "macos") && err.contains("openssl") => {
-                let _ = fs::remove_dir_all(&tmp_dir);
-                return;
-            }
-            Err(err) => panic!("generate Root CA failed: {err}"),
-        };
+        let info1 = ensure_or_generate_mitm_ca(&tmp_dir, false).expect("generate Root CA");
         assert!(info1.generated_now);
         assert!(info1.cert_pem_path.exists());
         assert!(info1.key_pem_path.exists());
         assert_eq!(info1.cert_fingerprint_sha256.split(':').count(), 32);
+        #[cfg(target_os = "macos")]
         assert!(
             info1
                 .trust_command
                 .starts_with("sudo security add-trusted-cert -d -r trustRoot -k /Library/Keychains/System.keychain ")
         );
+        #[cfg(target_os = "windows")]
+        assert!(info1.trust_command.starts_with("certutil -addstore -user Root "));
+        #[cfg(not(any(target_os = "macos", target_os = "windows")))]
+        assert!(info1.trust_command.contains("update-ca-certificates"));
+
+        // Verify generated PEM files contain valid headers
+        let cert_pem = fs::read_to_string(&info1.cert_pem_path).unwrap();
+        let key_pem = fs::read_to_string(&info1.key_pem_path).unwrap();
+        assert!(cert_pem.contains("-----BEGIN CERTIFICATE-----"));
+        assert!(key_pem.contains("-----BEGIN PRIVATE KEY-----"));
 
         #[cfg(unix)]
         {

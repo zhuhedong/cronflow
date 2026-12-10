@@ -18,6 +18,21 @@ use crate::{
     Result, TrafficInterceptor,
 };
 
+#[cfg(target_os = "windows")]
+fn hidden_win_command(program: &str) -> Command {
+    use std::os::windows::process::CommandExt;
+    const CREATE_NO_WINDOW: u32 = 0x0800_0000;
+    let mut cmd = Command::new(program);
+    cmd.creation_flags(CREATE_NO_WINDOW);
+    cmd
+}
+
+#[cfg(not(target_os = "windows"))]
+#[allow(dead_code)]
+fn hidden_win_command(program: &str) -> Command {
+    Command::new(program)
+}
+
 /// Backwards-compatible alias kept for cross-crate imports.
 pub type WinDivertPlaceholderBackend = WinTunSplitBackend;
 
@@ -180,7 +195,7 @@ impl TrafficInterceptor for WinTunSplitBackend {
             let tun_name = dev.name().unwrap_or_else(|_| "CoreFlowTun".to_string());
             let mut teardowns = Vec::new();
             for (add_args, del_args) in Self::build_windows_route_commands(&tun_name, &plan) {
-                let ok = Command::new("netsh")
+                let ok = hidden_win_command("netsh")
                     .args(&add_args)
                     .status()
                     .map(|s| s.success())
@@ -255,7 +270,7 @@ impl TrafficInterceptor for WinTunSplitBackend {
         let teardowns = std::mem::take(&mut *self.installed_cmds.lock());
         #[cfg(target_os = "windows")]
         for del_args in teardowns.into_iter().rev() {
-            let _ = Command::new("netsh").args(&del_args).status();
+            let _ = hidden_win_command("netsh").args(&del_args).status();
         }
         #[cfg(not(target_os = "windows"))]
         let _ = teardowns;
@@ -354,7 +369,7 @@ impl TrafficInterceptor for WinSystemProxyBackend {
         {
             let http_port = plan.http_port.unwrap_or(plan.mixed_port);
             for args in Self::build_enable_reg_commands(http_port, &plan.bypass_domains) {
-                Command::new("reg").args(&args).status()?;
+                hidden_win_command("reg").args(&args).status()?;
             }
             Ok(())
         }
@@ -374,7 +389,7 @@ impl TrafficInterceptor for WinSystemProxyBackend {
     async fn stop(&self) -> Result<()> {
         #[cfg(target_os = "windows")]
         {
-            let _ = Command::new("reg")
+            let _ = hidden_win_command("reg")
                 .args(Self::build_disable_reg_command())
                 .status();
         }
@@ -389,7 +404,7 @@ impl TrafficInterceptor for WinSystemProxyBackend {
 #[allow(dead_code)]
 fn lookup_windows_process_by_port(local_port: u16, is_tcp: bool) -> Option<RunningProcessInfo> {
     let proto = if is_tcp { "TCP" } else { "UDP" };
-    let out = Command::new("netstat").args(["-ano", "-p", proto]).output().ok()?;
+    let out = hidden_win_command("netstat").args(["-ano", "-p", proto]).output().ok()?;
     let text = String::from_utf8_lossy(&out.stdout);
     let needle = format!(":{local_port}");
     for line in text.lines() {
@@ -399,7 +414,7 @@ fn lookup_windows_process_by_port(local_port: u16, is_tcp: bool) -> Option<Runni
             if pid == 0 {
                 continue;
             }
-            let task = Command::new("tasklist")
+            let task = hidden_win_command("tasklist")
                 .args(["/FI", &format!("PID eq {pid}"), "/FO", "CSV", "/NH"])
                 .output()
                 .ok()?;

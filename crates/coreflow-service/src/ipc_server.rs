@@ -2590,12 +2590,15 @@ mod tests {
             } => {
                 assert!(Path::new(&info.cert_pem_path).exists());
                 assert!(!info.cert_fingerprint.is_empty());
+                #[cfg(target_os = "macos")]
                 assert!(info.trust_command.contains("security add-trusted-cert"));
+                #[cfg(target_os = "windows")]
+                assert!(info.trust_command.contains("certutil -addstore"));
+                #[cfg(not(any(target_os = "macos", target_os = "windows")))]
+                assert!(!info.trust_command.is_empty());
                 assert_eq!(info.captured_requests.len(), 1);
                 assert_eq!(info.captured_requests[0].host, "api.openai.com");
             }
-            IpcResult::Err { message, .. }
-                if !cfg!(target_os = "macos") && message.contains("openssl") => {}
             other => panic!("unexpected mitm ca info: {other:?}"),
         }
 

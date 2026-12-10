@@ -210,8 +210,10 @@ impl NetworkGuard {
             }
             #[cfg(target_os = "windows")]
             {
+                use std::os::windows::process::CommandExt;
                 let _ = Command::new("reg")
                     .args(coreflow_divert::windows::WinSystemProxyBackend::build_disable_reg_command())
+                    .creation_flags(0x0800_0000)
                     .status();
             }
             self.set_active_flags(None, false);
@@ -285,8 +287,10 @@ impl NetworkGuard {
         }
         #[cfg(target_os = "windows")]
         {
+            use std::os::windows::process::CommandExt;
             let _ = Command::new("reg")
                 .args(coreflow_divert::windows::WinSystemProxyBackend::build_disable_reg_command())
+                .creation_flags(0x0800_0000)
                 .status();
         }
 

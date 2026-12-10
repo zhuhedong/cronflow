@@ -129,8 +129,10 @@ impl SidecarManager {
             }
             #[cfg(windows)]
             {
+                use std::os::windows::process::CommandExt;
                 let _ = std::process::Command::new("taskkill")
                     .args(["/F", "/T", "/PID", &pid.to_string()])
+                    .creation_flags(0x0800_0000)
                     .output();
             }
         }
@@ -300,8 +302,10 @@ impl Drop for SidecarManager {
             }
             #[cfg(windows)]
             {
+                use std::os::windows::process::CommandExt;
                 let _ = std::process::Command::new("taskkill")
                     .args(["/F", "/T", "/PID", &st.child_pid.to_string()])
+                    .creation_flags(0x0800_0000)
                     .output();
             }
             let _ = fs::remove_file(&st.spec.pid_file);
@@ -723,6 +727,7 @@ async fn terminate_process_group(pgid: i32) {
     {
         let _ = tokio::process::Command::new("taskkill")
             .args(["/F", "/T", "/PID", &pgid.to_string()])
+            .creation_flags(0x0800_0000)
             .output()
             .await;
     }
