@@ -250,11 +250,75 @@ jobs:
           Write-Host "SHA-256 : $hash"
           Get-ChildItem -Path $bundleDir -Recurse | Format-Table Name, Length -AutoSize
 
-      - name: Upload Windows build artifact
+      - name: Build Inno Setup installer (.exe) and SHA-256 checksum
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = "Stop"
+          $bundleDir = Join-Path $PWD "target\bundle\coreflow-windows"
+          $distDir = Join-Path $PWD "dist"
+          $issPath = Join-Path $PWD "platforms\windows\coreflow.iss"
+          New-Item -ItemType Directory -Force -Path $distDir | Out-Null
+
+          $iscc = $null
+          $cmd = Get-Command iscc -ErrorAction SilentlyContinue
+          if ($cmd) {
+            $iscc = $cmd.Source
+          } elseif (Test-Path "C:\Program Files (x86)\Inno Setup 6\ISCC.exe") {
+            $iscc = "C:\Program Files (x86)\Inno Setup 6\ISCC.exe"
+          } elseif (Test-Path "C:\Program Files\Inno Setup 6\ISCC.exe") {
+            $iscc = "C:\Program Files\Inno Setup 6\ISCC.exe"
+          } else {
+            Write-Host "ISCC.exe not preinstalled; installing Inno Setup via Chocolatey..."
+            choco install innosetup -y --no-progress
+            $iscc = "C:\Program Files (x86)\Inno Setup 6\ISCC.exe"
+          }
+          if (-not (Test-Path $iscc)) {
+            throw "Failed to locate Inno Setup compiler (ISCC.exe)"
+          }
+
+          $cargoToml = Get-Content -Raw (Join-Path $PWD "Cargo.toml")
+          $crateVer = if ($cargoToml -match '(?m)^version\s*=\s*"([^"]+)"') { $Matches[1] } else { "0.1.0" }
+          $appVersion = if ($env:GITHUB_REF_TYPE -eq "tag") { $env:GITHUB_REF_NAME.TrimStart('v') } else { $crateVer }
+          $setupBase = if ($env:GITHUB_REF_TYPE -eq "tag") {
+            "CoreFlow-$($env:GITHUB_REF_NAME)-windows-x86_64-setup"
+          } else {
+            "CoreFlow-windows-x86_64-setup"
+          }
+
+          Write-Host "Compiling Inno Setup installer ($setupBase.exe, version=$appVersion) with $iscc..."
+          & $iscc `
+            "/DMyAppVersion=$appVersion" `
+            "/DSourceDir=$bundleDir" `
+            "/DOutputDir=$distDir" `
+            "/DOutputBaseFilename=$setupBase" `
+            $issPath
+          if ($LASTEXITCODE -ne 0) {
+            throw "ISCC.exe failed with exit code $LASTEXITCODE"
+          }
+
+          $setupName = "$setupBase.exe"
+          $setupPath = Join-Path $distDir $setupName
+          if (-not (Test-Path $setupPath)) {
+            throw "Expected installer not found: $setupPath"
+          }
+          $magic = [System.IO.File]::ReadAllBytes($setupPath)[0..1]
+          if ($magic[0] -ne 0x4D -or $magic[1] -ne 0x5A) {
+            throw "$setupName is not a valid Windows PE installer (missing MZ header)"
+          }
+          $setupHash = (Get-FileHash -Algorithm SHA256 -Path $setupPath).Hash.ToLowerInvariant()
+          Set-Content -Path "$setupPath.sha256" -Value "$setupHash  $setupName" -Encoding ASCII
+
+          $sizeMB = [math]::Round((Get-Item $setupPath).Length / 1MB, 2)
+          Write-Host "Packaged Installer: $setupName ($sizeMB MB)"
+          Write-Host "Installer SHA-256 : $setupHash"
+
+      - name: Upload Windows build artifacts
         uses: actions/upload-artifact@v4
         with:
           name: CoreFlow-windows-x86_64
           path: |
+            dist/CoreFlow-*-setup.exe
+            dist/CoreFlow-*-setup.exe.sha256
             dist/CoreFlow-*.zip
             dist/CoreFlow-*.zip.sha256
           retention-days: 30
@@ -264,6 +328,8 @@ jobs:
         uses: softprops/action-gh-release@v2
         with:
           files: |
+            dist/CoreFlow-*-setup.exe
+            dist/CoreFlow-*-setup.exe.sha256
             dist/CoreFlow-*.zip
             dist/CoreFlow-*.zip.sha256
           generate_release_notes: true

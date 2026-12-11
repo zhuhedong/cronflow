@@ -260,21 +260,81 @@ pub fn build_osascript_admin_command(
     ))
 }
 
-/// Enables or disables Launch at Login via `~/Library/LaunchAgents/com.coreflow.gui.plist`.
-/// Works cleanly on unnotarized macOS builds without requiring root privileges.
+/// Enables or disables Launch at Login:
+/// - macOS: `~/Library/LaunchAgents/com.coreflow.gui.plist` (works on unnotarized builds without root).
+/// - Windows: `HKCU\Software\Microsoft\Windows\CurrentVersion\Run` (`CoreFlow` value).
 pub fn set_launch_at_login(enabled: bool) -> Result<PathBuf, String> {
-    let plist_path = launch_agent_plist_path()?;
-    let exe_path = resolve_gui_executable_path()?;
-    set_launch_at_login_at_path(&plist_path, &exe_path, enabled)?;
-    Ok(plist_path)
+    #[cfg(target_os = "windows")]
+    {
+        use std::os::windows::process::CommandExt;
+        use std::process::Command;
+
+        const RUN_KEY: &str = r"HKCU\Software\Microsoft\Windows\CurrentVersion\Run";
+        const CREATE_NO_WINDOW: u32 = 0x0800_0000;
+        let exe_path = resolve_gui_executable_path()?;
+        let status = if enabled {
+            let clean_exe: String = exe_path
+                .to_string_lossy()
+                .chars()
+                .filter(|c| !c.is_control() && *c != '"')
+                .collect();
+            let value = format!("\"{clean_exe}\"");
+            Command::new("reg")
+                .args(["add", RUN_KEY, "/v", "CoreFlow", "/t", "REG_SZ", "/d", &value, "/f"])
+                .creation_flags(CREATE_NO_WINDOW)
+                .status()
+                .map_err(|e| format!("写入 Windows 开机自启注册表失败: {e}"))?
+        } else {
+            let st = Command::new("reg")
+                .args(["delete", RUN_KEY, "/v", "CoreFlow", "/f"])
+                .creation_flags(CREATE_NO_WINDOW)
+                .status()
+                .map_err(|e| format!("移除 Windows 开机自启注册表失败: {e}"))?;
+            // Exit code 1 simply means the value was already absent.
+            if st.success() || !is_launch_at_login_enabled() {
+                return Ok(exe_path);
+            }
+            st
+        };
+        if !status.success() {
+            return Err(format!("配置 Windows 开机自启失败 (exit={status})"));
+        }
+        Ok(exe_path)
+    }
+
+    #[cfg(not(target_os = "windows"))]
+    {
+        let plist_path = launch_agent_plist_path()?;
+        let exe_path = resolve_gui_executable_path()?;
+        set_launch_at_login_at_path(&plist_path, &exe_path, enabled)?;
+        Ok(plist_path)
+    }
 }
 
-/// Checks whether `~/Library/LaunchAgents/com.coreflow.gui.plist` exists with `RunAtLoad = true`.
+/// Checks whether Launch at Login is currently enabled on macOS (LaunchAgent) or Windows (HKCU Run).
 pub fn is_launch_at_login_enabled() -> bool {
-    let Ok(plist_path) = launch_agent_plist_path() else {
-        return false;
-    };
-    is_launch_at_login_enabled_at_path(&plist_path)
+    #[cfg(target_os = "windows")]
+    {
+        use std::os::windows::process::CommandExt;
+        use std::process::Command;
+
+        const RUN_KEY: &str = r"HKCU\Software\Microsoft\Windows\CurrentVersion\Run";
+        const CREATE_NO_WINDOW: u32 = 0x0800_0000;
+        Command::new("reg")
+            .args(["query", RUN_KEY, "/v", "CoreFlow"])
+            .creation_flags(CREATE_NO_WINDOW)
+            .output()
+            .map(|o| o.status.success())
+            .unwrap_or(false)
+    }
+
+    #[cfg(not(target_os = "windows"))]
+    {
+        let Ok(plist_path) = launch_agent_plist_path() else {
+            return false;
+        };
+        is_launch_at_login_enabled_at_path(&plist_path)
+    }
 }
 
 /// Dynamically shows or hides the macOS Dock icon at runtime without restarting the app.
