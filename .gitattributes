@@ -1,0 +1,5 @@
+# Templates embedded with include_str! (and compared byte-for-byte in tests) keep LF on every
+# platform, including Windows checkouts with core.autocrlf.
+*.plist text eol=lf
+*.service.in text eol=lf
+*.sh text eol=lf

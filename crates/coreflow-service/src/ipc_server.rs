@@ -3316,7 +3316,7 @@ async fn run_windows_named_pipe_server(
         let sids = crate::platform::load_windows_authorized_sids(&runtime.base_dir);
         if sids.is_empty() {
             tracing::warn!(
-                "No authorized desktop user SIDs in authorized_clients.json; only SYSTEM / Administrators can connect. Re-run --install-service from the desktop client."
+                "No authorized desktop user SIDs in authorized_clients.json; only processes running as the service account can connect. Re-run --install-service from the desktop client."
             );
         }
         sids
@@ -3352,10 +3352,12 @@ async fn run_windows_named_pipe_server(
 
         let client_sid = coreflow_ir::winsec::named_pipe_client_pid(connected.as_raw_handle())
             .and_then(coreflow_ir::winsec::process_user_sid);
+        // The service's own account (LocalSystem for the installed service) gains nothing by
+        // connecting; everyone else must be an installing user recorded in the manifest.
         let allowed = match client_sid.as_deref() {
+            Some(sid) if own_sid.as_deref() == Some(sid) => true,
             Some(sid) if privileged => authorized_sids.iter().any(|a| a == sid),
-            Some(sid) => own_sid.as_deref() == Some(sid),
-            None => false,
+            _ => false,
         };
         if !allowed {
             tracing::warn!(
@@ -3974,12 +3976,16 @@ mod tests {
         {
             IpcResult::Ok {
                 data: IpcResponseData::FetchedSubscription(sub),
-            } => {
+            } if !is_privileged_process() => {
                 assert_eq!(sub.nodes.len(), 1);
                 assert_eq!(sub.nodes[0].group, "TestSub");
                 assert_eq!(sub.upload_bytes, 100);
                 assert_eq!(sub.download_bytes, 200);
                 assert_eq!(sub.total_bytes, Some(1000));
+            }
+            // Elevated test runs (e.g. Windows CI) take the privileged path: client work is refused.
+            IpcResult::Err { code, .. } if is_privileged_process() => {
+                assert_eq!(code, "HANDLED_BY_CLIENT");
             }
             other => panic!("unexpected subscription fetch result: {other:?}"),
         }

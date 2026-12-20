@@ -797,7 +797,10 @@ mod tests {
     #[test]
     fn test_bundled_launchd_plist_template_matches_renderer() {
         let template = include_str!("../../../platforms/macos/com.coreflow.service.plist");
-        assert_eq!(template, render_launchd_plist(INSTALLED_SERVICE_BIN));
+        assert_eq!(
+            template.replace("\r\n", "\n"),
+            render_launchd_plist(INSTALLED_SERVICE_BIN)
+        );
     }
 
     #[test]
