@@ -13,20 +13,48 @@
 - **`crates/coreflow-gui`**：基于 `gpui-kit` 的纯原生 GPU 渲染工作台（总览、节点/订阅/策略池、多跳链式编排、精细分流与 On-Demand、连接与审计监控、设置六大模块）、**动态系统菜单栏控制中心**（实时上下行网速显示 + 路由模式/内核模式/策略组与节点快捷切换菜单）、**Theme Hub 双模主题商店**（6 套日夜双模精选主题 + 自定义 `.json` 主题扩展）与多行代码覆写编辑器。
 - **`xtask`**：跨平台分发打包工具（自动封装内置代理内核、一键生成 macOS `.app` 与 `.dmg` 磁盘镜像，以及 Linux / Windows 分发目录）。
 
+## 平台支持
+
+| | macOS | Windows | Linux |
+| :--- | :--- | :--- | :--- |
+| 系统代理模式（免提权） | 支持 | 支持（WinINet） | 支持（GNOME / KDE） |
+| TUN 模式 | 支持（LaunchDaemon） | 支持（SCM 系统服务 + Wintun） | 支持（systemd + TUN） |
+| 安装包 | 分架构 `.dmg` | `.zip` + 安装器 | `.tar.gz` + `.deb` |
+
+Network Extension（方案 B）尚未实现。「HTTP 抓包」只记录明文 HTTP 请求与 HTTPS `CONNECT` 目标，不解密 HTTPS，也不需要安装根证书。
+
+## 安全模型
+
+- 系统服务（root / LocalSystem）只接受安装时授权的客户端：macOS 校验审计令牌对应代码签名（需 Hardened Runtime + Team ID 或登记的 CDHash），Linux 只接受授权安装的桌面用户 UID，Windows 的命名管道与令牌只授权给安装用户 SID。应用升级或重新编译后若被拒绝，客户端会提示重新执行「一键授权启用守护服务」并临时改用免提权的用户态服务。
+- 系统服务以安全策略收口内核配置：日志 / 缓存 / 外部 UI 等文件路径不得逃出内核工作目录，禁止拉起外部程序的出站；JS 覆写在 `nobody` 沙箱（macOS / Linux）或无权限 Deno（Windows）中执行，绝不在 root / SYSTEM 进程内运行。
+- 订阅拉取、WebDAV、出口检测、更新检查都在桌面客户端进程中完成，系统服务不处理这些网络请求。
+
 ## 快速开始
 
 ```bash
-# 1. 运行全工作区编译与测试
+# 1. 运行全工作区编译与测试（工具链由 rust-toolchain.toml 固定为 1.100.1，MSRV 1.92）
 cargo build --workspace
 cargo test --workspace
+# 使用真实内核做配置校验测试（目录内放 sing-box / mihomo / xray 与 geoip.dat / geosite.dat）
+python3 scripts/ci/fetch_cores.py --os macos --arch arm64 --out cores
+COREFLOW_TEST_CORES_DIR=$PWD/cores cargo test --workspace
 
 # 2. 直接启动纯原生桌面客户端（未安装系统服务时将自动在后台拉起免 root 守护进程，系统代理即开即用；
 #    如需 TUN 虚拟网卡全局分流，可在客户端内点击「一键授权启用 TUN 服务」弹窗完成安装）
 cargo run -p coreflow-gui
 
-# 3. 打包 CoreFlow.app 及 CoreFlow.dmg 安装镜像（自动内置可用代理内核）
-cargo run -p xtask -- bundle-macos --release --dmg
+# 3. 打包（自动内置 ./cores 中的内核与许可证文件）
+cargo xtask bundle-macos --release --dmg --cores-dir ./cores
+cargo xtask bundle-linux --release --cores-dir ./cores --deb     # 在 Linux 上执行
+cargo xtask bundle-windows --release --cores-dir .\cores        # 在 Windows 上执行，再用 platforms/windows/coreflow.iss 生成安装器
 
 # 4. 终端急救：任何异常情况下一键恢复宿主机 DNS、路由与系统代理
 sudo ./target/release/coreflow-service --recover-network
 ```
+
+## 开发约定
+
+- 提交前执行 `cargo fmt --all`、`cargo clippy --workspace --all-targets -- -D warnings` 与 `cargo test --workspace`；修改 `Cargo.lock` 后执行 `cargo xtask licenses` 更新 `licenses/RUST_DEPENDENCIES.md`。
+- CI（`.github/workflows/ci.yml`）在 macOS、Linux、Windows 三平台全部通过后才会发布标签版本；更新检查使用的发布仓库由构建期 `COREFLOW_RELEASE_REPO` 决定（CI 自动设为当前仓库）。
+- 许可证：CoreFlow 采用 Apache-2.0（`LICENSE`）；随包分发的第三方内核许可证见 `THIRD_PARTY_NOTICES.md` 与 `licenses/`。
+

@@ -18,10 +18,7 @@ const CANONICAL_SERVICES: [&str; 7] = [
     "OpenAI", "Claude", "Gemini", "Netflix", "YouTube", "Disney+", "TikTok",
 ];
 
-pub fn render_ip_intel_panel(
-    app: &CoreFlowApp,
-    cx: &mut Context<CoreFlowApp>,
-) -> impl IntoElement {
+pub fn render_ip_intel_panel(app: &CoreFlowApp, cx: &mut Context<CoreFlowApp>) -> impl IntoElement {
     let theme = cx.theme().clone();
     let store = &app.store;
     let lang = store.ui_lang;
@@ -190,13 +187,13 @@ pub fn render_ip_intel_panel(
                                 .flex_wrap()
                                 .items_center()
                                 .gap_2()
+                                .child(div().text_xs().text_color(theme.foreground).child(geo_str))
                                 .child(
                                     div()
                                         .text_xs()
-                                        .text_color(theme.foreground)
-                                        .child(geo_str),
+                                        .text_color(theme.muted_foreground)
+                                        .child("·"),
                                 )
-                                .child(div().text_xs().text_color(theme.muted_foreground).child("·"))
                                 .child(
                                     div()
                                         .font_family(MONO_FONT)
@@ -210,12 +207,11 @@ pub fn render_ip_intel_panel(
                     h_flex()
                         .items_center()
                         .gap_2()
-                        .child(
-                            div()
-                                .text_xs()
-                                .text_color(theme.muted_foreground)
-                                .child(tr(lang, "本机内网", "LAN")),
-                        )
+                        .child(div().text_xs().text_color(theme.muted_foreground).child(tr(
+                            lang,
+                            "本机内网",
+                            "LAN",
+                        )))
                         .child(mono_tag(lan_summary, cx)),
                 );
 
@@ -234,8 +230,9 @@ pub fn render_ip_intel_panel(
                 rep.services.clone()
             };
 
-            container = container.child(summary_row).children(
-                items.into_iter().enumerate().map(|(idx, item)| {
+            container = container
+                .child(summary_row)
+                .children(items.into_iter().enumerate().map(|(idx, item)| {
                     let status_label = unlock_status_label(lang, item.status);
                     let (dot_col, pill_col) = match item.status {
                         ServiceUnlockStatus::Unlocked => (theme.success, theme.success),
@@ -286,8 +283,7 @@ pub fn render_ip_intel_panel(
                                         .child(latency_str),
                                 ),
                         )
-                }),
-            );
+                }));
         }
     }
 
@@ -298,7 +294,10 @@ pub fn render_ip_intel_panel(
         .child(section_bar_with_icon(
             "sec-ico-ip-intel",
             KubaiIconName::Globe,
-            format!("{} · {}", dict.section_ip_intel, dict.section_streaming_unlock),
+            format!(
+                "{} · {}",
+                dict.section_ip_intel, dict.section_streaming_unlock
+            ),
             meta,
             Some(check_btn),
             cx,

@@ -6,7 +6,10 @@ use std::process::Command;
 use clap::{Parser, Subcommand};
 
 #[derive(Parser)]
-#[command(name = "xtask", about = "CoreFlow 跨平台构建、内核内置封装与安装包打包工具")]
+#[command(
+    name = "xtask",
+    about = "CoreFlow 跨平台构建、内核内置封装与安装包打包工具"
+)]
 struct Cli {
     #[command(subcommand)]
     cmd: Cmd,
@@ -42,6 +45,14 @@ enum Cmd {
         /// Cargo 目标 triple（在非 Linux 宿主机打包时必须显式提供 *-linux-*）
         #[arg(long)]
         target: Option<String>,
+        /// 额外通过 dpkg-deb 生成 target/bundle/coreflow_<版本>_<架构>.deb
+        #[arg(long)]
+        deb: bool,
+    },
+    /// 重新生成 licenses/RUST_DEPENDENCIES.md（--check：仅校验是否与 Cargo.lock 一致）
+    Licenses {
+        #[arg(long)]
+        check: bool,
     },
     /// 组装 Windows 便携分发目录（含 GUI、后台服务与预置内核目录）
     BundleWindows {
@@ -158,13 +169,127 @@ fn main() -> anyhow::Result<()> {
             release,
             cores_dir,
             target,
-        } => bundle_linux(release, cores_dir, target.as_deref()),
+            deb,
+        } => bundle_linux(release, cores_dir, target.as_deref(), deb),
         Cmd::BundleWindows {
             release,
             cores_dir,
             target,
         } => bundle_windows(release, cores_dir, target.as_deref()),
+        Cmd::Licenses { check } => generate_dependency_licenses(check),
     }
+}
+
+/// Renders the license table of every crate compiled into the shipped binaries (normal and build
+/// dependencies of the workspace members across all targets).
+fn render_dependency_licenses(metadata: &serde_json::Value) -> anyhow::Result<String> {
+    use std::collections::{BTreeSet, HashMap, HashSet};
+
+    let workspace: HashSet<&str> = metadata["workspace_members"]
+        .as_array()
+        .ok_or_else(|| anyhow::anyhow!("cargo metadata: missing workspace_members"))?
+        .iter()
+        .filter_map(|v| v.as_str())
+        .collect();
+    let nodes: HashMap<&str, &serde_json::Value> = metadata["resolve"]["nodes"]
+        .as_array()
+        .ok_or_else(|| anyhow::anyhow!("cargo metadata: missing resolve graph"))?
+        .iter()
+        .filter_map(|n| Some((n["id"].as_str()?, n)))
+        .collect();
+    let packages: HashMap<&str, &serde_json::Value> = metadata["packages"]
+        .as_array()
+        .ok_or_else(|| anyhow::anyhow!("cargo metadata: missing packages"))?
+        .iter()
+        .filter_map(|p| Some((p["id"].as_str()?, p)))
+        .collect();
+
+    let mut seen: HashSet<&str> = HashSet::new();
+    let mut stack: Vec<&str> = workspace.iter().copied().collect();
+    while let Some(id) = stack.pop() {
+        if !seen.insert(id) {
+            continue;
+        }
+        let Some(node) = nodes.get(id) else {
+            continue;
+        };
+        for dep in node["deps"].as_array().into_iter().flatten() {
+            let shipped = dep["dep_kinds"]
+                .as_array()
+                .into_iter()
+                .flatten()
+                .any(|k| k["kind"].is_null() || k["kind"].as_str() == Some("build"));
+            if shipped && let Some(pkg) = dep["pkg"].as_str() {
+                stack.push(pkg);
+            }
+        }
+    }
+
+    let mut rows: BTreeSet<(String, String, String, String)> = BTreeSet::new();
+    for id in seen.iter().filter(|id| !workspace.contains(*id)) {
+        let Some(pkg) = packages.get(id) else {
+            continue;
+        };
+        let name = pkg["name"].as_str().unwrap_or_default().to_string();
+        let license = pkg["license"]
+            .as_str()
+            .map(str::to_string)
+            .unwrap_or_else(|| "see crate license file".to_string());
+        rows.insert((
+            name.to_ascii_lowercase(),
+            format!(
+                "| {name} | {} | {license} | {} |",
+                pkg["version"].as_str().unwrap_or_default(),
+                pkg["repository"].as_str().unwrap_or_default()
+            ),
+            String::new(),
+            String::new(),
+        ));
+    }
+
+    let mut out = String::from(
+        "# Rust dependencies\n\n\
+Crates compiled into the CoreFlow binaries (normal and build dependencies of the workspace,\n\
+all target platforms), with the SPDX license expression declared by each crate.\n\
+Regenerate with `cargo xtask licenses` after changing `Cargo.lock`.\n\n\
+| Crate | Version | License | Repository |\n|---|---|---|---|\n",
+    );
+    for (_, line, _, _) in rows {
+        out.push_str(&line);
+        out.push('\n');
+    }
+    Ok(out)
+}
+
+fn generate_dependency_licenses(check: bool) -> anyhow::Result<()> {
+    let root = workspace_root();
+    let output = Command::new(std::env::var("CARGO").unwrap_or_else(|_| "cargo".to_string()))
+        .args(["metadata", "--format-version", "1", "--locked"])
+        .current_dir(&root)
+        .output()?;
+    if !output.status.success() {
+        anyhow::bail!(
+            "cargo metadata failed: {}",
+            String::from_utf8_lossy(&output.stderr)
+        );
+    }
+    let metadata: serde_json::Value = serde_json::from_slice(&output.stdout)?;
+    let rendered = render_dependency_licenses(&metadata)?;
+    let path = root.join("licenses/RUST_DEPENDENCIES.md");
+    if check {
+        let current = fs::read_to_string(&path).unwrap_or_default();
+        if current != rendered {
+            anyhow::bail!(
+                "{} is out of date; run `cargo xtask licenses`",
+                path.display()
+            );
+        }
+        println!("{} is up to date", path.display());
+    } else {
+        fs::write(&path, rendered)?;
+        println!("Wrote {}", path.display());
+    }
+    Ok(())
 }
 
 fn workspace_root() -> PathBuf {
@@ -216,7 +341,9 @@ fn ensure_bundle_target_compatible(
                 );
             }
             BundleArch::host().ok_or_else(|| {
-                anyhow::anyhow!("无法识别当前宿主机 CPU 架构，请通过 `--target` 显式指定目标 triple")
+                anyhow::anyhow!(
+                    "无法识别当前宿主机 CPU 架构，请通过 `--target` 显式指定目标 triple"
+                )
             })
         }
     }
@@ -332,11 +459,7 @@ fn matches_expected_binary_header(
     }
 }
 
-fn file_matches_os_binary(
-    path: &Path,
-    expected_os: BundleOs,
-    expected_arch: BundleArch,
-) -> bool {
+fn file_matches_os_binary(path: &Path, expected_os: BundleOs, expected_arch: BundleArch) -> bool {
     let Ok(mut f) = fs::File::open(path) else {
         return false;
     };
@@ -356,7 +479,9 @@ fn file_matches_os_binary(
 fn codesign_flag_args(identity: &str) -> Vec<&str> {
     let id = identity.trim();
     if id == "-" || id.is_empty() {
-        vec!["--force", "--sign", "-"]
+        // Ad-hoc signatures also enable the Hardened Runtime so the privileged daemon's CDHash pin
+        // cannot be bypassed with `DYLD_INSERT_LIBRARIES` injection into a trusted client.
+        vec!["--force", "--options", "runtime", "--sign", "-"]
     } else {
         vec![
             "--force",
@@ -371,10 +496,7 @@ fn codesign_flag_args(identity: &str) -> Vec<&str> {
 
 fn run_codesign(identity: &str, target: &Path) -> anyhow::Result<()> {
     let args = codesign_flag_args(identity);
-    let status = Command::new("codesign")
-        .args(&args)
-        .arg(target)
-        .status()?;
+    let status = Command::new("codesign").args(&args).arg(target).status()?;
     if !status.success() {
         anyhow::bail!("codesign 签名失败: {} (status={status})", target.display());
     }
@@ -441,6 +563,7 @@ fn bundle_macos(
         BundleOs::Macos,
         expected_arch,
     )?;
+    copy_license_files(&root, &res_dir.join("licenses"))?;
 
     if cfg!(target_os = "macos") {
         // Inside-out signing: sign embedded cores & helper binaries first, then main executable, then .app bundle
@@ -514,6 +637,7 @@ fn bundle_linux(
     release: bool,
     custom_cores_dir: Option<PathBuf>,
     target: Option<&str>,
+    deb: bool,
 ) -> anyhow::Result<()> {
     let expected_arch = ensure_bundle_target_compatible(BundleOs::Linux, target)?;
     build_workspace_bins(release, target)?;
@@ -546,6 +670,7 @@ fn bundle_linux(
         BundleOs::Linux,
         expected_arch,
     )?;
+    copy_license_files(&root, &out_dir.join("licenses"))?;
 
     // Bundle scalable SVG and high-DPI PNG icons for Linux desktop environments
     let svg_icon_src = root.join("platforms/macos/AppIcon.svg");
@@ -557,20 +682,12 @@ fn bundle_linux(
         fs::copy(&png_icon_src, out_dir.join("coreflow.png"))?;
     }
 
-    let systemd_unit = r#"[Unit]
-Description=CoreFlow Privileged Proxy & TUN Service
-After=network-online.target
-Wants=network-online.target
-
-[Service]
-Type=simple
-ExecStart=/opt/coreflow/coreflow-service
-Restart=always
-RestartSec=2
-
-[Install]
-WantedBy=multi-user.target
-"#;
+    // Same hardened template `coreflow-service --install-systemd` renders.
+    let systemd_unit =
+        fs::read_to_string(root.join("platforms/linux/coreflow-service.service.in"))?
+            .replace("@BINARY_PATH@", "/opt/coreflow/coreflow-service")
+            .replace("@DATA_DIR@", "/var/lib/coreflow")
+            .replace("@NOFILE_LIMIT@", "65536");
     fs::write(out_dir.join("coreflow-service.service"), systemd_unit)?;
 
     let desktop_entry = r#"[Desktop Entry]
@@ -592,7 +709,100 @@ MimeType=x-scheme-handler/coreflow;x-scheme-handler/clash;x-scheme-handler/clash
         expected_arch,
         bundled.len()
     );
+    if deb {
+        let deb_path = build_deb_package(&root, &out_dir, expected_arch)?;
+        println!("Debian 安装包已生成: {}", deb_path.display());
+    }
     Ok(())
+}
+
+fn copy_dir_recursive(src: &Path, dst: &Path) -> anyhow::Result<()> {
+    fs::create_dir_all(dst)?;
+    for entry in fs::read_dir(src)? {
+        let entry = entry?;
+        let target = dst.join(entry.file_name());
+        let ty = entry.file_type()?;
+        if ty.is_dir() {
+            copy_dir_recursive(&entry.path(), &target)?;
+        } else if ty.is_file() {
+            fs::copy(entry.path(), &target)?;
+        }
+    }
+    Ok(())
+}
+
+/// Debian `control` file for the CoreFlow package.
+fn render_deb_control(version: &str, arch: BundleArch) -> String {
+    let deb_arch = match arch {
+        BundleArch::X86_64 => "amd64",
+        BundleArch::Aarch64 => "arm64",
+    };
+    format!(
+        "Package: coreflow\n\
+Version: {version}\n\
+Architecture: {deb_arch}\n\
+Maintainer: CoreFlow maintainers <coreflow@users.noreply.github.com>\n\
+Section: net\n\
+Priority: optional\n\
+Depends: libc6, libdbus-1-3, libfontconfig1, libxkbcommon0, libwayland-client0, pkexec | policykit-1\n\
+Homepage: https://github.com/zhuhedong/cronflow\n\
+Description: Cross-platform native proxy client\n \
+CoreFlow manages sing-box, Mihomo and Xray-core with system proxy and TUN modes.\n \
+The privileged TUN service is installed from the app through pkexec and is bound to the\n \
+desktop user who authorized it.\n"
+    )
+}
+
+/// Builds `coreflow_<version>_<arch>.deb` from the Linux bundle directory with `dpkg-deb`.
+fn build_deb_package(root: &Path, bundle_dir: &Path, arch: BundleArch) -> anyhow::Result<PathBuf> {
+    #[cfg(unix)]
+    use std::os::unix::fs::PermissionsExt;
+
+    let version = env!("CARGO_PKG_VERSION");
+    let stage = cargo_target_base(root).join("bundle/deb-stage");
+    if stage.exists() {
+        fs::remove_dir_all(&stage)?;
+    }
+    copy_dir_recursive(bundle_dir, &stage.join("opt/coreflow"))?;
+    let apps = stage.join("usr/share/applications");
+    fs::create_dir_all(&apps)?;
+    fs::copy(
+        bundle_dir.join("coreflow.desktop"),
+        apps.join("coreflow.desktop"),
+    )?;
+    let svg = bundle_dir.join("coreflow.svg");
+    if svg.is_file() {
+        let icons = stage.join("usr/share/icons/hicolor/scalable/apps");
+        fs::create_dir_all(&icons)?;
+        fs::copy(&svg, icons.join("coreflow.svg"))?;
+    }
+    let debian = stage.join("DEBIAN");
+    fs::create_dir_all(&debian)?;
+    fs::write(debian.join("control"), render_deb_control(version, arch))?;
+    // Stop the privileged service (installed from the app) before its files are removed.
+    let prerm = "#!/bin/sh\nset -e\nif [ \"$1\" = remove ] && command -v systemctl >/dev/null 2>&1; then\n  systemctl disable --now coreflow-service >/dev/null 2>&1 || true\nfi\nexit 0\n";
+    fs::write(debian.join("prerm"), prerm)?;
+    #[cfg(unix)]
+    {
+        fs::set_permissions(&debian, fs::Permissions::from_mode(0o755))?;
+        fs::set_permissions(debian.join("prerm"), fs::Permissions::from_mode(0o755))?;
+    }
+
+    let deb_arch = match arch {
+        BundleArch::X86_64 => "amd64",
+        BundleArch::Aarch64 => "arm64",
+    };
+    let out = cargo_target_base(root).join(format!("bundle/coreflow_{version}_{deb_arch}.deb"));
+    let status = Command::new("dpkg-deb")
+        .args(["--build", "--root-owner-group"])
+        .arg(&stage)
+        .arg(&out)
+        .status()
+        .map_err(|e| anyhow::anyhow!("无法运行 dpkg-deb（请在 Debian/Ubuntu 上打包）: {e}"))?;
+    if !status.success() {
+        anyhow::bail!("dpkg-deb 打包失败 (status={status})");
+    }
+    Ok(out)
 }
 
 fn bundle_windows(
@@ -634,6 +844,7 @@ fn bundle_windows(
         BundleOs::Windows,
         expected_arch,
     )?;
+    copy_license_files(&root, &out_dir.join("licenses"))?;
 
     // Copy optional wintun.dll next to coreflow-service.exe when pre-staged in cores_dir (must match target arch)
     for dir in custom_cores_dir
@@ -654,6 +865,24 @@ fn bundle_windows(
         expected_arch,
         bundled.len()
     );
+    Ok(())
+}
+
+/// Ships CoreFlow's license plus the licenses / source notices of the bundled third-party cores
+/// (GPL-3.0 sing-box & mihomo, MPL-2.0 Xray-core, Wintun prebuilt binaries license).
+fn copy_license_files(root: &Path, dst_dir: &Path) -> anyhow::Result<()> {
+    fs::create_dir_all(dst_dir)?;
+    fs::copy(root.join("LICENSE"), dst_dir.join("LICENSE"))?;
+    fs::copy(
+        root.join("THIRD_PARTY_NOTICES.md"),
+        dst_dir.join("THIRD_PARTY_NOTICES.md"),
+    )?;
+    for entry in fs::read_dir(root.join("licenses"))? {
+        let entry = entry?;
+        if entry.file_type()?.is_file() {
+            fs::copy(entry.path(), dst_dir.join(entry.file_name()))?;
+        }
+    }
     Ok(())
 }
 
@@ -691,6 +920,19 @@ fn copy_available_cores(
                 let dst = dst_cores_dir.join(&fname);
                 copy_executable(&src, &dst)?;
                 copied.push(dst);
+                // Xray-core resolves `geoip:` / `geosite:` rules from data files next to its binary.
+                if bin_base == "xray" {
+                    for data in ["geoip.dat", "geosite.dat"] {
+                        let data_src = dir.join(data);
+                        if !data_src.is_file() {
+                            anyhow::bail!(
+                                "{} 缺少 Xray 规则数据文件 {data}（请与 xray 一同放入内核目录）",
+                                dir.display()
+                            );
+                        }
+                        fs::copy(&data_src, dst_cores_dir.join(data))?;
+                    }
+                }
                 break;
             }
         }
@@ -898,7 +1140,13 @@ mod tests {
 
     #[test]
     fn codesign_flags_enable_hardened_runtime_for_developer_id() {
-        assert_eq!(codesign_flag_args("-"), vec!["--force", "--sign", "-"]);
+        let control = render_deb_control("1.2.3", BundleArch::X86_64);
+        assert!(control.contains("Package: coreflow\nVersion: 1.2.3\nArchitecture: amd64\n"));
+        assert!(control.ends_with('\n'));
+        assert_eq!(
+            codesign_flag_args("-"),
+            vec!["--force", "--options", "runtime", "--sign", "-"]
+        );
         assert_eq!(
             codesign_flag_args("Developer ID Application: CoreFlow (TEAMID)"),
             vec![
@@ -924,11 +1172,9 @@ mod tests {
                 .unwrap(),
             BundleArch::Aarch64
         );
-        assert!(ensure_bundle_target_compatible(
-            BundleOs::Linux,
-            Some("aarch64-apple-darwin")
-        )
-        .is_err());
+        assert!(
+            ensure_bundle_target_compatible(BundleOs::Linux, Some("aarch64-apple-darwin")).is_err()
+        );
         assert_eq!(
             ensure_bundle_target_compatible(BundleOs::Windows, Some("x86_64-pc-windows-msvc"))
                 .unwrap(),
@@ -939,11 +1185,10 @@ mod tests {
                 .unwrap(),
             BundleArch::Aarch64
         );
-        assert!(ensure_bundle_target_compatible(
-            BundleOs::Linux,
-            Some("riscv64gc-unknown-linux-gnu")
-        )
-        .is_err());
+        assert!(
+            ensure_bundle_target_compatible(BundleOs::Linux, Some("riscv64gc-unknown-linux-gnu"))
+                .is_err()
+        );
         assert_eq!(BundleOs::Windows.exe_suffix(), ".exe");
         assert_eq!(BundleOs::Linux.exe_suffix(), "");
     }

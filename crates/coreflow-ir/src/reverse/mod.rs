@@ -235,7 +235,7 @@ pub fn export_vps_server_config(
 
                 let uses_tls_files = if domain_is_ip {
                     warnings.push(
-                        "当前 Hysteria2 节点未配置有效域名（为 IP 地址），无法通过 ACME 自动签发证书，已切换为静态证书文件配置。".to_string(),
+                        crate::i18n::tr("当前 Hysteria2 节点未配置有效域名（为 IP 地址），无法通过 ACME 自动签发证书，已切换为静态证书文件配置。", "This Hysteria2 node uses an IP address instead of a domain, so ACME cannot issue a certificate; switched to static certificate files.").to_string(),
                     );
                     let (cert, key) = resolve_tls_cert_and_key_paths(node);
                     let mut tls_map = serde_yaml::Mapping::new();
@@ -354,9 +354,10 @@ pub fn export_vps_server_config(
 
                 firewall_commands.push(format!("ufw allow {listen_port}/udp"));
                 if let Some(hop) = &cfg.port_hopping {
-                    firewall_commands.push(format!(
-                        "iptables -t nat -A PREROUTING -i eth0 -p udp --dport {}:{} -j DNAT --to-destination :{listen_port}",
-                        hop.start_port, hop.end_port
+                    firewall_commands.extend(port_hopping_redirect_commands(
+                        hop.start_port,
+                        hop.end_port,
+                        listen_port,
                     ));
                     firewall_commands.push(format!(
                         "nft add rule inet nat prerouting udp dport {}-{} redirect to :{listen_port}",
@@ -375,7 +376,11 @@ pub fn export_vps_server_config(
                 })
             }
             _ => Err(IrError::Unsupported(
-                "Hysteria2 YAML 导出仅适用于 Hysteria2 节点".to_string(),
+                crate::i18n::tr(
+                    "Hysteria2 YAML 导出仅适用于 Hysteria2 节点",
+                    "Hysteria2 YAML export only applies to Hysteria2 nodes",
+                )
+                .to_string(),
             )),
         },
     }
@@ -397,7 +402,7 @@ fn build_singbox_inbound(
                     Some(pk) if !pk.is_empty() => pk.clone(),
                     _ => {
                         let kp = generate_reality_keypair();
-                        warnings.push("节点未保存 Reality 私钥，已现场生成一对新密钥，请同步更新客户端公钥。".to_string());
+                        warnings.push(crate::i18n::tr("节点未保存 Reality 私钥，已现场生成一对新密钥，请同步更新客户端公钥。", "The node has no saved Reality private key; a new key pair was generated, so update the client public key.").to_string());
                         let pk = kp.private_key.clone();
                         *generated_kp = Some(kp);
                         pk
@@ -482,9 +487,10 @@ fn build_singbox_inbound(
                 });
             }
             if let Some(hop) = &cfg.port_hopping {
-                firewall_commands.push(format!(
-                    "iptables -t nat -A PREROUTING -i eth0 -p udp --dport {}:{} -j DNAT --to-destination :{listen_port}",
-                    hop.start_port, hop.end_port
+                firewall_commands.extend(port_hopping_redirect_commands(
+                    hop.start_port,
+                    hop.end_port,
+                    listen_port,
                 ));
             }
             Ok((inbound, false, true, true))
@@ -525,8 +531,9 @@ fn build_singbox_inbound(
             if let Some(plugin) = &cfg.plugin
                 && !plugin.trim().is_empty()
             {
-                warnings.push(format!(
-                    "节点配置了 SIP003 插件 ({plugin})，sing-box 服务端模板未自动集成外置插件进程，请在服务端单独部署对应插件。"
+                warnings.push(crate::trf!(
+                    "节点配置了 SIP003 插件 ({plugin})，sing-box 服务端模板未自动集成外置插件进程，请在服务端单独部署对应插件。",
+"The node uses the SIP003 plugin ({plugin}); the sing-box server template does not run external plugins, so deploy the plugin on the server separately."
                 ));
             }
             let inbound = json!({
@@ -547,12 +554,12 @@ fn build_singbox_inbound(
                 .clone()
                 .filter(|s| !s.is_empty())
                 .unwrap_or_else(|| {
-                    warnings.push("未填写 WireGuard 服务端私钥，已使用占位符 <SERVER_PRIVATE_KEY>。".to_string());
+                    warnings.push(crate::i18n::tr("未填写 WireGuard 服务端私钥，已使用占位符 <SERVER_PRIVATE_KEY>。", "No WireGuard server private key was given; using the placeholder <SERVER_PRIVATE_KEY>.").to_string());
                     "<SERVER_PRIVATE_KEY>".to_string()
                 });
             let client_pub = derive_wireguard_public_key(&cfg.private_key).unwrap_or_else(|| {
                 warnings.push(
-                    "客户端 WireGuard 私钥不是标准 32 字节 Base64，已使用占位符 <CLIENT_DERIVED_PUBLIC_KEY>。".to_string(),
+                    crate::i18n::tr("客户端 WireGuard 私钥不是标准 32 字节 Base64，已使用占位符 <CLIENT_DERIVED_PUBLIC_KEY>。", "The client WireGuard private key is not 32-byte Base64; using the placeholder <CLIENT_DERIVED_PUBLIC_KEY>.").to_string(),
                 );
                 "<CLIENT_DERIVED_PUBLIC_KEY>".to_string()
             });
@@ -593,7 +600,7 @@ fn build_singbox_inbound(
         ProtocolConfig::Socks5(cfg) => {
             if cfg.tls.as_ref().is_some_and(|t| t.enabled) {
                 warnings.push(
-                    "sing-box 的 socks 入站不支持原生 TLS 封装，已生成明文 SOCKS5 配置；如需服务端 TLS，请改用 Xray 模板导出或前置 Caddy/Nginx TLS 反代。".to_string(),
+                    crate::i18n::tr("sing-box 的 socks 入站不支持原生 TLS 封装，已生成明文 SOCKS5 配置；如需服务端 TLS，请改用 Xray 模板导出或前置 Caddy/Nginx TLS 反代。", "sing-box socks inbounds cannot wrap TLS, so a plaintext SOCKS5 config was generated; for server-side TLS use the Xray template or put a Caddy/Nginx TLS proxy in front.").to_string(),
                 );
             }
             let mut inbound = json!({
@@ -620,7 +627,7 @@ fn build_singbox_inbound(
             });
             let uses_tls_files = if cfg.tls.reality.is_some() {
                 warnings.push(
-                    "sing-box VMess 入站不建议使用 Reality，已回退为常规 TLS 证书配置；如需 VMess+Reality 请使用 Xray 模板导出。".to_string(),
+                    crate::i18n::tr("sing-box VMess 入站不建议使用 Reality，已回退为常规 TLS 证书配置；如需 VMess+Reality 请使用 Xray 模板导出。", "Reality is not recommended for sing-box VMess inbounds, so a regular TLS certificate config was generated; use the Xray template for VMess+Reality.").to_string(),
                 );
                 inbound["tls"] = build_standard_server_tls(node, cfg.tls.server_name.as_deref());
                 true
@@ -657,8 +664,9 @@ fn build_singbox_inbound(
         }
         ProtocolConfig::Hysteria(cfg) => {
             if !cfg.protocol.trim().is_empty() && !cfg.protocol.eq_ignore_ascii_case("udp") {
-                warnings.push(format!(
+                warnings.push(crate::trf!(
                     "Hysteria v1 节点设置了传输协议 `{}`，sing-box 服务端仅支持标准 UDP 模式。",
+"The Hysteria v1 node sets transport `{}`; the sing-box server only supports plain UDP.",
                     cfg.protocol
                 ));
             }
@@ -680,11 +688,11 @@ fn build_singbox_inbound(
             Ok((inbound, false, true, true))
         }
         ProtocolConfig::Ssh(_) => Err(IrError::Unsupported(
-            "SSH 节点不支持代理服务端配置反向导出，请直接使用系统 OpenSSH (sshd) 配置".to_string(),
+            crate::i18n::tr("SSH 节点不支持代理服务端配置反向导出，请直接使用系统 OpenSSH (sshd) 配置", "SSH nodes cannot be exported as proxy server configs; configure the system OpenSSH server (sshd) instead").to_string(),
         )),
         ProtocolConfig::Ssr(_) | ProtocolConfig::Snell(_) | ProtocolConfig::Mieru(_) => {
             Err(IrError::Unsupported(
-                "SSR / Snell / Mieru 属于专有或历史服务端协议，sing-box 服务端不支持反向导出，建议使用 VLESS Reality 或 Hysteria2".to_string(),
+                crate::i18n::tr("SSR / Snell / Mieru 属于专有或历史服务端协议，sing-box 服务端不支持反向导出，建议使用 VLESS Reality 或 Hysteria2", "SSR / Snell / Mieru are proprietary or legacy server protocols that the sing-box server cannot export; use VLESS Reality or Hysteria2").to_string(),
             ))
         }
     }
@@ -741,7 +749,13 @@ fn build_xray_reality_settings(
         Some(pk) if !pk.is_empty() => pk.clone(),
         _ => {
             let kp = generate_reality_keypair();
-            warnings.push("已现场生成新 Reality 密钥对，请同步客户端公钥。".to_string());
+            warnings.push(
+                crate::i18n::tr(
+                    "已现场生成新 Reality 密钥对，请同步客户端公钥。",
+                    "Generated a new Reality key pair; update the client public key.",
+                )
+                .to_string(),
+            );
             let pk = kp.private_key.clone();
             *generated_kp = Some(kp);
             pk
@@ -831,8 +845,9 @@ fn build_xray_inbound(
             if let Some(plugin) = &cfg.plugin
                 && !plugin.trim().is_empty()
             {
-                warnings.push(format!(
-                    "节点配置了 SIP003 插件 ({plugin})，Xray-core 服务端模板未自动集成外置插件进程，请在服务端单独部署对应插件。"
+                warnings.push(crate::trf!(
+                    "节点配置了 SIP003 插件 ({plugin})，Xray-core 服务端模板未自动集成外置插件进程，请在服务端单独部署对应插件。",
+"The node uses the SIP003 plugin ({plugin}); the Xray-core server template does not run external plugins, so deploy the plugin on the server separately."
                 ));
             }
             Ok((
@@ -859,14 +874,14 @@ fn build_xray_inbound(
                 .filter(|s| !s.is_empty())
                 .unwrap_or_else(|| {
                     warnings.push(
-                        "未填写 WireGuard 服务端私钥，已使用占位符 <SERVER_PRIVATE_KEY>。"
+                        crate::i18n::tr("未填写 WireGuard 服务端私钥，已使用占位符 <SERVER_PRIVATE_KEY>。", "No WireGuard server private key was given; using the placeholder <SERVER_PRIVATE_KEY>.")
                             .to_string(),
                     );
                     "<SERVER_PRIVATE_KEY>".to_string()
                 });
             let client_pub = derive_wireguard_public_key(&cfg.private_key).unwrap_or_else(|| {
                 warnings.push(
-                    "客户端 WireGuard 私钥不是标准 32 字节 Base64，已使用占位符 <CLIENT_DERIVED_PUBLIC_KEY>。"
+                    crate::i18n::tr("客户端 WireGuard 私钥不是标准 32 字节 Base64，已使用占位符 <CLIENT_DERIVED_PUBLIC_KEY>。", "The client WireGuard private key is not 32-byte Base64; using the placeholder <CLIENT_DERIVED_PUBLIC_KEY>.")
                         .to_string(),
                 );
                 "<CLIENT_DERIVED_PUBLIC_KEY>".to_string()
@@ -1041,16 +1056,16 @@ fn build_xray_inbound(
             Ok((inbound, uses_tls_files, true, false))
         }
         ProtocolConfig::Ssh(_) => Err(IrError::Unsupported(
-            "SSH 节点不支持 Xray-core 服务端配置反向导出，请直接使用系统 OpenSSH (sshd) 配置".to_string(),
+            crate::i18n::tr("SSH 节点不支持 Xray-core 服务端配置反向导出，请直接使用系统 OpenSSH (sshd) 配置", "SSH nodes cannot be exported as Xray-core server configs; configure the system OpenSSH server (sshd) instead").to_string(),
         )),
         ProtocolConfig::Hysteria2(_) | ProtocolConfig::TuicV5(_) | ProtocolConfig::AnyTls(_) => Err(IrError::Unsupported(
-            "Xray-core 服务端不支持 Hysteria2 / TUIC v5 / AnyTLS，请改用 sing-box 或 Hysteria2 模板导出".to_string(),
+            crate::i18n::tr("Xray-core 服务端不支持 Hysteria2 / TUIC v5 / AnyTLS，请改用 sing-box 或 Hysteria2 模板导出", "The Xray-core server does not support Hysteria2 / TUIC v5 / AnyTLS; export with the sing-box or Hysteria2 template").to_string(),
         )),
         ProtocolConfig::Ssr(_)
         | ProtocolConfig::Snell(_)
         | ProtocolConfig::Hysteria(_)
         | ProtocolConfig::Mieru(_) => Err(IrError::Unsupported(
-            "Xray-core 服务端不支持 SSR / Snell / Hysteria v1 / Mieru 导出".to_string(),
+            crate::i18n::tr("Xray-core 服务端不支持 SSR / Snell / Hysteria v1 / Mieru 导出", "The Xray-core server cannot export SSR / Snell / Hysteria v1 / Mieru").to_string(),
         )),
     }
 }
@@ -1134,7 +1149,7 @@ fn build_singbox_transport(
         }
         TransportSettings::Xhttp { path, host, .. } => {
             warnings.push(
-                "sing-box 不支持原生 XHTTP / SplitHTTP 传输层，已降级生成 HTTP/2 (`type: http`) 配置；如需原生 XHTTP 服务端请改用 Xray 模板导出。".to_string(),
+                crate::i18n::tr("sing-box 不支持原生 XHTTP / SplitHTTP 传输层，已降级生成 HTTP/2 (`type: http`) 配置；如需原生 XHTTP 服务端请改用 Xray 模板导出。", "sing-box has no native XHTTP / SplitHTTP transport, so an HTTP/2 (`type: http`) config was generated; use the Xray template for a native XHTTP server.").to_string(),
             );
             let mut obj = json!({ "type": "http", "path": path });
             if let Some(h) = host {
@@ -1255,4 +1270,43 @@ LimitNOFILE=1048576
 WantedBy=multi-user.target
 "#
     .to_string()
+}
+
+/// IPv4 + IPv6 `REDIRECT` rules for UDP port hopping, bound to the VPS default-route interface
+/// detected when the command runs (cloud images name it `ens3`, `enp1s0`, `venet0`, ... rather
+/// than `eth0`).
+fn port_hopping_redirect_commands(start: u16, end: u16, listen_port: u16) -> Vec<String> {
+    const DEV_AWK: &str = "awk '{for(i=1;i<NF;i++) if($i==\"dev\"){print $(i+1); exit}}'";
+    vec![
+        format!(
+            "iptables -t nat -A PREROUTING -i \"$(ip -o -4 route show to default | {DEV_AWK})\" -p udp --dport {start}:{end} -j REDIRECT --to-ports {listen_port}"
+        ),
+        format!(
+            "ip6tables -t nat -A PREROUTING -i \"$(ip -o -6 route show to default | {DEV_AWK})\" -p udp --dport {start}:{end} -j REDIRECT --to-ports {listen_port}"
+        ),
+    ]
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn port_hopping_rules_detect_the_default_interface() {
+        let cmds = port_hopping_redirect_commands(20000, 50000, 443);
+        assert_eq!(cmds.len(), 2);
+        for cmd in &cmds {
+            assert!(!cmd.contains("eth0"));
+            assert!(cmd.contains("--dport 20000:50000 -j REDIRECT --to-ports 443"));
+            #[cfg(unix)]
+            {
+                let status = std::process::Command::new("sh")
+                    .args(["-n", "-c", cmd])
+                    .status()
+                    .unwrap();
+                assert!(status.success(), "invalid shell syntax: {cmd}");
+            }
+        }
+        assert!(cmds[1].starts_with("ip6tables"));
+    }
 }

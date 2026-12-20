@@ -236,16 +236,11 @@ pub fn render_dashboard(app: &CoreFlowApp, cx: &mut Context<CoreFlowApp>) -> imp
                                 .text_color(theme.foreground)
                                 .child(tr(lang, "实时吞吐曲线", "Live Throughput")),
                         )
-                        .child(
-                            div()
-                                .text_xs()
-                                .text_color(theme.muted_foreground)
-                                .child(tr(
-                                    lang,
-                                    "最近 60 秒 · 移动鼠标可查看逐秒速率",
-                                    "Last 60s · Hover to inspect per-second bandwidth",
-                                )),
-                        ),
+                        .child(div().text_xs().text_color(theme.muted_foreground).child(tr(
+                            lang,
+                            "最近 60 秒 · 移动鼠标可查看逐秒速率",
+                            "Last 60s · Hover to inspect per-second bandwidth",
+                        ))),
                 )
                 .child(
                     h_flex()
@@ -354,18 +349,20 @@ pub fn render_dashboard(app: &CoreFlowApp, cx: &mut Context<CoreFlowApp>) -> imp
                 format!("{addr}  ·  {lat}"),
             )
         }),
-        OutboundTarget::Group(gid) => store
-            .bundle
-            .proxy_groups
-            .iter()
-            .find(|g| g.id == *gid)
-            .map(|g| {
-                (
-                    g.name.clone(),
-                    Some(format!("{} 节点", g.members.len())),
-                    g.kind.display_name().to_string(),
-                )
-            }),
+        OutboundTarget::Group(gid) => {
+            store
+                .bundle
+                .proxy_groups
+                .iter()
+                .find(|g| g.id == *gid)
+                .map(|g| {
+                    (
+                        g.name.clone(),
+                        Some(format!("{} 节点", g.members.len())),
+                        g.kind.display_name().to_string(),
+                    )
+                })
+        }
         OutboundTarget::Chain(cid) => store.bundle.chains.iter().find(|c| c.id == *cid).map(|c| {
             (
                 c.name.clone(),
@@ -415,61 +412,63 @@ pub fn render_dashboard(app: &CoreFlowApp, cx: &mut Context<CoreFlowApp>) -> imp
                 .w_full()
                 .border_t_1()
                 .border_color(theme.border.opacity(0.65))
-                .children(mode_items.into_iter().enumerate().map(
-                    |(idx, (mode, label, desc))| {
-                        let active = engine_mode == mode;
-                        h_flex()
-                            .id(SharedString::from(format!("dash-mode-{mode:?}")))
-                            .w_full()
-                            .min_w_0()
-                            .px_4()
-                            .py_2p5()
-                            .gap_3()
-                            .items_center()
-                            .cursor_pointer()
-                            .when(idx > 0, |el| {
-                                el.border_t_1().border_color(theme.border.opacity(0.55))
-                            })
-                            .bg(if active {
-                                theme.secondary.opacity(0.45)
-                            } else {
-                                transparent_black()
-                            })
-                            .hover(|s| s.bg(theme.secondary.opacity(0.4)))
-                            .on_click(cx.listener(move |this, _, _, cx| {
-                                this.store.set_engine_mode(mode);
-                                cx.notify();
-                            }))
-                            .child(live_dot(if active {
-                                theme.primary
-                            } else {
-                                theme.border
-                            }))
-                            .child(
-                                v_flex()
-                                    .flex_1()
-                                    .min_w_0()
-                                    .gap(px(2.))
-                                    .child(
-                                        div()
-                                            .text_xs()
-                                            .font_weight(if active {
-                                                FontWeight::MEDIUM
-                                            } else {
-                                                FontWeight::NORMAL
-                                            })
-                                            .text_color(theme.foreground)
-                                            .child(label),
-                                    )
-                                    .child(
-                                        div()
-                                            .text_xs()
-                                            .text_color(theme.muted_foreground)
-                                            .child(desc),
-                                    ),
-                            )
-                    },
-                )),
+                .children(
+                    mode_items
+                        .into_iter()
+                        .filter(|(mode, _, _)| {
+                            *mode == engine_mode || store.engine_mode_available(*mode)
+                        })
+                        .enumerate()
+                        .map(|(idx, (mode, label, desc))| {
+                            let active = engine_mode == mode;
+                            h_flex()
+                                .id(SharedString::from(format!("dash-mode-{mode:?}")))
+                                .w_full()
+                                .min_w_0()
+                                .px_4()
+                                .py_2p5()
+                                .gap_3()
+                                .items_center()
+                                .cursor_pointer()
+                                .when(idx > 0, |el| {
+                                    el.border_t_1().border_color(theme.border.opacity(0.55))
+                                })
+                                .bg(if active {
+                                    theme.secondary.opacity(0.45)
+                                } else {
+                                    transparent_black()
+                                })
+                                .hover(|s| s.bg(theme.secondary.opacity(0.4)))
+                                .on_click(cx.listener(move |this, _, _, cx| {
+                                    this.store.set_engine_mode(mode);
+                                    cx.notify();
+                                }))
+                                .child(live_dot(if active { theme.primary } else { theme.border }))
+                                .child(
+                                    v_flex()
+                                        .flex_1()
+                                        .min_w_0()
+                                        .gap(px(2.))
+                                        .child(
+                                            div()
+                                                .text_xs()
+                                                .font_weight(if active {
+                                                    FontWeight::MEDIUM
+                                                } else {
+                                                    FontWeight::NORMAL
+                                                })
+                                                .text_color(theme.foreground)
+                                                .child(label),
+                                        )
+                                        .child(
+                                            div()
+                                                .text_xs()
+                                                .text_color(theme.muted_foreground)
+                                                .child(desc),
+                                        ),
+                                )
+                        }),
+                ),
         )
         .child(
             h_flex()
@@ -547,17 +546,10 @@ pub fn render_dashboard(app: &CoreFlowApp, cx: &mut Context<CoreFlowApp>) -> imp
     let ip_intel_section = render_ip_intel_panel(app, cx).into_any_element();
 
     let needs_tun_privilege = engine_mode == EngineMode::UtunSplit
-        && !store
-            .capabilities
-            .as_ref()
-            .is_some_and(|c| c.is_privileged);
+        && !store.capabilities.as_ref().is_some_and(|c| c.is_privileged);
     let missing_active_core = !store.cores.iter().any(|c| c.kind == active_core);
 
-    let mut root = v_flex()
-        .gap_6()
-        .w_full()
-        .min_w_0()
-        .child(header);
+    let mut root = v_flex().gap_6().w_full().min_w_0().child(header);
 
     if needs_tun_privilege || missing_active_core {
         let mut setup_rows = list_container(cx);
@@ -688,53 +680,55 @@ pub fn render_dashboard(app: &CoreFlowApp, cx: &mut Context<CoreFlowApp>) -> imp
                 None,
                 cx,
             ))
-            .child(list_container(cx).children(
-                store.diagnostics.iter().enumerate().map(|(idx, diag)| {
-                    let color = match diag.severity {
-                        DiagnosticSeverity::Error => theme.danger,
-                        DiagnosticSeverity::Warning => theme.warning,
-                        DiagnosticSeverity::Info => theme.primary,
-                    };
-                    let sev_label = match diag.severity {
-                        DiagnosticSeverity::Error => tr(lang, "阻断", "Blocked"),
-                        DiagnosticSeverity::Warning => tr(lang, "提示", "Warning"),
-                        DiagnosticSeverity::Info => tr(lang, "信息", "Info"),
-                    };
-                    let mut row = list_row(idx, cx).child(
-                        h_flex()
-                            .flex_1()
-                            .min_w(px(220.))
-                            .items_center()
-                            .gap_2p5()
-                            .child(status_pill(sev_label, color))
-                            .child(
-                                div()
-                                    .flex_1()
-                                    .min_w_0()
-                                    .text_xs()
-                                    .text_color(theme.foreground)
-                                    .child(diag.message.clone()),
-                            ),
-                    );
-                    if let Some(rec) = diag.recommended_core {
-                        row = row.child(
-                            Button::new(SharedString::from(format!("diag-rec-{idx}")))
-                                .xsmall()
-                                .outline()
-                                .label(format!(
-                                    "{} {}",
-                                    tr(lang, "切换至", "Switch to"),
-                                    rec.display_name()
-                                ))
-                                .on_click(cx.listener(move |this, _, _, cx| {
-                                    this.store.set_active_core(rec);
-                                    cx.notify();
-                                })),
+            .child(
+                list_container(cx).children(store.diagnostics.iter().enumerate().map(
+                    |(idx, diag)| {
+                        let color = match diag.severity {
+                            DiagnosticSeverity::Error => theme.danger,
+                            DiagnosticSeverity::Warning => theme.warning,
+                            DiagnosticSeverity::Info => theme.primary,
+                        };
+                        let sev_label = match diag.severity {
+                            DiagnosticSeverity::Error => tr(lang, "阻断", "Blocked"),
+                            DiagnosticSeverity::Warning => tr(lang, "提示", "Warning"),
+                            DiagnosticSeverity::Info => tr(lang, "信息", "Info"),
+                        };
+                        let mut row = list_row(idx, cx).child(
+                            h_flex()
+                                .flex_1()
+                                .min_w(px(220.))
+                                .items_center()
+                                .gap_2p5()
+                                .child(status_pill(sev_label, color))
+                                .child(
+                                    div()
+                                        .flex_1()
+                                        .min_w_0()
+                                        .text_xs()
+                                        .text_color(theme.foreground)
+                                        .child(diag.message.clone()),
+                                ),
                         );
-                    }
-                    row
-                }),
-            ));
+                        if let Some(rec) = diag.recommended_core {
+                            row = row.child(
+                                Button::new(SharedString::from(format!("diag-rec-{idx}")))
+                                    .xsmall()
+                                    .outline()
+                                    .label(format!(
+                                        "{} {}",
+                                        tr(lang, "切换至", "Switch to"),
+                                        rec.display_name()
+                                    ))
+                                    .on_click(cx.listener(move |this, _, _, cx| {
+                                        this.store.set_active_core(rec);
+                                        cx.notify();
+                                    })),
+                            );
+                        }
+                        row
+                    },
+                )),
+            );
         root = root.child(diag_block);
     }
 

@@ -478,13 +478,11 @@ impl SmoltcpNetstack {
             return (FlowAction::Direct, true);
         }
         let parent_fn = &self.parent_resolver;
-        let action = self.router.decide_with_ancestors(
-            pid,
-            bundle_id,
-            app_name,
-            exe_path,
-            |child_pid| parent_fn(child_pid),
-        );
+        let action =
+            self.router
+                .decide_with_ancestors(pid, bundle_id, app_name, exe_path, |child_pid| {
+                    parent_fn(child_pid)
+                });
         (action, false)
     }
 
@@ -492,7 +490,12 @@ impl SmoltcpNetstack {
     /// Hijacks both explicit `force_dns_hijack` proxy rules AND OS system resolver (`mDNSResponder` /
     /// `Dnscache` / `systemd-resolved`) queries when proxy targets are active, while never hijacking
     /// `bypass_pids` (the proxy core itself) or `FlowAction::Block`.
-    fn should_hijack_dns(&self, dst_port: u16, bypassed: bool, action: &FlowAction) -> Option<SocketAddr> {
+    fn should_hijack_dns(
+        &self,
+        dst_port: u16,
+        bypassed: bool,
+        action: &FlowAction,
+    ) -> Option<SocketAddr> {
         if dst_port != 53 || bypassed {
             return None;
         }
@@ -558,18 +561,12 @@ impl SmoltcpNetstack {
         }
     }
 
-    fn handle_control_cmd(
-        &mut self,
-        cmd: ControlCmd,
-        outbound_tx: &mpsc::Sender<Vec<u8>>,
-    ) {
+    fn handle_control_cmd(&mut self, cmd: ControlCmd, outbound_tx: &mpsc::Sender<Vec<u8>>) {
         match cmd {
             ControlCmd::CloseOne { conn_id, reply } => {
                 let mut closed = false;
-                if let Some((&handle, _)) = self
-                    .tcp_sessions
-                    .iter()
-                    .find(|(_, s)| s.conn_id == conn_id)
+                if let Some((&handle, _)) =
+                    self.tcp_sessions.iter().find(|(_, s)| s.conn_id == conn_id)
                 {
                     self.remove_tcp_session(handle, true);
                     closed = true;
@@ -664,10 +661,7 @@ impl SmoltcpNetstack {
         let (udp_reply_tx, mut udp_reply_rx) = mpsc::channel::<Vec<u8>>(512);
         let (shutdown_tx, shutdown_rx) = watch::channel(false);
         let _shutdown_guard = ShutdownOnDrop(shutdown_tx);
-        let mut control_rx = self
-            .control_rx
-            .take()
-            .unwrap_or_else(|| mpsc::channel(1).1);
+        let mut control_rx = self.control_rx.take().unwrap_or_else(|| mpsc::channel(1).1);
 
         let mut last_gc = StdInstant::now();
 
@@ -823,22 +817,22 @@ impl SmoltcpNetstack {
                 let (cancel_tx, cancel_rx) = watch::channel(false);
 
                 // Honor force_dns_hijack + OS resolver DNS hijack for TCP port 53
-                let (dial_action, dial_dst, dial_iface) =
-                    if let Some(dns_addr) = self.should_hijack_dns(tuple.dst_port, bypassed, &action)
-                    {
-                        let iface = if dns_addr.ip().is_loopback() {
-                            None
-                        } else {
-                            self.current_outbound_interface()
-                        };
-                        (FlowAction::Direct, dns_addr, iface)
+                let (dial_action, dial_dst, dial_iface) = if let Some(dns_addr) =
+                    self.should_hijack_dns(tuple.dst_port, bypassed, &action)
+                {
+                    let iface = if dns_addr.ip().is_loopback() {
+                        None
                     } else {
-                        (
-                            action.clone(),
-                            SocketAddr::new(tuple.dst_ip, tuple.dst_port),
-                            self.current_outbound_interface(),
-                        )
+                        self.current_outbound_interface()
                     };
+                    (FlowAction::Direct, dns_addr, iface)
+                } else {
+                    (
+                        action.clone(),
+                        SocketAddr::new(tuple.dst_ip, tuple.dst_port),
+                        self.current_outbound_interface(),
+                    )
+                };
 
                 let (matched_rule, outbound_label) = match &action {
                     FlowAction::Direct => ("DIRECT".to_string(), "direct".to_string()),
@@ -1159,13 +1153,15 @@ impl SmoltcpNetstack {
                     Err(mpsc::error::TrySendError::Closed((_, recovered))) => {
                         let conn_id = ep.conn_id.clone();
                         self.udp_endpoints.remove(&key);
-                        self.udp_port_binding.remove(&(tuple.src_ip, tuple.src_port));
+                        self.udp_port_binding
+                            .remove(&(tuple.src_ip, tuple.src_port));
                         self.telemetry.remove_connection(&conn_id);
                         recovered
                     }
                 }
             } else {
-                self.udp_port_binding.remove(&(tuple.src_ip, tuple.src_port));
+                self.udp_port_binding
+                    .remove(&(tuple.src_ip, tuple.src_port));
                 payload
             }
         } else {
@@ -1190,7 +1186,9 @@ impl SmoltcpNetstack {
             if self.dns_udp_sessions.len() + self.udp_endpoints.len() >= MAX_UDP_ENDPOINTS {
                 self.gc_idle_udp_sessions();
                 if self.dns_udp_sessions.len() + self.udp_endpoints.len() >= MAX_UDP_ENDPOINTS {
-                    tracing::warn!("smoltcp UDP endpoint limit ({MAX_UDP_ENDPOINTS}) reached; dropping DNS datagram");
+                    tracing::warn!(
+                        "smoltcp UDP endpoint limit ({MAX_UDP_ENDPOINTS}) reached; dropping DNS datagram"
+                    );
                     return;
                 }
             }

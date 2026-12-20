@@ -1,6 +1,7 @@
 pub mod audit;
 pub mod compat;
 pub mod compiler;
+pub mod config_policy;
 pub mod ip_intel;
 pub mod mitm_ca;
 pub mod override_engine;
@@ -8,10 +9,12 @@ pub mod probe;
 pub mod sidecar;
 pub mod sub_sync;
 pub mod telemetry;
+pub mod update_check;
 
 pub use audit::*;
 pub use compat::*;
 pub use compiler::*;
+pub use config_policy::enforce_privileged_policy;
 pub use ip_intel::*;
 pub use mitm_ca::*;
 pub use override_engine::*;
@@ -19,6 +22,7 @@ pub use probe::*;
 pub use sidecar::*;
 pub use sub_sync::*;
 pub use telemetry::*;
+pub use update_check::{check_app_update, is_semver_newer};
 
 use thiserror::Error;
 

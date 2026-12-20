@@ -7,7 +7,7 @@ use std::time::{Duration, SystemTime};
 
 use chrono::Utc;
 use coreflow_adapter::candidate_github_urls;
-use coreflow_ir::{AppUpdateStatus, CoreBinary, CoreKind};
+use coreflow_ir::{CoreBinary, CoreKind};
 use flate2::read::{DeflateDecoder, GzDecoder};
 use parking_lot::Mutex;
 use sha2::{Digest, Sha256};
@@ -94,7 +94,19 @@ pub fn is_trusted_binary_path(path: &Path, require_privileged: bool) -> bool {
                 );
             }
         }
-        if !trusted_roots.iter().any(|root| canon_lower.starts_with(root)) {
+        if !trusted_roots
+            .iter()
+            .any(|root| canon_lower.starts_with(root))
+        {
+            return false;
+        }
+        // A directory pre-created by a standard user keeps its owner (and implicit WRITE_DAC):
+        // the binary and its directory must belong to SYSTEM / Administrators / TrustedInstaller.
+        if !crate::platform::windows_path_owner_is_trusted(&canon)
+            || !canon
+                .parent()
+                .is_some_and(crate::platform::windows_path_owner_is_trusted)
+        {
             return false;
         }
     }
@@ -180,14 +192,19 @@ impl CoreBinaryManager {
     pub fn compute_sha256(path: &Path) -> anyhow::Result<String> {
         let meta = fs::metadata(path)?;
         if !meta.is_file() {
-            anyhow::bail!("目标路径不是常规文件: {}", path.display());
+            anyhow::bail!(coreflow_ir::trf!(
+                "目标路径不是常规文件: {}",
+                "Target path is not a regular file: {}",
+                path.display()
+            ));
         }
         if meta.len() > MAX_BINARY_VERIFY_BYTES {
-            anyhow::bail!(
+            anyhow::bail!(coreflow_ir::trf!(
                 "文件体积超过上限 ({} > {} 字节)",
+                "File exceeds the size limit ({} > {} bytes)",
                 meta.len(),
                 MAX_BINARY_VERIFY_BYTES
-            );
+            ));
         }
         let mut file = fs::File::open(path)?;
         let mut hasher = Sha256::new();
@@ -200,7 +217,10 @@ impl CoreBinaryManager {
             }
             total += n as u64;
             if total > MAX_BINARY_VERIFY_BYTES {
-                anyhow::bail!("文件读取超过大小上限");
+                anyhow::bail!(coreflow_ir::trf!(
+                    "文件读取超过大小上限",
+                    "File read exceeded the size limit"
+                ));
             }
             hasher.update(&buf[..n]);
         }
@@ -285,7 +305,9 @@ impl CoreBinaryManager {
             let bin_name = platform_binary_filename(kind);
             for dir in &search_dirs {
                 let candidate = dir.join(&bin_name);
-                if !is_trusted_binary_path(&candidate, require_privileged) {
+                if !is_trusted_binary_path(&candidate, require_privileged)
+                    || !self.matches_trusted_digest(&candidate)
+                {
                     continue;
                 }
                 let (sha256, version) = self.cached_sha256_and_version(kind, &candidate);
@@ -303,6 +325,12 @@ impl CoreBinaryManager {
             }
         }
         results
+    }
+
+    /// Version string reported by a core binary (`unknown` when it cannot be probed); cached by
+    /// path, size and modification time.
+    pub fn binary_version(&self, kind: CoreKind, candidate: &Path) -> String {
+        self.cached_sha256_and_version(kind, candidate).1
     }
 
     fn cached_sha256_and_version(&self, kind: CoreKind, candidate: &Path) -> (String, String) {
@@ -344,7 +372,9 @@ impl CoreBinaryManager {
         let require_privileged = is_privileged_process();
         if let Some(p) = override_path {
             if require_privileged {
-                tracing::warn!("运行于系统提权模式，已忽略客户端传入的自定义内核路径");
+                tracing::warn!(
+                    "Running in privileged mode: ignoring the client-supplied custom core path"
+                );
             } else {
                 let pb = PathBuf::from(p);
                 if is_trusted_binary_path(&pb, false) {
@@ -355,11 +385,43 @@ impl CoreBinaryManager {
         let bin_name = platform_binary_filename(kind);
         for dir in self.candidate_search_dirs() {
             let candidate = dir.join(&bin_name);
-            if is_trusted_binary_path(&candidate, require_privileged) {
+            if is_trusted_binary_path(&candidate, require_privileged)
+                && self.matches_trusted_digest(&candidate)
+            {
                 return Some(candidate);
             }
         }
         None
+    }
+
+    /// In privileged mode, a core whose SHA-256 was pinned at install / download time must still
+    /// match that pin; unpinned cores (e.g. installed by an older release) are accepted.
+    fn matches_trusted_digest(&self, candidate: &Path) -> bool {
+        if !is_privileged_process() {
+            return true;
+        }
+        let Some(base_dir) = self.cores_dir.parent() else {
+            return true;
+        };
+        let Ok(canon) = fs::canonicalize(candidate) else {
+            return false;
+        };
+        let pins = load_trusted_core_digests(base_dir);
+        match pins.get(canon.to_string_lossy().as_ref()) {
+            Some(expected) => {
+                let ok = self
+                    .cached_sha256(&canon)
+                    .is_ok_and(|actual| actual.eq_ignore_ascii_case(expected));
+                if !ok {
+                    tracing::warn!(
+                        "Core binary {} no longer matches its pinned SHA-256; refusing to run it",
+                        canon.display()
+                    );
+                }
+                ok
+            }
+            None => true,
+        }
     }
 
     /// Queries GitHub release metadata and downloads the matching core binary archive,
@@ -391,36 +453,41 @@ impl CoreBinaryManager {
         // MUST come directly from `https://api.github.com` over TLS — NEVER via `clean_mirror`,
         // otherwise a compromised mirror could serve both a poisoned binary and a matching digest.
         let release = fetch_json_with_fallback(&api_url, None, proxy_port).await?;
-        let tag = release["tag_name"]
-            .as_str()
-            .unwrap_or("latest")
-            .to_string();
+        let tag = release["tag_name"].as_str().unwrap_or("latest").to_string();
 
-        let assets = release["assets"]
-            .as_array()
-            .ok_or_else(|| anyhow::anyhow!("Release 未包含可下载资产列表"))?;
-        let asset = assets
-            .iter()
-            .find(|a| {
-                let name = a["name"].as_str().unwrap_or("").to_ascii_lowercase();
-                matches_current_platform_asset(&name)
-            })
-            .ok_or_else(|| {
-                anyhow::anyhow!(
-                    "未找到匹配当前平台架构 ({}) 的官方发布包",
-                    CoreBinary::current_arch()
-                )
-            })?;
+        let assets = release["assets"].as_array().ok_or_else(|| {
+            anyhow::anyhow!(coreflow_ir::trf!(
+                "Release 未包含可下载资产列表",
+                "The release has no downloadable assets"
+            ))
+        })?;
+        let asset = select_platform_asset(assets).ok_or_else(|| {
+            anyhow::anyhow!(coreflow_ir::trf!(
+                "未找到匹配当前平台架构 ({}) 的官方发布包",
+                "No official release asset matches this platform ({})",
+                CoreBinary::current_arch()
+            ))
+        })?;
 
-        let raw_download_url = asset["browser_download_url"]
-            .as_str()
-            .ok_or_else(|| anyhow::anyhow!("Release 资产缺少下载链接"))?;
+        let raw_download_url = asset["browser_download_url"].as_str().ok_or_else(|| {
+            anyhow::anyhow!(coreflow_ir::trf!(
+                "Release 资产缺少下载链接",
+                "The release asset has no download URL"
+            ))
+        })?;
         if !raw_download_url.starts_with("https://github.com/") {
-            anyhow::bail!("官方发布包下载地址不受信任");
+            anyhow::bail!(coreflow_ir::trf!(
+                "官方发布包下载地址不受信任",
+                "The release asset download URL is not trusted"
+            ));
         }
         let asset_name = asset["name"].as_str().unwrap_or("core.archive");
-        let ext_suffix = archive_extension(asset_name)
-            .ok_or_else(|| anyhow::anyhow!("不支持的归档格式: {asset_name}"))?;
+        let ext_suffix = archive_extension(asset_name).ok_or_else(|| {
+            anyhow::anyhow!(coreflow_ir::trf!(
+                "不支持的归档格式: {asset_name}",
+                "Unsupported archive format: {asset_name}"
+            ))
+        })?;
 
         // Mandatory SHA-256 verification from official GitHub release `digest` or official checksum asset.
         let expected_archive_sha256 =
@@ -428,8 +495,9 @@ impl CoreBinaryManager {
                 .await
                 .ok_or_else(|| {
                     anyhow::anyhow!(
-                        "安全拒绝：官方 GitHub Release 未提供可用的 SHA-256 校验摘要 ({asset_name})"
-                    )
+                        coreflow_ir::trf!("安全拒绝：官方 GitHub Release 未提供可用的 SHA-256 校验摘要 ({asset_name})",
+"Refused: the official GitHub release provides no usable SHA-256 digest ({asset_name})"
+                    ))
                 })?;
 
         if is_privileged_process() {
@@ -446,19 +514,19 @@ impl CoreBinaryManager {
         } else {
             fs::create_dir_all(&self.cores_dir)?;
         }
-        let bytes =
-            download_bytes_with_mirrors(raw_download_url, clean_mirror, proxy_port).await?;
+        let bytes = download_bytes_with_mirrors(raw_download_url, clean_mirror, proxy_port).await?;
         let actual_archive_sha = {
             let mut h = Sha256::new();
             h.update(&bytes);
             hex::encode(h.finalize())
         };
         if !expected_archive_sha256.eq_ignore_ascii_case(&actual_archive_sha) {
-            anyhow::bail!(
-                "官方发布包 SHA-256 校验失败！预期 {expected_archive_sha256}，实际 {actual_archive_sha}"
-            );
+            anyhow::bail!(coreflow_ir::trf!(
+                "官方发布包 SHA-256 校验失败！预期 {expected_archive_sha256}，实际 {actual_archive_sha}",
+                "Release asset SHA-256 mismatch: expected {expected_archive_sha256}, got {actual_archive_sha}"
+            ));
         }
-        tracing::info!("已通过官方 SHA-256 校验 ({asset_name}): {actual_archive_sha}");
+        tracing::info!("Verified the official SHA-256 ({asset_name}): {actual_archive_sha}");
 
         // Write archive using a UUID filename (never trust remote asset_name as a path component).
         let archive_path = self
@@ -471,14 +539,17 @@ impl CoreBinaryManager {
             .cores_dir
             .join(format!(".install-{}.tmp", Uuid::new_v4().simple()));
 
-        let extract_res = safe_extract_core_binary(
-            &archive_path,
-            ext_suffix,
-            kind.binary_name(),
-            &tmp_bin,
-        );
+        let extract_res =
+            safe_extract_core_binary(&archive_path, ext_suffix, kind.binary_name(), &tmp_bin)
+                .and_then(|_| {
+                    if kind == CoreKind::Xray && ext_suffix == ".zip" {
+                        extract_xray_geo_data(&archive_path, &self.cores_dir)
+                    } else {
+                        Ok(())
+                    }
+                });
         let _ = fs::remove_file(&archive_path);
-        if let Err(err) = extract_res {
+        if let Err(err) = extract_res.and_then(|_| validate_core_executable(&tmp_bin)) {
             let _ = fs::remove_file(&tmp_bin);
             return Err(err);
         }
@@ -495,6 +566,11 @@ impl CoreBinaryManager {
 
         let final_path = self.cores_dir.join(&target_bin_filename);
         fs::rename(&tmp_bin, &final_path)?;
+        if is_privileged_process()
+            && let Some(base_dir) = self.cores_dir.parent()
+        {
+            record_trusted_core_digest(base_dir, &final_path)?;
+        }
 
         let sha256 = Self::compute_sha256(&final_path)?;
         Ok(CoreBinary {
@@ -520,7 +596,10 @@ pub fn validate_release_tag(raw: &str) -> anyhow::Result<&str> {
             .bytes()
             .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'.' | b'_' | b'-'))
     {
-        anyhow::bail!("非法的内核版本号格式: {v}");
+        anyhow::bail!(coreflow_ir::trf!(
+            "非法的内核版本号格式: {v}",
+            "Invalid core version format: {v}"
+        ));
     }
     Ok(v)
 }
@@ -531,7 +610,10 @@ pub fn validate_mirror_prefix(raw: Option<&str>) -> anyhow::Result<Option<&str>>
         return Ok(None);
     };
     if !m.starts_with("https://") {
-        anyhow::bail!("下载镜像前缀必须使用 https:// 协议");
+        anyhow::bail!(coreflow_ir::trf!(
+            "下载镜像前缀必须使用 https:// 协议",
+            "The download mirror prefix must use https://"
+        ));
     }
     Ok(Some(m))
 }
@@ -689,97 +771,6 @@ fn is_valid_sha256_hex(s: &str) -> bool {
     s.len() == 64 && s.bytes().all(|b| b.is_ascii_hexdigit())
 }
 
-/// Checks GitHub Releases for newer versions of `CoreFlow`, propagating HTTP / network errors
-/// rather than silently reporting that the current build is up to date.
-pub async fn check_app_update(
-    current_version: &str,
-    mirror_prefix: Option<&str>,
-    proxy_port: Option<u16>,
-) -> anyhow::Result<AppUpdateStatus> {
-    let api_url = "https://api.github.com/repos/coreflow-proxy/coreflow/releases/latest";
-    let clean_mirror = validate_mirror_prefix(mirror_prefix)?;
-    let json = fetch_json_with_fallback(api_url, clean_mirror, proxy_port).await?;
-    let raw_tag = json["tag_name"]
-        .as_str()
-        .map(str::trim)
-        .filter(|s| !s.is_empty())
-        .ok_or_else(|| anyhow::anyhow!("GitHub Release 响应缺少有效的 tag_name 版本号"))?;
-    let latest_tag = raw_tag.trim_start_matches(['v', 'V']).to_string();
-    let cur_clean = current_version.trim().trim_start_matches(['v', 'V']);
-    let update_available = is_semver_newer(&latest_tag, cur_clean);
-    let release_url = json["html_url"]
-        .as_str()
-        .unwrap_or("https://github.com/coreflow-proxy/coreflow/releases")
-        .to_string();
-    let release_notes = json["body"]
-        .as_str()
-        .unwrap_or("")
-        .chars()
-        .take(400)
-        .collect();
-    Ok(AppUpdateStatus {
-        current_version: cur_clean.to_string(),
-        latest_version: latest_tag,
-        update_available,
-        release_url,
-        release_notes,
-    })
-}
-
-/// SemVer 2.0 comparison supporting prerelease ordering (`1.0.0 > 1.0.0-rc.1 > 1.0.0-beta.2`).
-pub fn is_semver_newer(latest: &str, current: &str) -> bool {
-    #[derive(PartialEq, Eq)]
-    enum PreId<'a> {
-        Num(u64),
-        Str(&'a str),
-    }
-
-    fn parse_semver(s: &str) -> ((u64, u64, u64), Option<Vec<PreId<'_>>>) {
-        let stripped = s.trim().trim_start_matches(['v', 'V']);
-        let without_build = stripped.split('+').next().unwrap_or(stripped);
-        let (core, pre) = match without_build.split_once('-') {
-            Some((c, p)) => (c, Some(p)),
-            None => (without_build, None),
-        };
-        let mut nums = core.split('.').map(|p| p.parse::<u64>().unwrap_or(0));
-        let major = nums.next().unwrap_or(0);
-        let minor = nums.next().unwrap_or(0);
-        let patch = nums.next().unwrap_or(0);
-        let pre_ids = pre.map(|p| {
-            p.split('.')
-                .map(|id| match id.parse::<u64>() {
-                    Ok(n) => PreId::Num(n),
-                    Err(_) => PreId::Str(id),
-                })
-                .collect()
-        });
-        ((major, minor, patch), pre_ids)
-    }
-
-    let (l_core, l_pre) = parse_semver(latest);
-    let (c_core, c_pre) = parse_semver(current);
-    if l_core != c_core {
-        return l_core > c_core;
-    }
-    match (l_pre, c_pre) {
-        (None, Some(_)) => true,  // Stable release is newer than prerelease of same version
-        (Some(_), None) => false, // Prerelease is older than stable release
-        (None, None) => false,
-        (Some(lp), Some(cp)) => {
-            for (a, b) in lp.iter().zip(cp.iter()) {
-                match (a, b) {
-                    (PreId::Num(x), PreId::Num(y)) if x != y => return x > y,
-                    (PreId::Str(x), PreId::Str(y)) if x != y => return x > y,
-                    (PreId::Num(_), PreId::Str(_)) => return false,
-                    (PreId::Str(_), PreId::Num(_)) => return true,
-                    _ => {}
-                }
-            }
-            lp.len() > cp.len()
-        }
-    }
-}
-
 fn platform_binary_filename(kind: CoreKind) -> String {
     if cfg!(target_os = "windows") {
         format!("{}.exe", kind.binary_name())
@@ -788,38 +779,264 @@ fn platform_binary_filename(kind: CoreKind) -> String {
     }
 }
 
-pub fn matches_current_platform_asset(name_lower: &str) -> bool {
-    let os_ok = if cfg!(target_os = "macos") {
-        name_lower.contains("darwin") || name_lower.contains("macos")
-    } else if cfg!(target_os = "windows") {
-        name_lower.contains("windows") || name_lower.contains("win")
-    } else {
-        name_lower.contains("linux")
-            && !name_lower.contains("android")
-            && !name_lower.ends_with(".deb")
-            && !name_lower.ends_with(".rpm")
-    };
-
-    let arch_ok = if cfg!(target_arch = "aarch64") {
-        name_lower.contains("arm64") || name_lower.contains("aarch64")
-    } else {
-        (name_lower.contains("amd64")
-            || name_lower.contains("x86_64")
-            || name_lower.contains("64"))
-            && !name_lower.contains("arm64")
-            && !name_lower.contains("aarch64")
-    };
-
-    let ext_ok = name_lower.ends_with(".tar.gz")
-        || name_lower.ends_with(".gz")
-        || name_lower.ends_with(".zip");
-
-    os_ok && arch_ok && ext_ok
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum AssetOs {
+    Macos,
+    Windows,
+    Linux,
 }
 
-fn build_http_client(proxy_port: Option<u16>, timeout_secs: u64) -> anyhow::Result<reqwest::Client> {
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum AssetArch {
+    X86_64,
+    Aarch64,
+}
+
+pub fn current_asset_target() -> (AssetOs, AssetArch) {
+    let os = if cfg!(target_os = "macos") {
+        AssetOs::Macos
+    } else if cfg!(target_os = "windows") {
+        AssetOs::Windows
+    } else {
+        AssetOs::Linux
+    };
+    let arch = if cfg!(target_arch = "aarch64") {
+        AssetArch::Aarch64
+    } else {
+        AssetArch::X86_64
+    };
+    (os, arch)
+}
+
+/// Scores a release asset name (`sing-box-1.14.10-darwin-arm64.tar.gz`,
+/// `mihomo-windows-amd64-compatible-v1.19.35.zip`, `Xray-linux-64.zip`) for `os`/`arch`; `None`
+/// when it targets another platform or is not a supported archive. Tokens are matched exactly so
+/// `darwin` never satisfies `win`, and legacy / old-toolchain builds rank below current ones.
+pub fn score_platform_asset(name: &str, os: AssetOs, arch: AssetArch) -> Option<i32> {
+    let lower = name.to_ascii_lowercase();
+    let stem = lower
+        .strip_suffix(".tar.gz")
+        .or_else(|| lower.strip_suffix(".zip"))
+        .or_else(|| lower.strip_suffix(".gz"))?;
+    let tokens: Vec<&str> = stem
+        .split(['-', '_', '.'])
+        .filter(|t| !t.is_empty())
+        .collect();
+    let has = |t: &str| tokens.contains(&t);
+
+    let os_ok = match os {
+        AssetOs::Macos => has("darwin") || has("macos"),
+        AssetOs::Windows => has("windows"),
+        AssetOs::Linux => has("linux"),
+    };
+    let foreign_os = [
+        "android",
+        "ios",
+        "freebsd",
+        "openbsd",
+        "netbsd",
+        "dragonfly",
+        "solaris",
+        "illumos",
+        "plan9",
+        "aix",
+    ];
+    if !os_ok || foreign_os.iter().any(|t| has(t)) {
+        return None;
+    }
+
+    let (wanted, foreign): (&[&str], &[&str]) = match arch {
+        AssetArch::X86_64 => (
+            &["amd64", "x86_64", "x64", "64"],
+            &[
+                "arm64", "aarch64", "arm", "armv5", "armv6", "armv7", "386", "i386", "x86", "32",
+                "mips", "mipsle", "mips64", "mips64le", "ppc64", "ppc64le", "riscv64", "s390x",
+                "loong64", "v8a",
+            ],
+        ),
+        AssetArch::Aarch64 => (
+            &["arm64", "aarch64"],
+            &[
+                "amd64", "x86_64", "x64", "386", "i386", "x86", "32", "64", "armv5", "armv6",
+                "armv7", "mips", "mipsle", "mips64", "mips64le", "ppc64", "ppc64le", "riscv64",
+                "s390x", "loong64",
+            ],
+        ),
+    };
+    if !wanted.iter().any(|t| has(t)) || foreign.iter().any(|t| has(t)) {
+        return None;
+    }
+
+    let mut score = 100;
+    if has("legacy") || has("win7") {
+        score -= 60;
+    }
+    if tokens.iter().any(|t| t.starts_with("go1")) {
+        score -= 40;
+    }
+    for variant in ["musl", "glibc", "purego"] {
+        if has(variant) {
+            score -= 5;
+        }
+    }
+    if arch == AssetArch::X86_64 {
+        // GOAMD64 levels: `compatible` (v1) runs on every x86-64 CPU, `v3` needs AVX2.
+        if has("compatible") {
+            score += 10;
+        } else if has("v1") {
+            score += 5;
+        } else if has("v2") {
+            score -= 5;
+        } else if has("v3") {
+            score -= 10;
+        }
+    }
+    Some(score)
+}
+
+/// Picks the best release asset for the running platform.
+pub fn select_platform_asset(assets: &[serde_json::Value]) -> Option<&serde_json::Value> {
+    let (os, arch) = current_asset_target();
+    assets
+        .iter()
+        .filter_map(|a| {
+            let name = a["name"].as_str()?;
+            score_platform_asset(name, os, arch).map(|score| (score, a))
+        })
+        .fold(
+            None::<(i32, &serde_json::Value)>,
+            |best, (score, asset)| match best {
+                Some((best_score, _)) if best_score >= score => best,
+                _ => Some((score, asset)),
+            },
+        )
+        .map(|(_, asset)| asset)
+}
+
+/// Verifies that an extracted core is a native executable for the running OS and CPU
+/// (Mach-O / ELF / PE header and machine type), rejecting cross-platform archives.
+pub fn validate_core_executable(path: &Path) -> anyhow::Result<()> {
+    let mut head = vec![0u8; 4096];
+    let n = fs::File::open(path)?.read(&mut head)?;
+    head.truncate(n);
+    let u16_le = |off: usize| {
+        head.get(off..off + 2)
+            .map(|b| u16::from_le_bytes([b[0], b[1]]))
+    };
+    let u32_le = |off: usize| {
+        head.get(off..off + 4)
+            .map(|b| u32::from_le_bytes([b[0], b[1], b[2], b[3]]))
+    };
+    let u32_be = |off: usize| {
+        head.get(off..off + 4)
+            .map(|b| u32::from_be_bytes([b[0], b[1], b[2], b[3]]))
+    };
+    let (_, arch) = current_asset_target();
+
+    let ok = if cfg!(target_os = "macos") {
+        let want_cpu: u32 = match arch {
+            AssetArch::X86_64 => 0x0100_0007,
+            AssetArch::Aarch64 => 0x0100_000c,
+        };
+        match u32_le(0) {
+            Some(0xfeed_facf) => u32_le(4) == Some(want_cpu),
+            _ if u32_be(0) == Some(0xcafe_babe) => {
+                let count = u32_be(4).unwrap_or(0).min(16) as usize;
+                (0..count).any(|i| u32_be(8 + i * 20) == Some(want_cpu))
+            }
+            _ => false,
+        }
+    } else if cfg!(target_os = "windows") {
+        let want_machine: u16 = match arch {
+            AssetArch::X86_64 => 0x8664,
+            AssetArch::Aarch64 => 0xaa64,
+        };
+        head.starts_with(b"MZ")
+            && u32_le(0x3c).is_some_and(|pe| {
+                let pe = pe as usize;
+                head.get(pe..pe + 4) == Some(b"PE\0\0".as_slice())
+                    && u16_le(pe + 4) == Some(want_machine)
+            })
+    } else {
+        let want_machine: u16 = match arch {
+            AssetArch::X86_64 => 0x3e,
+            AssetArch::Aarch64 => 0xb7,
+        };
+        head.starts_with(b"\x7fELF") && head.get(4) == Some(&2) && u16_le(18) == Some(want_machine)
+    };
+    if ok {
+        Ok(())
+    } else {
+        let arch = CoreBinary::current_arch();
+        anyhow::bail!(coreflow_ir::trf!(
+            "安全拒绝：下载的内核不是当前平台 ({arch}) 的可执行文件",
+            "Refusing the downloaded core: it is not an executable for this platform ({arch})"
+        ))
+    }
+}
+
+/// Location of the digest pins for privileged core binaries (`<base>/state/trusted-cores.json`,
+/// root / administrator only).
+fn trusted_core_manifest_path(base_dir: &Path) -> PathBuf {
+    base_dir.join("state").join("trusted-cores.json")
+}
+
+fn load_trusted_core_digests(base_dir: &Path) -> HashMap<String, String> {
+    let path = trusted_core_manifest_path(base_dir);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::MetadataExt;
+        if fs::symlink_metadata(&path)
+            .is_ok_and(|m| !m.is_file() || m.uid() != 0 || m.mode() & 0o022 != 0)
+        {
+            return HashMap::new();
+        }
+    }
+    #[cfg(windows)]
+    if path.exists() && !crate::platform::windows_path_owner_is_trusted(&path) {
+        return HashMap::new();
+    }
+    fs::read_to_string(&path)
+        .ok()
+        .and_then(|raw| serde_json::from_str(&raw).ok())
+        .unwrap_or_default()
+}
+
+/// Pins the SHA-256 of a core binary installed or downloaded by the privileged daemon so later
+/// tampering in the cores directory is detected before execution.
+pub fn record_trusted_core_digest(base_dir: &Path, bin: &Path) -> anyhow::Result<()> {
+    let canon = fs::canonicalize(bin)?;
+    let sha = CoreBinaryManager::compute_sha256(&canon)?;
+    let mut map = load_trusted_core_digests(base_dir);
+    map.insert(canon.to_string_lossy().into_owned(), sha);
+    let path = trusted_core_manifest_path(base_dir);
+    let parent = path
+        .parent()
+        .ok_or_else(|| anyhow::anyhow!("invalid trusted core manifest path"))?;
+    fs::create_dir_all(parent)?;
+    let tmp = parent.join(format!(".trusted-cores.{}.tmp", Uuid::new_v4().simple()));
+    {
+        let mut opts = fs::OpenOptions::new();
+        opts.write(true).create_new(true);
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::OpenOptionsExt;
+            opts.mode(0o600).custom_flags(libc::O_NOFOLLOW);
+        }
+        let mut f = opts.open(&tmp)?;
+        f.write_all(&serde_json::to_vec_pretty(&map)?)?;
+        f.sync_all()?;
+    }
+    fs::rename(&tmp, &path)?;
+    Ok(())
+}
+
+fn build_http_client(
+    proxy_port: Option<u16>,
+    timeout_secs: u64,
+) -> anyhow::Result<reqwest::Client> {
     let mut b = reqwest::Client::builder()
-        .user_agent("CoreFlow/0.2.0")
+        .user_agent(concat!("CoreFlow/", env!("CARGO_PKG_VERSION")))
         .connect_timeout(Duration::from_secs(8))
         .timeout(Duration::from_secs(timeout_secs));
     if let Some(port) = proxy_port.filter(|&p| p > 0) {
@@ -842,7 +1059,10 @@ async fn fetch_json_with_fallback(
         urls.push(format!("{trimmed}/{url}"));
     }
 
-    let mut last_err = anyhow::anyhow!("GitHub API 请求失败");
+    let mut last_err = anyhow::anyhow!(coreflow_ir::trf!(
+        "GitHub API 请求失败",
+        "GitHub API request failed"
+    ));
     for candidate in urls {
         if let Some(port) = proxy_port.filter(|&p| p > 0)
             && let Ok(client) = build_http_client(Some(port), 15)
@@ -856,13 +1076,25 @@ async fn fetch_json_with_fallback(
             match client.get(&candidate).send().await {
                 Ok(resp) if resp.status().is_success() => match resp.json().await {
                     Ok(json) => return Ok(json),
-                    Err(e) => last_err = anyhow::anyhow!("解析 GitHub API 响应失败: {e}"),
+                    Err(e) => {
+                        last_err = anyhow::anyhow!(coreflow_ir::trf!(
+                            "解析 GitHub API 响应失败: {e}",
+                            "Failed to parse the GitHub API response: {e}"
+                        ))
+                    }
                 },
                 Ok(resp) => {
-                    last_err = anyhow::anyhow!("GitHub API 返回 HTTP {}", resp.status());
+                    last_err = anyhow::anyhow!(coreflow_ir::trf!(
+                        "GitHub API 返回 HTTP {}",
+                        "The GitHub API returned HTTP {}",
+                        resp.status()
+                    ));
                 }
                 Err(e) => {
-                    last_err = anyhow::anyhow!("请求 GitHub API 失败: {e}");
+                    last_err = anyhow::anyhow!(coreflow_ir::trf!(
+                        "请求 GitHub API 失败: {e}",
+                        "GitHub API request failed: {e}"
+                    ));
                 }
             }
         }
@@ -874,17 +1106,23 @@ async fn read_capped_bytes(mut resp: reqwest::Response) -> anyhow::Result<Vec<u8
     if let Some(cl) = resp.content_length()
         && cl > MAX_DOWNLOAD_ARCHIVE_BYTES
     {
-        anyhow::bail!("下载文件体积超过上限 ({cl} 字节)");
+        anyhow::bail!(coreflow_ir::trf!(
+            "下载文件体积超过上限 ({cl} 字节)",
+            "Download exceeds the size limit ({cl} bytes)"
+        ));
     }
     let mut out = Vec::new();
     while let Some(chunk) = resp.chunk().await? {
         if out.len() as u64 + chunk.len() as u64 > MAX_DOWNLOAD_ARCHIVE_BYTES {
-            anyhow::bail!("下载流体积超过上限");
+            anyhow::bail!(coreflow_ir::trf!(
+                "下载流体积超过上限",
+                "Download stream exceeded the size limit"
+            ));
         }
         out.extend_from_slice(&chunk);
     }
     if out.is_empty() {
-        anyhow::bail!("下载内容为空");
+        anyhow::bail!(coreflow_ir::trf!("下载内容为空", "The download is empty"));
     }
     Ok(out)
 }
@@ -912,7 +1150,10 @@ async fn download_bytes_with_mirrors(
     proxy_port: Option<u16>,
 ) -> anyhow::Result<Vec<u8>> {
     let candidates = candidate_github_urls(mirror_prefix, original_url);
-    let mut last_err = anyhow::anyhow!("未找到可用下载地址");
+    let mut last_err = anyhow::anyhow!(coreflow_ir::trf!(
+        "未找到可用下载地址",
+        "No usable download URL"
+    ));
 
     for url in &candidates {
         if let Some(port) = proxy_port.filter(|&p| p > 0)
@@ -932,13 +1173,25 @@ async fn download_bytes_with_mirrors(
             match client.get(url).send().await {
                 Ok(resp) if resp.status().is_success() => match read_capped_bytes(resp).await {
                     Ok(bytes) => return Ok(bytes),
-                    Err(e) => last_err = anyhow::anyhow!("读取下载流失败: {e}"),
+                    Err(e) => {
+                        last_err = anyhow::anyhow!(coreflow_ir::trf!(
+                            "读取下载流失败: {e}",
+                            "Failed to read the download stream: {e}"
+                        ))
+                    }
                 },
                 Ok(resp) => {
-                    last_err = anyhow::anyhow!("下载返回状态码 HTTP {}", resp.status());
+                    last_err = anyhow::anyhow!(coreflow_ir::trf!(
+                        "下载返回状态码 HTTP {}",
+                        "Download returned HTTP {}",
+                        resp.status()
+                    ));
                 }
                 Err(e) => {
-                    last_err = anyhow::anyhow!("请求下载失败: {e}");
+                    last_err = anyhow::anyhow!(coreflow_ir::trf!(
+                        "请求下载失败: {e}",
+                        "Download request failed: {e}"
+                    ));
                 }
             }
         }
@@ -995,14 +1248,24 @@ fn is_safe_archive_entry_path(entry_path: &str) -> bool {
     true
 }
 
-fn copy_with_limit<R: Read, W: Write>(reader: &mut R, writer: &mut W, max_bytes: u64) -> anyhow::Result<u64> {
+fn copy_with_limit<R: Read, W: Write>(
+    reader: &mut R,
+    writer: &mut W,
+    max_bytes: u64,
+) -> anyhow::Result<u64> {
     let mut limited = reader.take(max_bytes + 1);
     let copied = std::io::copy(&mut limited, writer)?;
     if copied > max_bytes {
-        anyhow::bail!("解压内容超过安全体积上限 ({max_bytes} 字节)");
+        anyhow::bail!(coreflow_ir::trf!(
+            "解压内容超过安全体积上限 ({max_bytes} 字节)",
+            "Extracted content exceeds the safety limit ({max_bytes} bytes)"
+        ));
     }
     if copied == 0 {
-        anyhow::bail!("解压得到空内核文件");
+        anyhow::bail!(coreflow_ir::trf!(
+            "解压得到空内核文件",
+            "Extraction produced an empty core binary"
+        ));
     }
     Ok(copied)
 }
@@ -1030,7 +1293,10 @@ pub fn safe_extract_core_binary(
             extract_from_tar_stream(decoder, core_name, out_bin)
         }
         ".zip" => extract_from_zip_safe(archive_path, core_name, out_bin),
-        other => anyhow::bail!("不支持的归档格式: {other}"),
+        other => anyhow::bail!(coreflow_ir::trf!(
+            "不支持的归档格式: {other}",
+            "Unsupported archive format: {other}"
+        )),
     }
 }
 
@@ -1045,13 +1311,19 @@ fn extract_from_tar_stream<R: Read>(
     let mut next_long_name: Option<String> = None;
 
     loop {
-        if !read_exact_or_eof(&mut reader, &mut hdr)? { break }
+        if !read_exact_or_eof(&mut reader, &mut hdr)? {
+            break;
+        }
         if hdr.iter().all(|&b| b == 0) {
             break;
         }
         let typeflag = hdr[156];
-        let size = parse_tar_size(&hdr[124..136])
-            .ok_or_else(|| anyhow::anyhow!("tar 头大小字段非法"))?;
+        let size = parse_tar_size(&hdr[124..136]).ok_or_else(|| {
+            anyhow::anyhow!(coreflow_ir::trf!(
+                "tar 头大小字段非法",
+                "Invalid tar header size field"
+            ))
+        })?;
         let raw_name = parse_tar_name(&hdr);
         let entry_name = next_long_name.take().unwrap_or(raw_name);
 
@@ -1084,7 +1356,10 @@ fn extract_from_tar_stream<R: Read>(
             let basename = entry_name.rsplit(['/', '\\']).next().unwrap_or(&entry_name);
             if is_matching_core_binary_name(basename, core_name) {
                 if size > MAX_DECOMPRESSED_BINARY_BYTES {
-                    anyhow::bail!("tar 内核文件大小超过上限 ({size} 字节)");
+                    anyhow::bail!(coreflow_ir::trf!(
+                        "tar 内核文件大小超过上限 ({size} 字节)",
+                        "Core binary in tar exceeds the size limit ({size} bytes)"
+                    ));
                 }
                 let mut out = fs::File::create(out_bin)?;
                 let mut entry_reader = reader.by_ref().take(size);
@@ -1099,7 +1374,10 @@ fn extract_from_tar_stream<R: Read>(
         }
     }
 
-    anyhow::bail!("tar.gz 归档内未找到匹配的可执行文件 {core_name}")
+    anyhow::bail!(coreflow_ir::trf!(
+        "tar.gz 归档内未找到匹配的可执行文件 {core_name}",
+        "No matching executable {core_name} in the tar.gz archive"
+    ))
 }
 
 fn read_exact_or_eof<R: Read>(reader: &mut R, buf: &mut [u8]) -> anyhow::Result<bool> {
@@ -1110,7 +1388,7 @@ fn read_exact_or_eof<R: Read>(reader: &mut R, buf: &mut [u8]) -> anyhow::Result<
             if read_so_far == 0 {
                 return Ok(false);
             }
-            anyhow::bail!("tar 归档截断");
+            anyhow::bail!(coreflow_ir::trf!("tar 归档截断", "Truncated tar archive"));
         }
         read_so_far += n;
     }
@@ -1123,7 +1401,10 @@ fn skip_exact<R: Read>(reader: &mut R, mut remaining: u64) -> anyhow::Result<()>
         let to_read = (remaining as usize).min(sink.len());
         let n = reader.read(&mut sink[..to_read])?;
         if n == 0 {
-            anyhow::bail!("tar 归档数据截断");
+            anyhow::bail!(coreflow_ir::trf!(
+                "tar 归档数据截断",
+                "Truncated tar archive data"
+            ));
         }
         remaining -= n as u64;
     }
@@ -1181,14 +1462,60 @@ fn parse_pax_path(pax: &[u8]) -> Option<String> {
 /// skips directories/symlinks and traversal paths (immune to Zip-Slip), and extracts ONLY
 /// the matching core executable directly into `out_bin` with strict decompressed size bounds.
 /// Works identically across macOS, Linux, and Windows with zero external `unzip` dependency.
-fn extract_from_zip_safe(archive_path: &Path, core_name: &str, out_bin: &Path) -> anyhow::Result<()> {
+fn extract_from_zip_safe(
+    archive_path: &Path,
+    core_name: &str,
+    out_bin: &Path,
+) -> anyhow::Result<()> {
+    extract_zip_member(
+        archive_path,
+        |basename| is_matching_core_binary_name(basename, core_name),
+        out_bin,
+        core_name,
+    )
+}
+
+/// Xray-core resolves `geoip:` / `geosite:` rules from these files next to its executable.
+const XRAY_GEO_DATA_FILES: [&str; 2] = ["geoip.dat", "geosite.dat"];
+
+/// Extracts the Xray geo data shipped in the verified release zip into `dest_dir`.
+fn extract_xray_geo_data(archive_path: &Path, dest_dir: &Path) -> anyhow::Result<()> {
+    for name in XRAY_GEO_DATA_FILES {
+        let tmp = dest_dir.join(format!(".{name}.{}.tmp", Uuid::new_v4().simple()));
+        let res = extract_zip_member(archive_path, |basename| basename == name, &tmp, name);
+        if let Err(err) = res {
+            let _ = fs::remove_file(&tmp);
+            return Err(err);
+        }
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            fs::set_permissions(&tmp, fs::Permissions::from_mode(0o644))?;
+        }
+        fs::rename(&tmp, dest_dir.join(name))?;
+    }
+    Ok(())
+}
+
+fn extract_zip_member(
+    archive_path: &Path,
+    matches: impl Fn(&str) -> bool,
+    out_bin: &Path,
+    core_name: &str,
+) -> anyhow::Result<()> {
     let meta = fs::metadata(archive_path)?;
     if meta.len() > MAX_DOWNLOAD_ARCHIVE_BYTES {
-        anyhow::bail!("zip 归档体积超过上限");
+        anyhow::bail!(coreflow_ir::trf!(
+            "zip 归档体积超过上限",
+            "Zip archive exceeds the size limit"
+        ));
     }
     let data = fs::read(archive_path)?;
     if data.len() < 22 {
-        anyhow::bail!("zip 归档过小或已损坏");
+        anyhow::bail!(coreflow_ir::trf!(
+            "zip 归档过小或已损坏",
+            "Zip archive is too small or corrupt"
+        ));
     }
 
     // Locate End of Central Directory record (PK\x05\x06) within the last 65,557 bytes.
@@ -1203,7 +1530,12 @@ fn extract_from_zip_safe(archive_path: &Path, core_name: &str, out_bin: &Path) -
             }
         }
     }
-    let eocd = eocd_pos.ok_or_else(|| anyhow::anyhow!("未找到有效的 zip EOCD 记录"))?;
+    let eocd = eocd_pos.ok_or_else(|| {
+        anyhow::anyhow!(coreflow_ir::trf!(
+            "未找到有效的 zip EOCD 记录",
+            "No valid zip EOCD record"
+        ))
+    })?;
     let total_entries = u16::from_le_bytes([data[eocd + 10], data[eocd + 11]]) as usize;
     let cd_size = u32::from_le_bytes([
         data[eocd + 12],
@@ -1221,12 +1553,20 @@ fn extract_from_zip_safe(archive_path: &Path, core_name: &str, out_bin: &Path) -
     let cd_end = cd_offset
         .checked_add(cd_size)
         .filter(|&end| end <= data.len())
-        .ok_or_else(|| anyhow::anyhow!("zip Central Directory 越界"))?;
+        .ok_or_else(|| {
+            anyhow::anyhow!(coreflow_ir::trf!(
+                "zip Central Directory 越界",
+                "Zip central directory out of bounds"
+            ))
+        })?;
 
     let mut cursor = cd_offset;
     for _ in 0..total_entries {
         if cursor + 46 > cd_end || data[cursor..cursor + 4] != [0x50, 0x4b, 0x01, 0x02] {
-            anyhow::bail!("zip Central Directory 条目头无效");
+            anyhow::bail!(coreflow_ir::trf!(
+                "zip Central Directory 条目头无效",
+                "Invalid zip central directory entry header"
+            ));
         }
         let version_made_by = u16::from_le_bytes([data[cursor + 4], data[cursor + 5]]);
         let method = u16::from_le_bytes([data[cursor + 10], data[cursor + 11]]);
@@ -1262,7 +1602,10 @@ fn extract_from_zip_safe(archive_path: &Path, core_name: &str, out_bin: &Path) -
         let name_end = name_start + name_len;
         let next_cursor = name_end + extra_len + comment_len;
         if next_cursor > cd_end {
-            anyhow::bail!("zip 条目元数据越界");
+            anyhow::bail!(coreflow_ir::trf!(
+                "zip 条目元数据越界",
+                "Zip entry metadata out of bounds"
+            ));
         }
 
         let entry_name = String::from_utf8_lossy(&data[name_start..name_end]).into_owned();
@@ -1278,17 +1621,23 @@ fn extract_from_zip_safe(archive_path: &Path, core_name: &str, out_bin: &Path) -
         }
 
         let basename = entry_name.rsplit(['/', '\\']).next().unwrap_or(&entry_name);
-        if !is_matching_core_binary_name(basename, core_name) {
+        if !matches(basename) {
             continue;
         }
         if uncomp_size > MAX_DECOMPRESSED_BINARY_BYTES {
-            anyhow::bail!("zip 内核文件体积超过上限 ({uncomp_size} 字节)");
+            anyhow::bail!(coreflow_ir::trf!(
+                "zip 内核文件体积超过上限 ({uncomp_size} 字节)",
+                "Core binary in zip exceeds the size limit ({uncomp_size} bytes)"
+            ));
         }
 
         if local_hdr_offset + 30 > data.len()
             || data[local_hdr_offset..local_hdr_offset + 4] != [0x50, 0x4b, 0x03, 0x04]
         {
-            anyhow::bail!("zip 本地文件头无效");
+            anyhow::bail!(coreflow_ir::trf!(
+                "zip 本地文件头无效",
+                "Invalid zip local file header"
+            ));
         }
         let lfh_name_len =
             u16::from_le_bytes([data[local_hdr_offset + 26], data[local_hdr_offset + 27]]) as usize;
@@ -1298,7 +1647,12 @@ fn extract_from_zip_safe(archive_path: &Path, core_name: &str, out_bin: &Path) -
         let data_end = data_start
             .checked_add(comp_size)
             .filter(|&end| end <= data.len())
-            .ok_or_else(|| anyhow::anyhow!("zip 压缩数据越界"))?;
+            .ok_or_else(|| {
+                anyhow::anyhow!(coreflow_ir::trf!(
+                    "zip 压缩数据越界",
+                    "Zip compressed data out of bounds"
+                ))
+            })?;
         let comp_slice = &data[data_start..data_end];
 
         let mut out = fs::File::create(out_bin)?;
@@ -1311,13 +1665,19 @@ fn extract_from_zip_safe(archive_path: &Path, core_name: &str, out_bin: &Path) -
                 let mut decoder = DeflateDecoder::new(comp_slice);
                 copy_with_limit(&mut decoder, &mut out, MAX_DECOMPRESSED_BINARY_BYTES)?;
             }
-            other => anyhow::bail!("不支持的 zip 压缩方式: {other}"),
+            other => anyhow::bail!(coreflow_ir::trf!(
+                "不支持的 zip 压缩方式: {other}",
+                "Unsupported zip compression method: {other}"
+            )),
         }
         out.sync_all()?;
         return Ok(());
     }
 
-    anyhow::bail!("zip 归档内未找到匹配的可执行文件 {core_name}")
+    anyhow::bail!(coreflow_ir::trf!(
+        "zip 归档内未找到匹配的可执行文件 {core_name}",
+        "No matching executable {core_name} in the zip archive"
+    ))
 }
 
 fn probe_core_version(kind: CoreKind, bin: &Path) -> Option<String> {
@@ -1348,35 +1708,105 @@ mod tests {
     use flate2::write::GzEncoder;
 
     #[test]
-    fn test_semver_comparison_and_asset_matching() {
-        assert!(is_semver_newer("0.2.0", "0.1.0"));
-        assert!(is_semver_newer("v1.0.0", "0.9.9"));
-        assert!(!is_semver_newer("0.1.0", "0.1.0"));
-        assert!(is_semver_newer("1.0.0", "1.0.0-rc.1"));
-        assert!(!is_semver_newer("1.0.0-rc.1", "1.0.0"));
-        assert!(is_semver_newer("1.0.0-beta.2", "1.0.0-beta.1"));
-        assert!(!is_semver_newer("1.0.0-beta.1", "1.0.0-beta.2"));
+    fn test_platform_asset_selection_rejects_foreign_and_legacy_builds() {
+        let assets: Vec<serde_json::Value> = [
+            "sing-box-1.14.10-darwin-amd64-legacy-macos-10.13.tar.gz",
+            "sing-box-1.14.10-darwin-amd64.tar.gz",
+            "sing-box-1.14.10-darwin-arm64.tar.gz",
+            "sing-box-1.14.10-linux-amd64-glibc.tar.gz",
+            "sing-box-1.14.10-linux-amd64.tar.gz",
+            "sing-box-1.14.10-linux-arm64.tar.gz",
+            "sing-box-1.14.10-windows-amd64-legacy-windows-7.zip",
+            "sing-box-1.14.10-windows-amd64.zip",
+            "sing-box-1.14.10-windows-arm64.zip",
+            "sing-box-1.14.10-android-arm64.tar.gz",
+        ]
+        .iter()
+        .map(|n| serde_json::json!({ "name": n }))
+        .collect();
+        let best = |os, arch| -> Option<String> {
+            assets
+                .iter()
+                .filter_map(|a| {
+                    let name = a["name"].as_str()?;
+                    score_platform_asset(name, os, arch).map(|s| (s, name.to_string()))
+                })
+                .fold(None::<(i32, String)>, |acc, (s, n)| match acc {
+                    Some((bs, _)) if bs >= s => acc,
+                    _ => Some((s, n)),
+                })
+                .map(|(_, n)| n)
+        };
+        use AssetArch::*;
+        use AssetOs::*;
+        assert_eq!(
+            best(Windows, X86_64).as_deref(),
+            Some("sing-box-1.14.10-windows-amd64.zip")
+        );
+        assert_eq!(
+            best(Windows, Aarch64).as_deref(),
+            Some("sing-box-1.14.10-windows-arm64.zip")
+        );
+        assert_eq!(
+            best(Macos, X86_64).as_deref(),
+            Some("sing-box-1.14.10-darwin-amd64.tar.gz")
+        );
+        assert_eq!(
+            best(Macos, Aarch64).as_deref(),
+            Some("sing-box-1.14.10-darwin-arm64.tar.gz")
+        );
+        assert_eq!(
+            best(Linux, X86_64).as_deref(),
+            Some("sing-box-1.14.10-linux-amd64.tar.gz")
+        );
 
-        let os_token = if cfg!(target_os = "macos") {
-            "darwin"
-        } else if cfg!(target_os = "windows") {
-            "windows"
+        // `darwin` must never satisfy a Windows lookup, `win7` and go1xx builds rank last.
+        assert!(
+            score_platform_asset(
+                "mihomo-darwin-amd64-compatible-v1.19.35.gz",
+                Windows,
+                X86_64
+            )
+            .is_none()
+        );
+        assert!(score_platform_asset("Xray-win7-64.zip", Windows, X86_64).is_none());
+        assert!(score_platform_asset("Xray-linux-mips64.zip", Linux, X86_64).is_none());
+        assert!(score_platform_asset("Xray-linux-arm64-v8a.zip", Linux, X86_64).is_none());
+        assert!(score_platform_asset("mihomo-linux-amd64-v1.19.35.deb", Linux, X86_64).is_none());
+        let compatible =
+            score_platform_asset("mihomo-darwin-amd64-compatible-v1.19.35.gz", Macos, X86_64)
+                .unwrap();
+        let go120 = score_platform_asset("mihomo-darwin-amd64-v1-go120-v1.19.35.gz", Macos, X86_64)
+            .unwrap();
+        let v3 = score_platform_asset("mihomo-darwin-amd64-v3-v1.19.35.gz", Macos, X86_64).unwrap();
+        assert!(compatible > v3 && v3 > go120);
+        let arm_plain =
+            score_platform_asset("mihomo-darwin-arm64-v1.19.35.gz", Macos, Aarch64).unwrap();
+        let arm_go120 =
+            score_platform_asset("mihomo-darwin-arm64-go120-v1.19.35.gz", Macos, Aarch64).unwrap();
+        assert!(arm_plain > arm_go120);
+        assert_eq!(
+            score_platform_asset("Xray-macos-64.zip", Macos, X86_64),
+            Some(100)
+        );
+        assert!(score_platform_asset("Xray-macos-arm64-v8a.zip", Macos, Aarch64).is_some());
+        assert!(score_platform_asset("Xray-windows-64.zip", Windows, X86_64).is_some());
+    }
+
+    #[test]
+    fn test_validate_core_executable_rejects_foreign_formats() {
+        let dir = tempfile::tempdir().unwrap();
+        let foreign = dir.path().join("foreign");
+        let own_exe = std::env::current_exe().unwrap();
+        // A PE / ELF / Mach-O header for another OS must be rejected.
+        let bogus: &[u8] = if cfg!(target_os = "windows") {
+            b"\x7fELF\x02\x01\x01\x00"
         } else {
-            "linux"
+            b"MZ\x90\x00\x03\x00\x00\x00"
         };
-        let arch_token = if cfg!(target_arch = "aarch64") {
-            "arm64"
-        } else {
-            "amd64"
-        };
-        let ext = if cfg!(target_os = "windows") {
-            "zip"
-        } else {
-            "gz"
-        };
-        assert!(matches_current_platform_asset(&format!(
-            "mihomo-{os_token}-{arch_token}-v1.19.0.{ext}"
-        )));
+        fs::write(&foreign, bogus).unwrap();
+        assert!(validate_core_executable(&foreign).is_err());
+        assert!(validate_core_executable(&own_exe).is_ok());
     }
 
     #[test]
@@ -1390,8 +1820,11 @@ mod tests {
         let sha = "a".repeat(64);
         let other_sha = "b".repeat(64);
         assert_eq!(
-            parse_sha256_from_checksum_text(&format!("SHA2-256= {sha}\n"), "Xray-macos-arm64-v8a.zip")
-                .as_deref(),
+            parse_sha256_from_checksum_text(
+                &format!("SHA2-256= {sha}\n"),
+                "Xray-macos-arm64-v8a.zip"
+            )
+            .as_deref(),
             Some(sha.as_str())
         );
         // Multi-file checksums must match exact `asset_name` and reject mismatched entries
@@ -1422,7 +1855,10 @@ mod tests {
         ));
         assert!(!is_matching_core_binary_name("sing-box.bash", "sing-box"));
         assert!(!is_matching_core_binary_name("sing-box.fish", "sing-box"));
-        assert!(!is_matching_core_binary_name("sing-box.service", "sing-box"));
+        assert!(!is_matching_core_binary_name(
+            "sing-box.service",
+            "sing-box"
+        ));
         assert!(!is_matching_core_binary_name("sing-box.sig", "sing-box"));
 
         // Build an in-memory .tar.gz containing a traversal entry (../evil) + legitimate sing-box binary
@@ -1441,9 +1877,19 @@ mod tests {
             buf.extend(std::iter::repeat_n(0u8, pad));
         };
         append_entry(&mut tar_bytes, "../sing-box", b'0', b"MALICIOUS");
-        append_entry(&mut tar_bytes, "sing-box-1.14.6/sing-box.bash", b'0', b"COMPLETION");
+        append_entry(
+            &mut tar_bytes,
+            "sing-box-1.14.6/sing-box.bash",
+            b'0',
+            b"COMPLETION",
+        );
         append_entry(&mut tar_bytes, "sing-box-1.14.6/sing-box", b'2', b"SYMLINK");
-        append_entry(&mut tar_bytes, "sing-box-1.14.6/sing-box", b'0', b"GOOD_BIN");
+        append_entry(
+            &mut tar_bytes,
+            "sing-box-1.14.6/sing-box",
+            b'0',
+            b"GOOD_BIN",
+        );
         tar_bytes.extend(std::iter::repeat_n(0u8, 1024));
 
         {

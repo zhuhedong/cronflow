@@ -89,8 +89,9 @@ pub fn build_dynamic_inbound_map_for_core(
             next_port += 1;
         }
         if next_port > u32::from(u16::MAX) {
-            return Err(AdapterError::Compile(format!(
+            return Err(AdapterError::Compile(coreflow_ir::trf!(
                 "动态本地入站端口耗尽（起始端口 {port_base}，共需 {} 个目标端口）",
+                "Ran out of dynamic local inbound ports (base {port_base}, {} target ports needed)",
                 idx + 1
             )));
         }

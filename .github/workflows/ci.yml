@@ -1,0 +1,104 @@
+name: CI & Release
+
+# One pipeline for every platform: a tag is published only after formatting, the license
+# manifest and the macOS, Linux and Windows builds (clippy, tests with real cores, packaging)
+# all succeeded.
+on:
+  push:
+    branches:
+      - main
+    tags:
+      - "v*"
+  pull_request:
+    branches:
+      - main
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: ci-${{ github.ref }}
+  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
+
+jobs:
+  lint:
+    name: Format & license manifest
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@34e114876b0b11c390a56381ad16ebd13914f8d5 # v4.3.1
+
+      - name: Install Rust toolchain
+        uses: dtolnay/rust-toolchain@d915a31d3cb64096b97269d1c7dd6373c82e7d31
+        with:
+          toolchain: 1.100.1
+          components: rustfmt
+
+      - name: rustfmt
+        run: cargo fmt --all -- --check
+
+      - name: Rust dependency license manifest is current
+        run: cargo xtask licenses --check
+
+  macos:
+    needs: lint
+    uses: ./.github/workflows/release-macos.yml
+    secrets: inherit
+
+  linux:
+    needs: lint
+    uses: ./.github/workflows/release-linux.yml
+    secrets: inherit
+
+  windows:
+    needs: lint
+    uses: ./.github/workflows/release-windows.yml
+    secrets: inherit
+
+  release:
+    name: Publish GitHub Release
+    if: startsWith(github.ref, 'refs/tags/v')
+    needs: [macos, linux, windows]
+    runs-on: ubuntu-latest
+    permissions:
+      contents: write
+    steps:
+      - name: Download all platform artifacts
+        uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4.3.0
+        with:
+          pattern: CoreFlow-*
+          merge-multiple: true
+          path: release-assets
+
+      - name: Verify every platform package and checksum
+        run: |
+          set -euo pipefail
+          cd release-assets
+          for pattern in \
+            "CoreFlow-${GITHUB_REF_NAME}-macos-arm64.dmg" \
+            "CoreFlow-${GITHUB_REF_NAME}-macos-x86_64.dmg" \
+            "CoreFlow-${GITHUB_REF_NAME}-linux-x86_64.tar.gz" \
+            "coreflow_*_amd64.deb" \
+            "CoreFlow-${GITHUB_REF_NAME}-windows-x86_64.zip" \
+            "CoreFlow-${GITHUB_REF_NAME}-windows-x86_64-setup.exe"; do
+            if ! compgen -G "${pattern}" > /dev/null; then
+              echo "Missing release asset: ${pattern}" >&2
+              exit 1
+            fi
+          done
+          sed -i 's/\r$//' ./*.sha256
+          for sum in *.sha256; do
+            sha256sum -c "${sum}"
+          done
+
+      - name: Publish
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          GH_REPO: ${{ github.repository }}
+        run: |
+          set -euo pipefail
+          if ! gh release view "${GITHUB_REF_NAME}" > /dev/null 2>&1; then
+            gh release create "${GITHUB_REF_NAME}" --title "CoreFlow ${GITHUB_REF_NAME}" --generate-notes
+          fi
+          gh release upload "${GITHUB_REF_NAME}" release-assets/* --clobber

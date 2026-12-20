@@ -352,7 +352,11 @@ impl TrafficInterceptor for WinTunSplitBackend {
             supports_bundle_id: false,
             supports_process_matching: true,
             creates_virtual_nic: true,
-            description: "Windows Wintun 双栈虚拟网卡 + smoltcp 进程级分流引擎".to_string(),
+            description: coreflow_ir::i18n::tr(
+                "Windows Wintun 双栈虚拟网卡 + smoltcp 进程级分流引擎",
+                "Windows Wintun dual-stack interface + smoltcp per-process split engine",
+            )
+            .to_string(),
         }
     }
 
@@ -361,7 +365,7 @@ impl TrafficInterceptor for WinTunSplitBackend {
         {
             let _ = plan;
             return Err(DivertError::Unavailable(
-                "Windows Wintun 拦截后端仅在 Windows 系统运行，当前平台请使用对应原生模式"
+                coreflow_ir::i18n::tr("Windows Wintun 拦截后端仅在 Windows 系统运行，当前平台请使用对应原生模式", "The Windows Wintun backend only runs on Windows; use this platform's native mode")
                     .to_string(),
             ));
         }
@@ -377,7 +381,7 @@ impl TrafficInterceptor for WinTunSplitBackend {
                 .map(str::to_string)
                 .ok_or_else(|| {
                     DivertError::NetworkConfig(
-                        "无法识别活动物理网卡 (primary_interface)，拒绝启动 Windows Wintun 分流以防止代理回环死锁"
+                        coreflow_ir::i18n::tr("无法识别活动物理网卡 (primary_interface)，拒绝启动 Windows Wintun 分流以防止代理回环死锁", "Cannot identify the active physical interface (primary_interface); refusing to start Wintun to avoid a proxy routing loop")
                             .to_string(),
                     )
                 })?;
@@ -425,8 +429,9 @@ impl TrafficInterceptor for WinTunSplitBackend {
                     .mtu(1500)
                     .build_async()
                     .map_err(|e| {
-                        DivertError::NetworkConfig(format!(
-                            "创建 Windows Wintun 虚拟网卡失败（请确认以管理员运行且包含 wintun.dll）: {e}"
+                        DivertError::NetworkConfig(coreflow_ir::trf!(
+                            "创建 Windows Wintun 虚拟网卡失败（请确认以管理员运行且包含 wintun.dll）: {e}",
+"Failed to create the Wintun interface (run as administrator and make sure wintun.dll is present): {e}"
                         ))
                     })?,
             );
@@ -490,8 +495,9 @@ impl TrafficInterceptor for WinTunSplitBackend {
                             for prev_del in teardowns.into_iter().rev() {
                                 let _ = hidden_win_command("netsh").args(&prev_del).status();
                             }
-                            return Err(DivertError::NetworkConfig(format!(
-                                "安装关键 Windows Wintun 分流路由 `{cidr}` 失败，已回滚路由表"
+                            return Err(DivertError::NetworkConfig(coreflow_ir::trf!(
+                                "安装关键 Windows Wintun 分流路由 `{cidr}` 失败，已回滚路由表",
+"Failed to install critical Wintun route `{cidr}`; the routing table was rolled back"
                             )));
                         }
                     }
@@ -499,7 +505,8 @@ impl TrafficInterceptor for WinTunSplitBackend {
                 },
             )
             .await
-            .map_err(|e| DivertError::NetworkConfig(format!("Windows 路由安装任务异常: {e}")))??;
+            .map_err(|e| DivertError::NetworkConfig(coreflow_ir::trf!("Windows 路由安装任务异常: {e}",
+"The Windows route installation task failed: {e}")))??;
 
             *self.installed_cmds.lock() = route_res.0;
             *self.installed_routes.lock() = route_res.1;
@@ -514,7 +521,7 @@ impl TrafficInterceptor for WinTunSplitBackend {
                     dns_hijack_addr,
                     bypass_pids: Some(Arc::clone(&self.bypass_pids)),
                     parent_resolver: Some(
-                        Arc::new(win_net::lookup_windows_parent_process) as ParentResolverFn,
+                        Arc::new(win_net::lookup_windows_parent_process) as ParentResolverFn
                     ),
                 },
                 Arc::clone(&self.router),
@@ -573,11 +580,21 @@ impl TrafficInterceptor for WinTunSplitBackend {
         self.router.update_plan(&plan);
 
         #[cfg(target_os = "windows")]
-        if let Some(tun_name) = self.active_tun.lock().clone()
-            && *self.vps_targets.lock() != plan.vps_server_ips
         {
-            *self.vps_targets.lock() = plan.vps_server_ips.clone();
-            self.reapply_windows_routes_locked(&tun_name).await;
+            let active_tun = self.active_tun.lock().clone();
+            if let Some(tun_name) = active_tun {
+                let vps_changed = {
+                    let mut vps = self.vps_targets.lock();
+                    let changed = *vps != plan.vps_server_ips;
+                    if changed {
+                        *vps = plan.vps_server_ips.clone();
+                    }
+                    changed
+                };
+                if vps_changed {
+                    self.reapply_windows_routes_locked(&tun_name).await;
+                }
+            }
         }
 
         Ok(())
@@ -593,7 +610,9 @@ impl TrafficInterceptor for WinTunSplitBackend {
         let (detected_if, detected_gw) = detect_windows_primary_route();
         let next_if = event
             .new_interface
-            .filter(|s| !s.trim().is_empty() && !win_net::is_virtual_tun_alias(s, Ipv4Addr::UNSPECIFIED))
+            .filter(|s| {
+                !s.trim().is_empty() && !win_net::is_virtual_tun_alias(s, Ipv4Addr::UNSPECIFIED)
+            })
             .or(detected_if);
         let next_gw = event
             .new_gateway
@@ -612,8 +631,11 @@ impl TrafficInterceptor for WinTunSplitBackend {
         }
 
         #[cfg(target_os = "windows")]
-        if let Some(tun_name) = self.active_tun.lock().clone() {
-            self.reapply_windows_routes_locked(&tun_name).await;
+        {
+            let active_tun = self.active_tun.lock().clone();
+            if let Some(tun_name) = active_tun {
+                self.reapply_windows_routes_locked(&tun_name).await;
+            }
         }
 
         Ok(())
@@ -784,7 +806,8 @@ impl WinSystemProxyBackend {
         port: u16,
         bypass: &[String],
     ) -> Vec<Vec<String>> {
-        let key = format!(r"{hive_root}\Software\Microsoft\Windows\CurrentVersion\Internet Settings");
+        let key =
+            format!(r"{hive_root}\Software\Microsoft\Windows\CurrentVersion\Internet Settings");
         let server = format!("127.0.0.1:{port}");
         let mut clean_items: Vec<String> = Vec::new();
         for raw in bypass {
@@ -802,7 +825,10 @@ impl WinSystemProxyBackend {
                 }
             }
         }
-        if !clean_items.iter().any(|e| e.eq_ignore_ascii_case("<local>")) {
+        if !clean_items
+            .iter()
+            .any(|e| e.eq_ignore_ascii_case("<local>"))
+        {
             clean_items.push("<local>".to_string());
         }
         let override_list = clean_items.join(";");
@@ -906,10 +932,7 @@ pub fn parse_windows_interactive_user_sids(text: &str) -> Vec<String> {
         let Some(sid) = sid else {
             continue;
         };
-        if sid.starts_with("S-1-5-21-")
-            && !sid.ends_with("_Classes")
-            && !sid.contains('\\')
-        {
+        if sid.starts_with("S-1-5-21-") && !sid.ends_with("_Classes") && !sid.contains('\\') {
             let root = format!(r"HKU\{sid}");
             if !roots.contains(&root) {
                 roots.push(root);
@@ -950,7 +973,11 @@ impl TrafficInterceptor for WinSystemProxyBackend {
             supports_bundle_id: false,
             supports_process_matching: false,
             creates_virtual_nic: false,
-            description: "Windows WinINet 系统代理模式（免管理员权限）".to_string(),
+            description: coreflow_ir::i18n::tr(
+                "Windows WinINet 系统代理模式（免管理员权限）",
+                "Windows WinINet system proxy (no administrator rights)",
+            )
+            .to_string(),
         }
     }
 
@@ -969,11 +996,14 @@ impl TrafficInterceptor for WinSystemProxyBackend {
             let roots = tokio::task::spawn_blocking(move || -> Result<Vec<String>> {
                 let roots = target_windows_proxy_roots();
                 for root in &roots {
-                    for args in Self::build_enable_reg_commands_for_root(root, http_port, &bypass_for_task) {
+                    for args in
+                        Self::build_enable_reg_commands_for_root(root, http_port, &bypass_for_task)
+                    {
                         let status = hidden_win_command("reg").args(&args).status()?;
                         if !status.success() {
-                            return Err(DivertError::NetworkConfig(format!(
-                                "写入 Windows 注册表系统代理失败 ({root})"
+                            return Err(DivertError::NetworkConfig(coreflow_ir::trf!(
+                                "写入 Windows 注册表系统代理失败 ({root})",
+                                "Writing the system proxy to the Windows registry failed ({root})"
                             )));
                         }
                     }
@@ -982,7 +1012,12 @@ impl TrafficInterceptor for WinSystemProxyBackend {
                 Ok(roots)
             })
             .await
-            .map_err(|e| DivertError::NetworkConfig(format!("配置 Windows 系统代理异常: {e}")))??;
+            .map_err(|e| {
+                DivertError::NetworkConfig(coreflow_ir::trf!(
+                    "配置 Windows 系统代理异常: {e}",
+                    "Configuring the Windows system proxy failed: {e}"
+                ))
+            })??;
             *self.applied.lock() = Some((http_port, bypass, roots));
             Ok(())
         }
@@ -990,7 +1025,11 @@ impl TrafficInterceptor for WinSystemProxyBackend {
         {
             let _ = plan;
             Err(DivertError::Unavailable(
-                "Windows 系统代理后端仅支持 Windows 平台".to_string(),
+                coreflow_ir::i18n::tr(
+                    "Windows 系统代理后端仅支持 Windows 平台",
+                    "The Windows system proxy backend only runs on Windows",
+                )
+                .to_string(),
             ))
         }
     }
@@ -1031,7 +1070,10 @@ impl TrafficInterceptor for WinSystemProxyBackend {
                     let key = format!(
                         r"{root}\Software\Microsoft\Windows\CurrentVersion\Internet Settings"
                     );
-                    let out = hidden_win_command("reg").args(["query", &key]).output().ok();
+                    let out = hidden_win_command("reg")
+                        .args(["query", &key])
+                        .output()
+                        .ok();
                     let ok = out.filter(|o| o.status.success()).is_some_and(|o| {
                         parse_windows_reg_proxy_status(
                             &String::from_utf8_lossy(&o.stdout),
@@ -1130,10 +1172,12 @@ mod tests {
                 .iter()
                 .any(|(add, _)| add.contains(&"198.18.0.5/32".to_string()))
         );
-        assert!(cmds.iter().any(|(add, _)| add.contains(&"::/1".to_string())));
+        assert!(
+            cmds.iter()
+                .any(|(add, _)| add.contains(&"::/1".to_string()))
+        );
 
-        let reg_cmds =
-            WinSystemProxyBackend::build_enable_reg_commands(7897, &plan.bypass_domains);
+        let reg_cmds = WinSystemProxyBackend::build_enable_reg_commands(7897, &plan.bypass_domains);
         assert_eq!(reg_cmds.len(), 3);
         assert!(reg_cmds[1].contains(&"127.0.0.1:7897".to_string()));
         assert!(reg_cmds[2].iter().any(|s| s.contains("<local>")));

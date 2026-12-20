@@ -343,8 +343,8 @@ pub fn render_chains(app: &CoreFlowApp, cx: &mut Context<CoreFlowApp>) -> impl I
             cx,
         ));
     } else {
-        chains_list = chains_list.children(store.bundle.chains.iter().enumerate().map(
-            |(idx, chain)| {
+        chains_list =
+            chains_list.children(store.bundle.chains.iter().enumerate().map(|(idx, chain)| {
                 let cid = chain.id;
                 let is_default =
                     store.bundle.runtime.default_outbound == OutboundTarget::Chain(cid);
@@ -457,23 +457,21 @@ pub fn render_chains(app: &CoreFlowApp, cx: &mut Context<CoreFlowApp>) -> impl I
                             )
                             .when(!is_default, |el| {
                                 el.child(
-                                    Button::new(SharedString::from(format!(
-                                        "chain-default-{cid}"
-                                    )))
-                                    .xsmall()
-                                    .ghost()
-                                    .child(btn_icon_muted(
-                                        SharedString::from(format!("ico-chain-def-{cid}")),
-                                        KubaiIconName::CircleCheck,
-                                        cx,
-                                    ))
-                                    .child(tr(lang, "设为默认", "Set Default"))
-                                    .on_click(cx.listener(move |this, _, _, cx| {
-                                        this.store
-                                            .set_default_outbound(OutboundTarget::Chain(cid));
-                                        cx.notify();
-                                    }))
-                                    .with_kubai_hover(),
+                                    Button::new(SharedString::from(format!("chain-default-{cid}")))
+                                        .xsmall()
+                                        .ghost()
+                                        .child(btn_icon_muted(
+                                            SharedString::from(format!("ico-chain-def-{cid}")),
+                                            KubaiIconName::CircleCheck,
+                                            cx,
+                                        ))
+                                        .child(tr(lang, "设为默认", "Set Default"))
+                                        .on_click(cx.listener(move |this, _, _, cx| {
+                                            this.store
+                                                .set_default_outbound(OutboundTarget::Chain(cid));
+                                            cx.notify();
+                                        }))
+                                        .with_kubai_hover(),
                                 )
                             })
                             .child(
@@ -493,8 +491,7 @@ pub fn render_chains(app: &CoreFlowApp, cx: &mut Context<CoreFlowApp>) -> impl I
                                     .with_kubai_hover(),
                             ),
                     )
-            },
-        ));
+            }));
     }
 
     let saved_section = v_flex()

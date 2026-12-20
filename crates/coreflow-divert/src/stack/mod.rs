@@ -233,8 +233,12 @@ pub fn parse_ip_five_tuple_with_offset(packet: &[u8]) -> Option<(PacketFiveTuple
             if protocol != 6 && protocol != 17 {
                 return None;
             }
-            let src_ip = IpAddr::V4(Ipv4Addr::new(packet[12], packet[13], packet[14], packet[15]));
-            let dst_ip = IpAddr::V4(Ipv4Addr::new(packet[16], packet[17], packet[18], packet[19]));
+            let src_ip = IpAddr::V4(Ipv4Addr::new(
+                packet[12], packet[13], packet[14], packet[15],
+            ));
+            let dst_ip = IpAddr::V4(Ipv4Addr::new(
+                packet[16], packet[17], packet[18], packet[19],
+            ));
             let src_port = u16::from_be_bytes([packet[ihl], packet[ihl + 1]]);
             let dst_port = u16::from_be_bytes([packet[ihl + 2], packet[ihl + 3]]);
             Some((
@@ -655,7 +659,7 @@ pub async fn dial_direct_bound_tcp(
         .map_err(|_| {
             DivertError::Io(std::io::Error::new(
                 std::io::ErrorKind::TimedOut,
-                "直连 TCP 握手超时",
+                coreflow_ir::i18n::tr("直连 TCP 握手超时", "Direct TCP handshake timed out"),
             ))
         })??;
     if let Some(err) = stream.take_error()? {
@@ -693,12 +697,16 @@ fn bind_socket_to_interface(
     #[cfg(target_os = "macos")]
     {
         let c_iface = CString::new(iface).map_err(|_| {
-            DivertError::NetworkConfig(format!("非法网卡名（包含空字节）: {iface}"))
+            DivertError::NetworkConfig(coreflow_ir::trf!(
+                "非法网卡名（包含空字节）: {iface}",
+                "Invalid interface name (contains a NUL byte): {iface}"
+            ))
         })?;
         let idx = unsafe { libc::if_nametoindex(c_iface.as_ptr()) };
         let Some(idx_nz) = std::num::NonZeroU32::new(idx) else {
-            return Err(DivertError::NetworkConfig(format!(
-                "物理出站网卡不存在，拒绝未绑定直连以防路由环路: {iface}"
+            return Err(DivertError::NetworkConfig(coreflow_ir::trf!(
+                "物理出站网卡不存在，拒绝未绑定直连以防路由环路: {iface}",
+                "The physical outbound interface does not exist; refusing an unbound direct connection to avoid a routing loop: {iface}"
             )));
         };
         let res = if is_v4 {
@@ -707,7 +715,10 @@ fn bind_socket_to_interface(
             sock.bind_device_by_index_v6(Some(idx_nz))
         };
         res.map_err(|e| {
-            DivertError::NetworkConfig(format!("绑定出站网卡 {iface} 失败（防环路中断）: {e}"))
+            DivertError::NetworkConfig(coreflow_ir::trf!(
+                "绑定出站网卡 {iface} 失败（防环路中断）: {e}",
+                "Binding to outbound interface {iface} failed (loop protection): {e}"
+            ))
         })?;
         Ok(())
     }
@@ -716,7 +727,10 @@ fn bind_socket_to_interface(
     {
         let _ = is_v4;
         sock.bind_device(Some(iface.as_bytes())).map_err(|e| {
-            DivertError::NetworkConfig(format!("Linux SO_BINDTODEVICE 绑定 {iface} 失败: {e}"))
+            DivertError::NetworkConfig(coreflow_ir::trf!(
+                "Linux SO_BINDTODEVICE 绑定 {iface} 失败: {e}",
+                "Linux SO_BINDTODEVICE to {iface} failed: {e}"
+            ))
         })?;
         Ok(())
     }
@@ -724,12 +738,16 @@ fn bind_socket_to_interface(
     #[cfg(target_os = "windows")]
     {
         let idx = crate::windows::win_net::interface_index(iface).ok_or_else(|| {
-            DivertError::NetworkConfig(format!(
-                "物理出站网卡不存在，拒绝未绑定直连以防路由环路: {iface}"
+            DivertError::NetworkConfig(coreflow_ir::trf!(
+                "物理出站网卡不存在，拒绝未绑定直连以防路由环路: {iface}",
+"The physical outbound interface does not exist; refusing an unbound direct connection to avoid a routing loop: {iface}"
             ))
         })?;
         crate::windows::win_net::bind_socket_unicast_if(sock, idx, is_v4).map_err(|e| {
-            DivertError::NetworkConfig(format!("绑定出站网卡 {iface} 失败（防环路中断）: {e}"))
+            DivertError::NetworkConfig(coreflow_ir::trf!(
+                "绑定出站网卡 {iface} 失败（防环路中断）: {e}",
+                "Binding to outbound interface {iface} failed (loop protection): {e}"
+            ))
         })
     }
 
@@ -763,7 +781,15 @@ pub async fn dial_socks5_tcp(
         Ok(stream)
     })
     .await
-    .map_err(|_| DivertError::Socks5("SOCKS5 上游拨号握手超时".to_string()))?
+    .map_err(|_| {
+        DivertError::Socks5(
+            coreflow_ir::i18n::tr(
+                "SOCKS5 上游拨号握手超时",
+                "SOCKS5 upstream handshake timed out",
+            )
+            .to_string(),
+        )
+    })?
 }
 
 /// Active RFC 1928 SOCKS5 UDP ASSOCIATE session.
@@ -813,7 +839,15 @@ impl Socks5UdpAssociation {
             })
         })
         .await
-        .map_err(|_| DivertError::Socks5("SOCKS5 UDP ASSOCIATE 握手超时".to_string()))?
+        .map_err(|_| {
+            DivertError::Socks5(
+                coreflow_ir::i18n::tr(
+                    "SOCKS5 UDP ASSOCIATE 握手超时",
+                    "SOCKS5 UDP ASSOCIATE handshake timed out",
+                )
+                .to_string(),
+            )
+        })?
     }
 
     pub fn relay_addr(&self) -> SocketAddr {
@@ -870,13 +904,23 @@ impl Socks5UdpAssociation {
 pub fn parse_socks5_udp_datagram(frame: &[u8]) -> Result<(SocketAddr, Vec<u8>)> {
     if frame.len() < 4 || frame[2] != 0x00 {
         return Err(DivertError::Socks5(
-            "无效或分片的 SOCKS5 UDP 数据报".to_string(),
+            coreflow_ir::i18n::tr(
+                "无效或分片的 SOCKS5 UDP 数据报",
+                "Invalid or fragmented SOCKS5 UDP datagram",
+            )
+            .to_string(),
         ));
     }
     match frame[3] {
         0x01 => {
             if frame.len() < 10 {
-                return Err(DivertError::Socks5("SOCKS5 UDP IPv4 头截断".to_string()));
+                return Err(DivertError::Socks5(
+                    coreflow_ir::i18n::tr(
+                        "SOCKS5 UDP IPv4 头截断",
+                        "Truncated SOCKS5 UDP IPv4 header",
+                    )
+                    .to_string(),
+                ));
             }
             let ip = IpAddr::V4(Ipv4Addr::new(frame[4], frame[5], frame[6], frame[7]));
             let port = u16::from_be_bytes([frame[8], frame[9]]);
@@ -884,7 +928,13 @@ pub fn parse_socks5_udp_datagram(frame: &[u8]) -> Result<(SocketAddr, Vec<u8>)> 
         }
         0x04 => {
             if frame.len() < 22 {
-                return Err(DivertError::Socks5("SOCKS5 UDP IPv6 头截断".to_string()));
+                return Err(DivertError::Socks5(
+                    coreflow_ir::i18n::tr(
+                        "SOCKS5 UDP IPv6 头截断",
+                        "Truncated SOCKS5 UDP IPv6 header",
+                    )
+                    .to_string(),
+                ));
             }
             let mut octets = [0u8; 16];
             octets.copy_from_slice(&frame[4..20]);
@@ -894,11 +944,23 @@ pub fn parse_socks5_udp_datagram(frame: &[u8]) -> Result<(SocketAddr, Vec<u8>)> 
         }
         0x03 => {
             if frame.len() < 5 {
-                return Err(DivertError::Socks5("SOCKS5 UDP 域名头截断".to_string()));
+                return Err(DivertError::Socks5(
+                    coreflow_ir::i18n::tr(
+                        "SOCKS5 UDP 域名头截断",
+                        "Truncated SOCKS5 UDP domain header",
+                    )
+                    .to_string(),
+                ));
             }
             let len = frame[4] as usize;
             if frame.len() < 5 + len + 2 {
-                return Err(DivertError::Socks5("SOCKS5 UDP 域名负载截断".to_string()));
+                return Err(DivertError::Socks5(
+                    coreflow_ir::i18n::tr(
+                        "SOCKS5 UDP 域名负载截断",
+                        "Truncated SOCKS5 UDP domain payload",
+                    )
+                    .to_string(),
+                ));
             }
             let port = u16::from_be_bytes([frame[5 + len], frame[6 + len]]);
             Ok((
@@ -906,8 +968,9 @@ pub fn parse_socks5_udp_datagram(frame: &[u8]) -> Result<(SocketAddr, Vec<u8>)> 
                 frame[7 + len..].to_vec(),
             ))
         }
-        other => Err(DivertError::Socks5(format!(
-            "未知 SOCKS5 UDP ATYP: {other:#x}"
+        other => Err(DivertError::Socks5(coreflow_ir::trf!(
+            "未知 SOCKS5 UDP ATYP: {other:#x}",
+            "Unknown SOCKS5 UDP ATYP: {other:#x}"
         ))),
     }
 }
@@ -921,18 +984,23 @@ async fn socks5_negotiate_auth(stream: &mut TcpStream, auth: Option<(&str, &str)
     let mut method_resp = [0u8; 2];
     stream.read_exact(&mut method_resp).await?;
     if method_resp[0] != 0x05 {
-        return Err(DivertError::Socks5("非 SOCKS5 协议响应".to_string()));
+        return Err(DivertError::Socks5(
+            coreflow_ir::i18n::tr("非 SOCKS5 协议响应", "Not a SOCKS5 response").to_string(),
+        ));
     }
 
     match method_resp[1] {
         0x00 => Ok(()),
         0x02 => {
             let (user, pass) =
-                auth.ok_or_else(|| DivertError::Socks5("服务端要求账密鉴权但未提供".to_string()))?;
+                auth.ok_or_else(|| DivertError::Socks5(coreflow_ir::i18n::tr("服务端要求账密鉴权但未提供", "The server requires username/password authentication but none was provided").to_string()))?;
             let u = user.as_bytes();
             let p = pass.as_bytes();
             if u.len() > 255 || p.len() > 255 {
-                return Err(DivertError::Socks5("SOCKS5 鉴权凭据超长".to_string()));
+                return Err(DivertError::Socks5(
+                    coreflow_ir::i18n::tr("SOCKS5 鉴权凭据超长", "SOCKS5 credentials are too long")
+                        .to_string(),
+                ));
             }
             let mut buf = Vec::with_capacity(3 + u.len() + p.len());
             buf.push(0x01);
@@ -945,12 +1013,19 @@ async fn socks5_negotiate_auth(stream: &mut TcpStream, auth: Option<(&str, &str)
             let mut auth_resp = [0u8; 2];
             stream.read_exact(&mut auth_resp).await?;
             if auth_resp[1] != 0x00 {
-                return Err(DivertError::Socks5("SOCKS5 鉴权被拒绝".to_string()));
+                return Err(DivertError::Socks5(
+                    coreflow_ir::i18n::tr(
+                        "SOCKS5 鉴权被拒绝",
+                        "SOCKS5 authentication was rejected",
+                    )
+                    .to_string(),
+                ));
             }
             Ok(())
         }
-        other => Err(DivertError::Socks5(format!(
-            "不支持的 SOCKS5 认证方式: {other:#x}"
+        other => Err(DivertError::Socks5(coreflow_ir::trf!(
+            "不支持的 SOCKS5 认证方式: {other:#x}",
+            "Unsupported SOCKS5 authentication method: {other:#x}"
         ))),
     }
 }
@@ -970,7 +1045,13 @@ fn encode_socks5_target(out: &mut Vec<u8>, dst_host: &str, dst_port: u16) -> Res
     } else {
         let host_bytes = dst_host.as_bytes();
         if host_bytes.len() > 255 {
-            return Err(DivertError::Socks5("目标域名超过 255 字节".to_string()));
+            return Err(DivertError::Socks5(
+                coreflow_ir::i18n::tr(
+                    "目标域名超过 255 字节",
+                    "The target domain exceeds 255 bytes",
+                )
+                .to_string(),
+            ));
         }
         out.push(0x03);
         out.push(host_bytes.len() as u8);
@@ -984,8 +1065,9 @@ async fn read_socks5_reply(stream: &mut TcpStream) -> Result<SocketAddr> {
     let mut header = [0u8; 4];
     stream.read_exact(&mut header).await?;
     if header[0] != 0x05 || header[1] != 0x00 {
-        return Err(DivertError::Socks5(format!(
+        return Err(DivertError::Socks5(coreflow_ir::trf!(
             "SOCKS5 请求失败，状态码={:#x}",
+            "SOCKS5 request failed, status={:#x}",
             header[1]
         )));
     }
@@ -1014,6 +1096,8 @@ async fn read_socks5_reply(stream: &mut TcpStream) -> Result<SocketAddr> {
             let port = u16::from_be_bytes([rest[rest.len() - 2], rest[rest.len() - 1]]);
             Ok(SocketAddr::new(IpAddr::V4(Ipv4Addr::UNSPECIFIED), port))
         }
-        _ => Err(DivertError::Socks5("无效的 SOCKS5 ATYP".to_string())),
+        _ => Err(DivertError::Socks5(
+            coreflow_ir::i18n::tr("无效的 SOCKS5 ATYP", "Invalid SOCKS5 ATYP").to_string(),
+        )),
     }
 }

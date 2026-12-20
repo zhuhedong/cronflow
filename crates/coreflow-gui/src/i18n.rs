@@ -190,7 +190,7 @@ pub const ZH_CN: UiStrings = UiStrings {
     rules_title: "精细分流与按需连接",
     rules_subtitle: "应用级分流、16 类复合域名/IP/ASN 规则、远程规则集与网络环境 On-Demand 策略",
     monitor_title: "连接监控与请求审计",
-    monitor_subtitle: "活跃连接、历史请求回溯、DNS 解析审计、核心内存与本地 MITM 证书",
+    monitor_subtitle: "活跃连接、历史请求回溯、DNS 解析审计、核心内存与 HTTP 抓包",
     settings_title: "内核、主题、覆写与同步",
     settings_subtitle: "三核热切、Theme Hub 主题商店、YAML 深度合并与 JS 脚本覆写、镜像加速与云同步",
 
@@ -230,7 +230,7 @@ pub const ZH_CN: UiStrings = UiStrings {
     section_connections: "实时活跃连接",
     section_logs: "内核实时日志",
     section_audit_dns: "请求历史与 DNS 审计",
-    section_mitm_ca: "HTTPS 调试与根证书（MITM CA）",
+    section_mitm_ca: "HTTP 抓包与 HTTPS 连接审计",
     section_webdav_sync: "WebDAV 加密云同步",
     section_config_override: "配置覆写与编译预览",
     section_macos_desktop: "macOS 桌面集成",
@@ -260,7 +260,7 @@ pub const EN_US: UiStrings = UiStrings {
     rules_title: "Routing & On-Demand Rules",
     rules_subtitle: "Per-app macOS routing, Domain/IP/Geo rule-sets, and Wi-Fi/Ethernet On-Demand triggers",
     monitor_title: "Connections & Request Audit",
-    monitor_subtitle: "Live sockets, historical request log, DNS query audit, core RSS memory, and MITM CA",
+    monitor_subtitle: "Live sockets, historical request log, DNS query audit, core RSS memory, and HTTP capture",
     settings_title: "Core, Sync & Preferences",
     settings_subtitle: "Dual-core engine, anti-leak DNS, config overrides, WebDAV cloud sync, and macOS options",
 
@@ -300,7 +300,7 @@ pub const EN_US: UiStrings = UiStrings {
     section_connections: "Active Connections",
     section_logs: "Real-Time Core Logs",
     section_audit_dns: "Request History & DNS Audit",
-    section_mitm_ca: "HTTPS Inspection & Local Root CA",
+    section_mitm_ca: "HTTP Capture & HTTPS Connection Audit",
     section_webdav_sync: "WebDAV Cloud Backup & Sync",
     section_config_override: "Config Overrides & Compiled Preview",
     section_macos_desktop: "macOS Desktop Integration",
@@ -358,9 +358,11 @@ pub const fn proxy_group_kind_label(lang: UiLang, kind: ProxyGroupKind) -> &'sta
 
 pub const fn import_mode_label(lang: UiLang, mode: SubscriptionImportMode) -> &'static str {
     match mode {
-        SubscriptionImportMode::FullTopology => {
-            tr(lang, "完整拓扑 (节点+策略组+分流规则)", "Full Topology (Nodes+Groups+Rules)")
-        }
+        SubscriptionImportMode::FullTopology => tr(
+            lang,
+            "完整拓扑 (节点+策略组+分流规则)",
+            "Full Topology (Nodes+Groups+Rules)",
+        ),
         SubscriptionImportMode::NodesOnly => tr(lang, "仅提取节点", "Nodes Only"),
     }
 }

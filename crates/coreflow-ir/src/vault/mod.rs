@@ -60,7 +60,11 @@ impl MacKeychainProvider {
                 let bytes = Zeroizing::new(bytes);
                 if bytes.len() != KEY_LEN {
                     return Err(IrError::Vault(
-                        "macOS Keychain 中存储的主密钥长度异常".to_string(),
+                        crate::i18n::tr(
+                            "macOS Keychain 中存储的主密钥长度异常",
+                            "The master key stored in the macOS Keychain has an unexpected length",
+                        )
+                        .to_string(),
                     ));
                 }
                 let mut key = Zeroizing::new([0u8; KEY_LEN]);
@@ -68,8 +72,9 @@ impl MacKeychainProvider {
                 Ok(Some(key))
             }
             Err(err) if err.code() == ERR_SEC_ITEM_NOT_FOUND => Ok(None),
-            Err(err) => Err(IrError::Vault(format!(
+            Err(err) => Err(IrError::Vault(crate::trf!(
                 "访问 macOS Keychain 主密钥被拒绝或不可用 (OSStatus={}): {err}",
+                "Access to the macOS Keychain master key was denied or is unavailable (OSStatus={}): {err}",
                 err.code()
             ))),
         }
@@ -77,8 +82,12 @@ impl MacKeychainProvider {
 
     pub fn store_key(&self, key: &[u8; KEY_LEN]) -> Result<()> {
         use security_framework::passwords::set_generic_password;
-        set_generic_password(&self.service, &self.account, key)
-            .map_err(|e| IrError::Vault(format!("写入 macOS Keychain 主密钥失败: {e}")))
+        set_generic_password(&self.service, &self.account, key).map_err(|e| {
+            IrError::Vault(crate::trf!(
+                "写入 macOS Keychain 主密钥失败: {e}",
+                "Failed to write the master key to the macOS Keychain: {e}"
+            ))
+        })
     }
 }
 
@@ -124,7 +133,13 @@ impl PassphraseKeyProvider {
 
     fn derive_wrapping_cipher(&self, salt: &[u8; 16]) -> Result<Aes256Gcm> {
         if self.passphrase.trim().is_empty() {
-            return Err(IrError::Vault("本地主密钥保护口令不能为空".to_string()));
+            return Err(IrError::Vault(
+                crate::i18n::tr(
+                    "本地主密钥保护口令不能为空",
+                    "The master key passphrase must not be empty",
+                )
+                .to_string(),
+            ));
         }
         let params = Params::new(
             BACKUP_V2_M_COST_KIB,
@@ -132,12 +147,22 @@ impl PassphraseKeyProvider {
             BACKUP_V2_P_COST,
             Some(KEY_LEN),
         )
-        .map_err(|e| IrError::Vault(format!("Argon2id 参数无效: {e}")))?;
+        .map_err(|e| {
+            IrError::Vault(crate::trf!(
+                "Argon2id 参数无效: {e}",
+                "Invalid Argon2id parameters: {e}"
+            ))
+        })?;
         let argon2 = Argon2::new(Algorithm::Argon2id, Version::V0x13, params);
         let mut derived = Zeroizing::new([0u8; KEY_LEN]);
         argon2
             .hash_password_into(self.passphrase.as_bytes(), salt, &mut *derived)
-            .map_err(|e| IrError::Vault(format!("Argon2id 密钥派生失败: {e}")))?;
+            .map_err(|e| {
+                IrError::Vault(crate::trf!(
+                    "Argon2id 密钥派生失败: {e}",
+                    "Argon2id key derivation failed: {e}"
+                ))
+            })?;
         Ok(Aes256Gcm::new(Key::<Aes256Gcm>::from_slice(&*derived)))
     }
 
@@ -149,14 +174,26 @@ impl PassphraseKeyProvider {
             use std::os::unix::fs::OpenOptionsExt;
             opts.custom_flags(libc::O_NOFOLLOW);
         }
-        let mut file = opts
-            .open(&self.path)
-            .map_err(|e| IrError::Vault(format!("读取加密主密钥文件失败: {e}")))?;
-        let meta = file
-            .metadata()
-            .map_err(|e| IrError::Vault(format!("读取加密主密钥元数据失败: {e}")))?;
+        let mut file = opts.open(&self.path).map_err(|e| {
+            IrError::Vault(crate::trf!(
+                "读取加密主密钥文件失败: {e}",
+                "Failed to read the encrypted master key file: {e}"
+            ))
+        })?;
+        let meta = file.metadata().map_err(|e| {
+            IrError::Vault(crate::trf!(
+                "读取加密主密钥元数据失败: {e}",
+                "Failed to read encrypted master key metadata: {e}"
+            ))
+        })?;
         if !meta.is_file() {
-            return Err(IrError::Vault("加密主密钥路径不是常规文件".to_string()));
+            return Err(IrError::Vault(
+                crate::i18n::tr(
+                    "加密主密钥路径不是常规文件",
+                    "The encrypted master key path is not a regular file",
+                )
+                .to_string(),
+            ));
         }
         #[cfg(unix)]
         {
@@ -164,35 +201,79 @@ impl PassphraseKeyProvider {
             let mode = meta.permissions().mode() & 0o777;
             if (mode & 0o077) != 0 {
                 file.set_permissions(fs::Permissions::from_mode(0o600))
-                    .map_err(|e| IrError::Vault(format!("收紧加密主密钥权限失败: {e}")))?;
+                    .map_err(|e| {
+                        IrError::Vault(crate::trf!(
+                            "收紧加密主密钥权限失败: {e}",
+                            "Failed to restrict encrypted master key permissions: {e}"
+                        ))
+                    })?;
             }
         }
         let mut raw = String::new();
-        file.read_to_string(&mut raw)
-            .map_err(|e| IrError::Vault(format!("读取加密主密钥内容失败: {e}")))?;
-        let wrapped: WrappedKeyBlob = serde_json::from_str(&raw)
-            .map_err(|e| IrError::Vault(format!("加密主密钥格式损坏: {e}")))?;
+        file.read_to_string(&mut raw).map_err(|e| {
+            IrError::Vault(crate::trf!(
+                "读取加密主密钥内容失败: {e}",
+                "Failed to read the encrypted master key: {e}"
+            ))
+        })?;
+        let wrapped: WrappedKeyBlob = serde_json::from_str(&raw).map_err(|e| {
+            IrError::Vault(crate::trf!(
+                "加密主密钥格式损坏: {e}",
+                "The encrypted master key is corrupt: {e}"
+            ))
+        })?;
         if wrapped.version != 1 {
-            return Err(IrError::Vault(format!(
+            return Err(IrError::Vault(crate::trf!(
                 "不支持的加密主密钥版本: v{}",
+                "Unsupported encrypted master key version: v{}",
                 wrapped.version
             )));
         }
-        let salt_vec = hex::decode(&wrapped.salt_hex)
-            .map_err(|e| IrError::Vault(format!("加密主密钥盐值无效: {e}")))?;
-        let salt: [u8; 16] = salt_vec
-            .try_into()
-            .map_err(|_| IrError::Vault("加密主密钥盐值长度错误".to_string()))?;
-        let nonce_vec = hex::decode(&wrapped.nonce_hex)
-            .map_err(|e| IrError::Vault(format!("加密主密钥 Nonce 无效: {e}")))?;
+        let salt_vec = hex::decode(&wrapped.salt_hex).map_err(|e| {
+            IrError::Vault(crate::trf!(
+                "加密主密钥盐值无效: {e}",
+                "Invalid encrypted master key salt: {e}"
+            ))
+        })?;
+        let salt: [u8; 16] = salt_vec.try_into().map_err(|_| {
+            IrError::Vault(
+                crate::i18n::tr(
+                    "加密主密钥盐值长度错误",
+                    "Wrong encrypted master key salt length",
+                )
+                .to_string(),
+            )
+        })?;
+        let nonce_vec = hex::decode(&wrapped.nonce_hex).map_err(|e| {
+            IrError::Vault(crate::trf!(
+                "加密主密钥 Nonce 无效: {e}",
+                "Invalid encrypted master key nonce: {e}"
+            ))
+        })?;
         if nonce_vec.len() != NONCE_LEN {
-            return Err(IrError::Vault("加密主密钥 Nonce 长度错误".to_string()));
+            return Err(IrError::Vault(
+                crate::i18n::tr(
+                    "加密主密钥 Nonce 长度错误",
+                    "Wrong encrypted master key nonce length",
+                )
+                .to_string(),
+            ));
         }
         if wrapped.ciphertext_hex.len() > 1024 {
-            return Err(IrError::Vault("加密主密钥密文长度异常".to_string()));
+            return Err(IrError::Vault(
+                crate::i18n::tr(
+                    "加密主密钥密文长度异常",
+                    "Unexpected encrypted master key ciphertext length",
+                )
+                .to_string(),
+            ));
         }
-        let ciphertext = hex::decode(&wrapped.ciphertext_hex)
-            .map_err(|e| IrError::Vault(format!("加密主密钥密文无效: {e}")))?;
+        let ciphertext = hex::decode(&wrapped.ciphertext_hex).map_err(|e| {
+            IrError::Vault(crate::trf!(
+                "加密主密钥密文无效: {e}",
+                "Invalid encrypted master key ciphertext: {e}"
+            ))
+        })?;
 
         let cipher = self.derive_wrapping_cipher(&salt)?;
         let plain = Zeroizing::new(
@@ -204,10 +285,24 @@ impl PassphraseKeyProvider {
                         aad: b"coreflow-vault-wrapped-mek-v1",
                     },
                 )
-                .map_err(|_| IrError::Vault("加密主密钥口令错误或文件被篡改".to_string()))?,
+                .map_err(|_| {
+                    IrError::Vault(
+                        crate::i18n::tr(
+                            "加密主密钥口令错误或文件被篡改",
+                            "Wrong master key passphrase or the file was tampered with",
+                        )
+                        .to_string(),
+                    )
+                })?,
         );
         if plain.len() != KEY_LEN {
-            return Err(IrError::Vault("解密出的主密钥长度异常".to_string()));
+            return Err(IrError::Vault(
+                crate::i18n::tr(
+                    "解密出的主密钥长度异常",
+                    "The decrypted master key has an unexpected length",
+                )
+                .to_string(),
+            ));
         }
         let mut key = Zeroizing::new([0u8; KEY_LEN]);
         key.copy_from_slice(&plain);
@@ -221,14 +316,19 @@ impl MasterKeyProvider for PassphraseKeyProvider {
             return self.read_existing_wrapped_key();
         }
         if self.passphrase.chars().count() < MIN_BACKUP_PASSWORD_CHARS {
-            return Err(IrError::Vault(format!(
+            return Err(IrError::Vault(crate::trf!(
                 "本地主密钥保护口令至少需要 {} 个字符",
+                "The master key passphrase needs at least {} characters",
                 MIN_BACKUP_PASSWORD_CHARS
             )));
         }
         if let Some(parent) = self.path.parent() {
-            fs::create_dir_all(parent)
-                .map_err(|e| IrError::Vault(format!("创建密钥目录失败: {e}")))?;
+            fs::create_dir_all(parent).map_err(|e| {
+                IrError::Vault(crate::trf!(
+                    "创建密钥目录失败: {e}",
+                    "Failed to create the key directory: {e}"
+                ))
+            })?;
             #[cfg(unix)]
             {
                 use std::os::unix::fs::PermissionsExt;
@@ -252,15 +352,20 @@ impl MasterKeyProvider for PassphraseKeyProvider {
                     aad: b"coreflow-vault-wrapped-mek-v1",
                 },
             )
-            .map_err(|e| IrError::Vault(format!("封装主密钥失败: {e}")))?;
+            .map_err(|e| {
+                IrError::Vault(crate::trf!(
+                    "封装主密钥失败: {e}",
+                    "Failed to wrap the master key: {e}"
+                ))
+            })?;
         let wrapped = WrappedKeyBlob {
             version: 1,
             salt_hex: hex::encode(salt),
             nonce_hex: hex::encode(nonce),
             ciphertext_hex: hex::encode(ciphertext),
         };
-        let encoded = serde_json::to_vec(&wrapped)
-            .map_err(|e| IrError::Serialization(e.to_string()))?;
+        let encoded =
+            serde_json::to_vec(&wrapped).map_err(|e| IrError::Serialization(e.to_string()))?;
 
         let mut opts = OpenOptions::new();
         opts.write(true).create_new(true);
@@ -275,17 +380,30 @@ impl MasterKeyProvider for PassphraseKeyProvider {
                 {
                     use std::os::unix::fs::PermissionsExt;
                     file.set_permissions(fs::Permissions::from_mode(0o600))
-                        .map_err(|e| IrError::Vault(format!("设置加密主密钥 0600 权限失败: {e}")))?;
+                        .map_err(|e| {
+                            IrError::Vault(crate::trf!(
+                                "设置加密主密钥 0600 权限失败: {e}",
+                                "Failed to set 0600 permissions on the encrypted master key: {e}"
+                            ))
+                        })?;
                 }
                 file.write_all(&encoded)
                     .and_then(|_| file.sync_all())
-                    .map_err(|e| IrError::Vault(format!("写入加密主密钥文件失败: {e}")))?;
+                    .map_err(|e| {
+                        IrError::Vault(crate::trf!(
+                            "写入加密主密钥文件失败: {e}",
+                            "Failed to write the encrypted master key file: {e}"
+                        ))
+                    })?;
                 Ok(key)
             }
             Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => {
                 self.read_existing_wrapped_key()
             }
-            Err(e) => Err(IrError::Vault(format!("创建加密主密钥文件失败: {e}"))),
+            Err(e) => Err(IrError::Vault(crate::trf!(
+                "创建加密主密钥文件失败: {e}",
+                "Failed to create the encrypted master key file: {e}"
+            ))),
         }
     }
 }
@@ -323,19 +441,32 @@ impl LinuxSecretServiceProvider {
         let lookup = Command::new(Self::secret_tool_bin())
             .args(["lookup", "service", &self.service, "account", &self.account])
             .output()
-            .map_err(|e| IrError::Vault(format!("secret-tool 不可用: {e}")))?;
+            .map_err(|e| {
+                IrError::Vault(crate::trf!(
+                    "secret-tool 不可用: {e}",
+                    "secret-tool is not available: {e}"
+                ))
+            })?;
 
         if lookup.status.success() {
             let stdout_buf = Zeroizing::new(lookup.stdout);
             let hex_str = Zeroizing::new(String::from_utf8_lossy(&stdout_buf).trim().to_string());
-            let decoded = Zeroizing::new(
-                hex::decode(hex_str.as_str()).map_err(|_| {
-                    IrError::Vault("Linux Secret Service 中主密钥格式损坏".to_string())
-                })?,
-            );
+            let decoded = Zeroizing::new(hex::decode(hex_str.as_str()).map_err(|_| {
+                IrError::Vault(
+                    crate::i18n::tr(
+                        "Linux Secret Service 中主密钥格式损坏",
+                        "The master key in the Linux Secret Service is corrupt",
+                    )
+                    .to_string(),
+                )
+            })?);
             if decoded.len() != KEY_LEN {
                 return Err(IrError::Vault(
-                    "Linux Secret Service 中主密钥长度异常".to_string(),
+                    crate::i18n::tr(
+                        "Linux Secret Service 中主密钥长度异常",
+                        "The master key in the Linux Secret Service has an unexpected length",
+                    )
+                    .to_string(),
                 ));
             }
             let mut key = Zeroizing::new([0u8; KEY_LEN]);
@@ -349,8 +480,9 @@ impl LinuxSecretServiceProvider {
             return Ok(None);
         }
 
-        Err(IrError::Vault(format!(
+        Err(IrError::Vault(crate::trf!(
             "Linux Secret Service 不可用或已锁定 (exit={}): {}",
+            "The Linux Secret Service is unavailable or locked (exit={}): {}",
             lookup.status,
             stderr.trim()
         )))
@@ -373,18 +505,35 @@ impl LinuxSecretServiceProvider {
             .stdout(Stdio::null())
             .stderr(Stdio::null())
             .spawn()
-            .map_err(|e| IrError::Vault(format!("调用 secret-tool 存储失败: {e}")))?;
+            .map_err(|e| {
+                IrError::Vault(crate::trf!(
+                    "调用 secret-tool 存储失败: {e}",
+                    "secret-tool store failed: {e}"
+                ))
+            })?;
 
         if let Some(mut stdin) = child.stdin.take() {
-            stdin
-                .write_all(hex_key.as_bytes())
-                .map_err(|e| IrError::Vault(format!("写入 secret-tool stdin 失败: {e}")))?;
+            stdin.write_all(hex_key.as_bytes()).map_err(|e| {
+                IrError::Vault(crate::trf!(
+                    "写入 secret-tool stdin 失败: {e}",
+                    "Failed to write to secret-tool stdin: {e}"
+                ))
+            })?;
         }
-        let status = child
-            .wait()
-            .map_err(|e| IrError::Vault(format!("等待 secret-tool 失败: {e}")))?;
+        let status = child.wait().map_err(|e| {
+            IrError::Vault(crate::trf!(
+                "等待 secret-tool 失败: {e}",
+                "Waiting for secret-tool failed: {e}"
+            ))
+        })?;
         if !status.success() {
-            return Err(IrError::Vault("Linux Secret Service 拒绝存储密钥".to_string()));
+            return Err(IrError::Vault(
+                crate::i18n::tr(
+                    "Linux Secret Service 拒绝存储密钥",
+                    "The Linux Secret Service refused to store the key",
+                )
+                .to_string(),
+            ));
         }
         Ok(())
     }
@@ -455,21 +604,36 @@ impl WindowsDpapiProvider {
 
         const CRYPTPROTECT_UI_FORBIDDEN: u32 = 0x1;
 
-        let meta = fs::symlink_metadata(&self.path)
-            .map_err(|e| IrError::Vault(format!("读取 DPAPI 密钥文件元数据失败: {e}")))?;
+        let meta = fs::symlink_metadata(&self.path).map_err(|e| {
+            IrError::Vault(crate::trf!(
+                "读取 DPAPI 密钥文件元数据失败: {e}",
+                "Failed to read DPAPI key file metadata: {e}"
+            ))
+        })?;
         if meta.file_type().is_symlink() || !meta.is_file() {
             return Err(IrError::Vault(
-                "Windows DPAPI 主密钥路径不是常规文件（拒绝跟随符号链接）".to_string(),
+                crate::i18n::tr("Windows DPAPI 主密钥路径不是常规文件（拒绝跟随符号链接）", "The Windows DPAPI master key path is not a regular file (refusing to follow symlinks)").to_string(),
             ));
         }
 
-        let b64_cipher = fs::read_to_string(&self.path)
-            .map_err(|e| IrError::Vault(format!("读取 DPAPI 密文失败: {e}")))?;
+        let b64_cipher = fs::read_to_string(&self.path).map_err(|e| {
+            IrError::Vault(crate::trf!(
+                "读取 DPAPI 密文失败: {e}",
+                "Failed to read the DPAPI ciphertext: {e}"
+            ))
+        })?;
         let mut cipher = base64::engine::general_purpose::STANDARD
             .decode(b64_cipher.trim())
-            .map_err(|e| IrError::Vault(format!("DPAPI 密文 Base64 损坏: {e}")))?;
+            .map_err(|e| {
+                IrError::Vault(crate::trf!(
+                    "DPAPI 密文 Base64 损坏: {e}",
+                    "The DPAPI ciphertext Base64 is corrupt: {e}"
+                ))
+            })?;
         if cipher.is_empty() {
-            return Err(IrError::Vault("DPAPI 密文为空".to_string()));
+            return Err(IrError::Vault(
+                crate::i18n::tr("DPAPI 密文为空", "The DPAPI ciphertext is empty").to_string(),
+            ));
         }
         let in_blob = DataBlob {
             cb_data: cipher.len().min(u32::MAX as usize) as u32,
@@ -492,19 +656,22 @@ impl WindowsDpapiProvider {
         };
         if ok == 0 || out_blob.pb_data.is_null() {
             return Err(IrError::Vault(
-                "Windows DPAPI 解密主密钥失败（拒绝覆盖已有密钥文件）".to_string(),
+                crate::i18n::tr("Windows DPAPI 解密主密钥失败（拒绝覆盖已有密钥文件）", "Windows DPAPI could not decrypt the master key (refusing to overwrite the existing key file)").to_string(),
             ));
         }
-        let plain_slice = unsafe {
-            std::slice::from_raw_parts_mut(out_blob.pb_data, out_blob.cb_data as usize)
-        };
+        let plain_slice =
+            unsafe { std::slice::from_raw_parts_mut(out_blob.pb_data, out_blob.cb_data as usize) };
         let res = if plain_slice.len() == KEY_LEN {
             let mut key = Zeroizing::new([0u8; KEY_LEN]);
             key.copy_from_slice(plain_slice);
             Ok(key)
         } else {
             Err(IrError::Vault(
-                "Windows DPAPI 解密出的主密钥长度异常".to_string(),
+                crate::i18n::tr(
+                    "Windows DPAPI 解密出的主密钥长度异常",
+                    "The master key decrypted by Windows DPAPI has an unexpected length",
+                )
+                .to_string(),
             ))
         };
         plain_slice.zeroize();
@@ -546,8 +713,12 @@ impl WindowsDpapiProvider {
         const CRYPTPROTECT_UI_FORBIDDEN: u32 = 0x1;
 
         if let Some(parent) = self.path.parent() {
-            fs::create_dir_all(parent)
-                .map_err(|e| IrError::Vault(format!("创建 DPAPI 密钥目录失败: {e}")))?;
+            fs::create_dir_all(parent).map_err(|e| {
+                IrError::Vault(crate::trf!(
+                    "创建 DPAPI 密钥目录失败: {e}",
+                    "Failed to create the DPAPI key directory: {e}"
+                ))
+            })?;
         }
         let mut key_copy = Zeroizing::new(*key);
         let in_blob = DataBlob {
@@ -570,7 +741,13 @@ impl WindowsDpapiProvider {
             )
         };
         if ok == 0 || out_blob.pb_data.is_null() {
-            return Err(IrError::Vault("Windows DPAPI 保护主密钥失败".to_string()));
+            return Err(IrError::Vault(
+                crate::i18n::tr(
+                    "Windows DPAPI 保护主密钥失败",
+                    "Windows DPAPI failed to protect the master key",
+                )
+                .to_string(),
+            ));
         }
         let enc_slice =
             unsafe { std::slice::from_raw_parts(out_blob.pb_data, out_blob.cb_data as usize) };
@@ -583,10 +760,20 @@ impl WindowsDpapiProvider {
             .write(true)
             .create_new(true)
             .open(&self.path)
-            .map_err(|e| IrError::Vault(format!("创建 DPAPI 密钥文件失败: {e}")))?;
+            .map_err(|e| {
+                IrError::Vault(crate::trf!(
+                    "创建 DPAPI 密钥文件失败: {e}",
+                    "Failed to create the DPAPI key file: {e}"
+                ))
+            })?;
         f.write_all(encoded.as_bytes())
             .and_then(|_| f.sync_all())
-            .map_err(|e| IrError::Vault(format!("保存 DPAPI 密钥文件失败: {e}")))?;
+            .map_err(|e| {
+                IrError::Vault(crate::trf!(
+                    "保存 DPAPI 密钥文件失败: {e}",
+                    "Failed to save the DPAPI key file: {e}"
+                ))
+            })?;
         Ok(())
     }
 }
@@ -620,15 +807,27 @@ impl FileKeyProvider {
             use std::os::unix::fs::OpenOptionsExt;
             opts.custom_flags(libc::O_NOFOLLOW);
         }
-        let mut file = opts
-            .open(&self.path)
-            .map_err(|e| IrError::Vault(format!("读取密钥文件失败: {e}")))?;
+        let mut file = opts.open(&self.path).map_err(|e| {
+            IrError::Vault(crate::trf!(
+                "读取密钥文件失败: {e}",
+                "Failed to read the key file: {e}"
+            ))
+        })?;
 
-        let meta = file
-            .metadata()
-            .map_err(|e| IrError::Vault(format!("读取密钥文件元数据失败: {e}")))?;
+        let meta = file.metadata().map_err(|e| {
+            IrError::Vault(crate::trf!(
+                "读取密钥文件元数据失败: {e}",
+                "Failed to read key file metadata: {e}"
+            ))
+        })?;
         if !meta.is_file() {
-            return Err(IrError::Vault("本地主密钥路径不是常规文件".to_string()));
+            return Err(IrError::Vault(
+                crate::i18n::tr(
+                    "本地主密钥路径不是常规文件",
+                    "The local master key path is not a regular file",
+                )
+                .to_string(),
+            ));
         }
         #[cfg(unix)]
         {
@@ -637,15 +836,27 @@ impl FileKeyProvider {
             if (mode & 0o077) != 0 {
                 // Use fd-backed `fchmod` (`File::set_permissions`) rather than path-based `chmod` to eliminate TOCTOU.
                 file.set_permissions(fs::Permissions::from_mode(0o600))
-                    .map_err(|e| IrError::Vault(format!("收紧本地主密钥文件权限失败: {e}")))?;
+                    .map_err(|e| {
+                        IrError::Vault(crate::trf!(
+                            "收紧本地主密钥文件权限失败: {e}",
+                            "Failed to restrict local master key file permissions: {e}"
+                        ))
+                    })?;
             }
         }
 
         let mut bytes = Zeroizing::new(Vec::with_capacity(KEY_LEN));
-        file.read_to_end(&mut bytes)
-            .map_err(|e| IrError::Vault(format!("读取密钥文件内容失败: {e}")))?;
+        file.read_to_end(&mut bytes).map_err(|e| {
+            IrError::Vault(crate::trf!(
+                "读取密钥文件内容失败: {e}",
+                "Failed to read the key file content: {e}"
+            ))
+        })?;
         if bytes.len() != KEY_LEN {
-            return Err(IrError::Vault("本地主密钥文件损坏".to_string()));
+            return Err(IrError::Vault(
+                crate::i18n::tr("本地主密钥文件损坏", "The local master key file is corrupt")
+                    .to_string(),
+            ));
         }
         let mut key = Zeroizing::new([0u8; KEY_LEN]);
         key.copy_from_slice(&bytes);
@@ -660,8 +871,12 @@ impl MasterKeyProvider for FileKeyProvider {
         }
 
         if let Some(parent) = self.path.parent() {
-            fs::create_dir_all(parent)
-                .map_err(|e| IrError::Vault(format!("创建密钥目录失败: {e}")))?;
+            fs::create_dir_all(parent).map_err(|e| {
+                IrError::Vault(crate::trf!(
+                    "创建密钥目录失败: {e}",
+                    "Failed to create the key directory: {e}"
+                ))
+            })?;
             #[cfg(unix)]
             {
                 use std::os::unix::fs::PermissionsExt;
@@ -686,15 +901,28 @@ impl MasterKeyProvider for FileKeyProvider {
                 {
                     use std::os::unix::fs::PermissionsExt;
                     file.set_permissions(fs::Permissions::from_mode(0o600))
-                        .map_err(|e| IrError::Vault(format!("设置密钥文件 0600 权限失败: {e}")))?;
+                        .map_err(|e| {
+                            IrError::Vault(crate::trf!(
+                                "设置密钥文件 0600 权限失败: {e}",
+                                "Failed to set 0600 permissions on the key file: {e}"
+                            ))
+                        })?;
                 }
                 file.write_all(&*key)
                     .and_then(|_| file.sync_all())
-                    .map_err(|e| IrError::Vault(format!("写入密钥文件失败: {e}")))?;
+                    .map_err(|e| {
+                        IrError::Vault(crate::trf!(
+                            "写入密钥文件失败: {e}",
+                            "Failed to write the key file: {e}"
+                        ))
+                    })?;
                 Ok(key)
             }
             Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => self.read_existing_key(),
-            Err(e) => Err(IrError::Vault(format!("创建密钥文件失败: {e}"))),
+            Err(e) => Err(IrError::Vault(crate::trf!(
+                "创建密钥文件失败: {e}",
+                "Failed to create the key file: {e}"
+            ))),
         }
     }
 }
@@ -757,7 +985,7 @@ impl SecretVault {
             let pass = std::env::var("COREFLOW_VAULT_PASSPHRASE").unwrap_or_default();
             if pass.trim().is_empty() {
                 return Err(IrError::Vault(
-                    "检测到 Argon2id 加密主密钥文件 (.vault.enc)，请提供口令 (COREFLOW_VAULT_PASSPHRASE)".to_string(),
+                    crate::i18n::tr("检测到 Argon2id 加密主密钥文件 (.vault.enc)，请提供口令 (COREFLOW_VAULT_PASSPHRASE)", "An Argon2id-encrypted master key file (.vault.enc) exists; provide the passphrase (COREFLOW_VAULT_PASSPHRASE)").to_string(),
                 ));
             }
             return Self::open_with_passphrase(data_dir, &pass);
@@ -774,7 +1002,8 @@ impl SecretVault {
                 Ok(Some(key)) => Ok(Self::from_raw_key(&key)),
                 Ok(None) => {
                     if existing_db && legacy_file_exists {
-                        let legacy = FileKeyProvider::new(&fallback_key_path).load_or_create_key()?;
+                        let legacy =
+                            FileKeyProvider::new(&fallback_key_path).load_or_create_key()?;
                         let _ = keychain.store_key(&legacy);
                         Ok(Self::from_raw_key(&legacy))
                     } else {
@@ -793,7 +1022,8 @@ impl SecretVault {
                 Ok(Some(key)) => Ok(Self::from_raw_key(&key)),
                 Ok(None) => {
                     if existing_db && legacy_file_exists {
-                        let legacy = FileKeyProvider::new(&fallback_key_path).load_or_create_key()?;
+                        let legacy =
+                            FileKeyProvider::new(&fallback_key_path).load_or_create_key()?;
                         let _ = dpapi.store_key(&legacy);
                         Ok(Self::from_raw_key(&legacy))
                     } else {
@@ -812,7 +1042,8 @@ impl SecretVault {
                 Ok(Some(key)) => Ok(Self::from_raw_key(&key)),
                 Ok(None) => {
                     if existing_db && legacy_file_exists {
-                        let legacy = FileKeyProvider::new(&fallback_key_path).load_or_create_key()?;
+                        let legacy =
+                            FileKeyProvider::new(&fallback_key_path).load_or_create_key()?;
                         let _ = secret_svc.store_key(&legacy);
                         Ok(Self::from_raw_key(&legacy))
                     } else {
@@ -829,7 +1060,13 @@ impl SecretVault {
             Self::handle_keystore_unavailable(
                 data_dir,
                 existing_db,
-                IrError::Vault("当前操作系统未内置系统密钥库后端".to_string()),
+                IrError::Vault(
+                    crate::i18n::tr(
+                        "当前操作系统未内置系统密钥库后端",
+                        "This operating system has no built-in key store backend",
+                    )
+                    .to_string(),
+                ),
             )
         }
     }
@@ -843,8 +1080,9 @@ impl SecretVault {
             && !pass.trim().is_empty()
         {
             if existing_db && data_dir.join(".vault.enc").symlink_metadata().is_err() {
-                return Err(IrError::Vault(format!(
-                    "检测到已有加密数据库，但系统密钥库不可用，已拒绝生成新密钥覆盖数据: {err}"
+                return Err(IrError::Vault(crate::trf!(
+                    "检测到已有加密数据库，但系统密钥库不可用，已拒绝生成新密钥覆盖数据: {err}",
+                    "An encrypted database exists but the system key store is unavailable; refusing to generate a new key that would orphan the data: {err}"
                 )));
             }
             return Self::open_with_passphrase(data_dir, &pass);
@@ -857,8 +1095,9 @@ impl SecretVault {
 
         if allow_insecure_file {
             if existing_db && fallback_key_path.symlink_metadata().is_err() {
-                return Err(IrError::Vault(format!(
-                    "检测到已有加密数据库且无 .vault.key，已拒绝生成新密钥以防止数据损坏: {err}"
+                return Err(IrError::Vault(crate::trf!(
+                    "检测到已有加密数据库且无 .vault.key，已拒绝生成新密钥以防止数据损坏: {err}",
+                    "An encrypted database exists without .vault.key; refusing to generate a new key to avoid data loss: {err}"
                 )));
             }
             tracing::warn!(
@@ -868,8 +1107,9 @@ impl SecretVault {
             return Self::from_provider(&fallback);
         }
 
-        Err(IrError::Vault(format!(
-            "系统安全密钥库不可用，已拒绝静默明文落盘主密钥（请解锁系统钥匙串，或配置 COREFLOW_VAULT_PASSPHRASE 启用 Argon2id 加密密钥库）: {err}"
+        Err(IrError::Vault(crate::trf!(
+            "系统安全密钥库不可用，已拒绝静默明文落盘主密钥（请解锁系统钥匙串，或配置 COREFLOW_VAULT_PASSPHRASE 启用 Argon2id 加密密钥库）: {err}",
+            "The system key store is unavailable; refusing to silently store the master key in plaintext (unlock the system keychain, or set COREFLOW_VAULT_PASSPHRASE for an Argon2id-encrypted key store): {err}"
         )))
     }
 
@@ -887,7 +1127,12 @@ impl SecretVault {
                     aad: aad.as_bytes(),
                 },
             )
-            .map_err(|e| IrError::Vault(format!("AES-256-GCM 加密失败: {e}")))?;
+            .map_err(|e| {
+                IrError::Vault(crate::trf!(
+                    "AES-256-GCM 加密失败: {e}",
+                    "AES-256-GCM encryption failed: {e}"
+                ))
+            })?;
 
         let mut out = Vec::with_capacity(MAGIC_HEADER.len() + NONCE_LEN + ciphertext.len());
         out.extend_from_slice(MAGIC_HEADER);
@@ -898,7 +1143,13 @@ impl SecretVault {
 
     pub fn decrypt_bytes(&self, aad: &str, blob: &[u8]) -> Result<Vec<u8>> {
         if blob.len() < MAGIC_HEADER.len() + NONCE_LEN + 16 || &blob[..4] != MAGIC_HEADER {
-            return Err(IrError::Vault("密文头无效或密文已损坏".to_string()));
+            return Err(IrError::Vault(
+                crate::i18n::tr(
+                    "密文头无效或密文已损坏",
+                    "Invalid ciphertext header or corrupt ciphertext",
+                )
+                .to_string(),
+            ));
         }
         let nonce = Nonce::from_slice(&blob[4..4 + NONCE_LEN]);
         let ciphertext = &blob[4 + NONCE_LEN..];
@@ -911,7 +1162,13 @@ impl SecretVault {
                 },
             )
             .map_err(|_| {
-                IrError::Vault("AES-256-GCM 解密校验失败（密钥不匹配或数据被篡改）".to_string())
+                IrError::Vault(
+                    crate::i18n::tr(
+                        "AES-256-GCM 解密校验失败（密钥不匹配或数据被篡改）",
+                        "AES-256-GCM authentication failed (wrong key or tampered data)",
+                    )
+                    .to_string(),
+                )
             })
     }
 
@@ -946,8 +1203,9 @@ pub struct EncryptedBackupFile {
 impl EncryptedBackupFile {
     pub fn seal(bundle: &UnifiedIrBundle, password: &str) -> Result<Self> {
         if password.chars().count() < MIN_BACKUP_PASSWORD_CHARS {
-            return Err(IrError::Vault(format!(
-                "备份加密密码长度至少 {MIN_BACKUP_PASSWORD_CHARS} 个字符"
+            return Err(IrError::Vault(crate::trf!(
+                "备份加密密码长度至少 {MIN_BACKUP_PASSWORD_CHARS} 个字符",
+                "The backup password needs at least {MIN_BACKUP_PASSWORD_CHARS} characters"
             )));
         }
         let mut salt = [0u8; 16];
@@ -961,13 +1219,23 @@ impl EncryptedBackupFile {
             BACKUP_V2_P_COST,
             Some(KEY_LEN),
         )
-        .map_err(|e| IrError::Vault(format!("Argon2id 参数无效: {e}")))?;
+        .map_err(|e| {
+            IrError::Vault(crate::trf!(
+                "Argon2id 参数无效: {e}",
+                "Invalid Argon2id parameters: {e}"
+            ))
+        })?;
         let argon2 = Argon2::new(Algorithm::Argon2id, Version::V0x13, params);
 
         let mut derived = Zeroizing::new([0u8; KEY_LEN]);
         argon2
             .hash_password_into(password.as_bytes(), &salt, &mut *derived)
-            .map_err(|e| IrError::Vault(format!("Argon2id 密钥派生失败: {e}")))?;
+            .map_err(|e| {
+                IrError::Vault(crate::trf!(
+                    "Argon2id 密钥派生失败: {e}",
+                    "Argon2id key derivation failed: {e}"
+                ))
+            })?;
 
         let plaintext = Zeroizing::new(
             serde_json::to_vec(bundle).map_err(|e| IrError::Serialization(e.to_string()))?,
@@ -986,7 +1254,12 @@ impl EncryptedBackupFile {
                     aad: aad.as_bytes(),
                 },
             )
-            .map_err(|e| IrError::Vault(format!("备份加密失败: {e}")))?;
+            .map_err(|e| {
+                IrError::Vault(crate::trf!(
+                    "备份加密失败: {e}",
+                    "Backup encryption failed: {e}"
+                ))
+            })?;
 
         Ok(Self {
             version: 2,
@@ -1002,21 +1275,38 @@ impl EncryptedBackupFile {
     pub fn open(&self, password: &str) -> Result<UnifiedIrBundle> {
         if self.ciphertext_hex.len() > MAX_BACKUP_CIPHERTEXT_HEX_LEN {
             return Err(IrError::Vault(
-                "备份文件密文体积超出安全上限 (32 MiB)".to_string(),
+                crate::i18n::tr(
+                    "备份文件密文体积超出安全上限 (32 MiB)",
+                    "The backup ciphertext exceeds the safety limit (32 MiB)",
+                )
+                .to_string(),
             ));
         }
-        let salt = hex::decode(&self.salt_hex)
-            .map_err(|e| IrError::Vault(format!("备份盐值无效: {e}")))?;
+        let salt = hex::decode(&self.salt_hex).map_err(|e| {
+            IrError::Vault(crate::trf!("备份盐值无效: {e}", "Invalid backup salt: {e}"))
+        })?;
         if salt.len() != 16 {
-            return Err(IrError::Vault("备份盐值长度错误".to_string()));
+            return Err(IrError::Vault(
+                crate::i18n::tr("备份盐值长度错误", "Wrong backup salt length").to_string(),
+            ));
         }
-        let nonce_bytes = hex::decode(&self.nonce_hex)
-            .map_err(|e| IrError::Vault(format!("备份 Nonce 无效: {e}")))?;
+        let nonce_bytes = hex::decode(&self.nonce_hex).map_err(|e| {
+            IrError::Vault(crate::trf!(
+                "备份 Nonce 无效: {e}",
+                "Invalid backup nonce: {e}"
+            ))
+        })?;
         if nonce_bytes.len() != NONCE_LEN {
-            return Err(IrError::Vault("备份 Nonce 长度错误".to_string()));
+            return Err(IrError::Vault(
+                crate::i18n::tr("备份 Nonce 长度错误", "Wrong backup nonce length").to_string(),
+            ));
         }
-        let ciphertext = hex::decode(&self.ciphertext_hex)
-            .map_err(|e| IrError::Vault(format!("备份密文无效: {e}")))?;
+        let ciphertext = hex::decode(&self.ciphertext_hex).map_err(|e| {
+            IrError::Vault(crate::trf!(
+                "备份密文无效: {e}",
+                "Invalid backup ciphertext: {e}"
+            ))
+        })?;
 
         let (argon2, aad): (Argon2<'static>, String) = match self.version {
             1 => (Argon2::default(), "coreflow-backup-v1".to_string()),
@@ -1025,20 +1315,33 @@ impl EncryptedBackupFile {
                 let t = self.kdf_t_cost.unwrap_or(BACKUP_V2_T_COST);
                 let p = self.kdf_p_cost.unwrap_or(BACKUP_V2_P_COST);
                 // Cap untrusted KDF memory/time parameters to prevent remote backup DoS (max 512 MiB, t<=10, p<=8)
-                if !(8_192..=524_288).contains(&m) || !(1..=10).contains(&t) || !(1..=8).contains(&p)
+                if !(8_192..=524_288).contains(&m)
+                    || !(1..=10).contains(&t)
+                    || !(1..=8).contains(&p)
                 {
-                    return Err(IrError::Vault("备份 KDF 参数超出安全范围".to_string()));
+                    return Err(IrError::Vault(
+                        crate::i18n::tr(
+                            "备份 KDF 参数超出安全范围",
+                            "Backup KDF parameters are out of the safe range",
+                        )
+                        .to_string(),
+                    ));
                 }
-                let params = Params::new(m, t, p, Some(KEY_LEN))
-                    .map_err(|e| IrError::Vault(format!("备份 Argon2id 参数无效: {e}")))?;
+                let params = Params::new(m, t, p, Some(KEY_LEN)).map_err(|e| {
+                    IrError::Vault(crate::trf!(
+                        "备份 Argon2id 参数无效: {e}",
+                        "Invalid backup Argon2id parameters: {e}"
+                    ))
+                })?;
                 (
                     Argon2::new(Algorithm::Argon2id, Version::V0x13, params),
                     format!("coreflow-backup-v2:m={m}:t={t}:p={p}"),
                 )
             }
             other => {
-                return Err(IrError::Vault(format!(
-                    "不支持的备份文件格式版本: v{other}"
+                return Err(IrError::Vault(crate::trf!(
+                    "不支持的备份文件格式版本: v{other}",
+                    "Unsupported backup format version: v{other}"
                 )));
             }
         };
@@ -1046,7 +1349,12 @@ impl EncryptedBackupFile {
         let mut derived = Zeroizing::new([0u8; KEY_LEN]);
         argon2
             .hash_password_into(password.as_bytes(), &salt, &mut *derived)
-            .map_err(|e| IrError::Vault(format!("Argon2id 密钥派生失败: {e}")))?;
+            .map_err(|e| {
+                IrError::Vault(crate::trf!(
+                    "Argon2id 密钥派生失败: {e}",
+                    "Argon2id key derivation failed: {e}"
+                ))
+            })?;
 
         let cipher = Aes256Gcm::new(Key::<Aes256Gcm>::from_slice(&*derived));
         drop(derived);
@@ -1060,7 +1368,15 @@ impl EncryptedBackupFile {
                         aad: aad.as_bytes(),
                     },
                 )
-                .map_err(|_| IrError::Vault("备份密码错误或文件已损坏".to_string()))?,
+                .map_err(|_| {
+                    IrError::Vault(
+                        crate::i18n::tr(
+                            "备份密码错误或文件已损坏",
+                            "Wrong backup password or corrupt file",
+                        )
+                        .to_string(),
+                    )
+                })?,
         );
 
         serde_json::from_slice(&plaintext).map_err(|e| IrError::Serialization(e.to_string()))

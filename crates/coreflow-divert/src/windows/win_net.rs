@@ -409,8 +409,7 @@ pub fn detect_windows_primary_route() -> (Option<String>, Option<String>) {
         }
         let mut buf = vec![0u8; size as usize + 256];
         let mut actual = buf.len() as u32;
-        if unsafe { GetIpForwardTable(buf.as_mut_ptr(), &mut actual, 0) } != NO_ERROR
-            || actual < 4
+        if unsafe { GetIpForwardTable(buf.as_mut_ptr(), &mut actual, 0) } != NO_ERROR || actual < 4
         {
             return (None, None);
         }
@@ -667,10 +666,14 @@ pub fn parse_windows_netsh_wlan_ssid(text: &str) -> Option<String> {
 fn query_wlanapi_ssid() -> Option<String> {
     use std::sync::OnceLock;
 
-    type WlanOpenHandleFn = unsafe extern "system" fn(u32, *mut c_void, *mut u32, *mut *mut c_void) -> u32;
+    type WlanOpenHandleFn =
+        unsafe extern "system" fn(u32, *mut c_void, *mut u32, *mut *mut c_void) -> u32;
     type WlanCloseHandleFn = unsafe extern "system" fn(*mut c_void, *mut c_void) -> u32;
-    type WlanEnumInterfacesFn =
-        unsafe extern "system" fn(*mut c_void, *mut c_void, *mut *mut WlanInterfaceInfoListHeader) -> u32;
+    type WlanEnumInterfacesFn = unsafe extern "system" fn(
+        *mut c_void,
+        *mut c_void,
+        *mut *mut WlanInterfaceInfoListHeader,
+    ) -> u32;
     type WlanQueryInterfaceFn = unsafe extern "system" fn(
         *mut c_void,
         *const [u8; 16],
@@ -698,11 +701,11 @@ fn query_wlanapi_ssid() -> Option<String> {
         if module.is_null() {
             return None;
         }
-        let open_ptr = GetProcAddress(module, b"WlanOpenHandle\0".as_ptr());
-        let close_ptr = GetProcAddress(module, b"WlanCloseHandle\0".as_ptr());
-        let enum_ptr = GetProcAddress(module, b"WlanEnumInterfaces\0".as_ptr());
-        let query_ptr = GetProcAddress(module, b"WlanQueryInterface\0".as_ptr());
-        let free_ptr = GetProcAddress(module, b"WlanFreeMemory\0".as_ptr());
+        let open_ptr = GetProcAddress(module, c"WlanOpenHandle".as_ptr().cast::<u8>());
+        let close_ptr = GetProcAddress(module, c"WlanCloseHandle".as_ptr().cast::<u8>());
+        let enum_ptr = GetProcAddress(module, c"WlanEnumInterfaces".as_ptr().cast::<u8>());
+        let query_ptr = GetProcAddress(module, c"WlanQueryInterface".as_ptr().cast::<u8>());
+        let free_ptr = GetProcAddress(module, c"WlanFreeMemory".as_ptr().cast::<u8>());
         if open_ptr.is_null()
             || close_ptr.is_null()
             || enum_ptr.is_null()
@@ -1104,7 +1107,9 @@ pub fn resolve_windows_process_info(pid: u32) -> Option<RunningProcessInfo> {
 
         let mut guard = PID_CACHE.lock();
         if guard.len() >= 1024 {
-            guard.retain(|_, v| now.saturating_duration_since(v.verified_at) < Duration::from_secs(30));
+            guard.retain(|_, v| {
+                now.saturating_duration_since(v.verified_at) < Duration::from_secs(30)
+            });
         }
         guard.insert(
             pid,
@@ -1136,7 +1141,8 @@ pub fn lookup_windows_parent_process(pid: u32) -> Option<RunningProcessInfo> {
         use std::sync::LazyLock;
         use std::time::{Duration, Instant};
 
-        static PPID_CACHE: LazyLock<Mutex<(Option<Instant>, HashMap<u32, u32>)>> =
+        type PpidSnapshot = (Option<Instant>, HashMap<u32, u32>);
+        static PPID_CACHE: LazyLock<Mutex<PpidSnapshot>> =
             LazyLock::new(|| Mutex::new((None, HashMap::new())));
 
         let now = Instant::now();
@@ -1148,9 +1154,9 @@ pub fn lookup_windows_parent_process(pid: u32) -> Option<RunningProcessInfo> {
             if fresh_enough && let Some(&found) = guard.1.get(&pid) {
                 Some(found)
             } else {
-                let can_refresh = guard
-                    .0
-                    .is_none_or(|ts| now.saturating_duration_since(ts) >= Duration::from_millis(25));
+                let can_refresh = guard.0.is_none_or(|ts| {
+                    now.saturating_duration_since(ts) >= Duration::from_millis(25)
+                });
                 if can_refresh {
                     let mut map = HashMap::with_capacity(256);
                     for (child_pid, parent_pid, _) in snapshot_toolhelp_processes() {
@@ -1238,11 +1244,7 @@ fn snapshot_toolhelp_processes() -> Vec<(u32, u32, String)> {
             .position(|&c| c == 0)
             .unwrap_or(entry.sz_exe_file.len());
         let name = String::from_utf16_lossy(&entry.sz_exe_file[..len]);
-        out.push((
-            entry.th32_process_id,
-            entry.th32_parent_process_id,
-            name,
-        ));
+        out.push((entry.th32_process_id, entry.th32_parent_process_id, name));
         entry.dw_size = std::mem::size_of::<ProcessEntry32W>() as u32;
         ok = unsafe { Process32NextW(snap, &mut entry) };
     }

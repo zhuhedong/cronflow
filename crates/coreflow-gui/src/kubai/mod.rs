@@ -342,9 +342,11 @@ impl KubaiAnimState {
         if ambient && !self.hovered && !reduce_motion {
             let forward_ms = def.hover_duration_ms();
             let cycle_ms = forward_ms + DUO_BACK_MS + 900.0;
-            let t_ms =
-                (now.saturating_duration_since(self.ambient_started_at).as_secs_f32() * 1000.0)
-                    % cycle_ms;
+            let t_ms = (now
+                .saturating_duration_since(self.ambient_started_at)
+                .as_secs_f32()
+                * 1000.0)
+                % cycle_ms;
             if t_ms < forward_ms {
                 self.pause_wake_scheduled = false;
                 let q = (t_ms / forward_ms).clamp(0.0, 1.0);

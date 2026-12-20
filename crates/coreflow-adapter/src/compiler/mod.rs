@@ -33,6 +33,13 @@ pub struct CompileOptions {
     /// Explicitly permits executing `SubscriptionProfile.profile_override_script` from remote/imported
     /// subscription profiles (`false` by default; global user `ConfigOverride.js_script` is unaffected).
     pub allow_remote_sub_js: bool,
+    /// Set by privileged daemons: the compiled configuration is passed through
+    /// [`crate::config_policy::enforce_privileged_policy`] with these directories as the only
+    /// locations core file paths may point into.
+    pub privileged_path_roots: Option<Vec<std::path::PathBuf>>,
+    /// The Mihomo binary is a Smart-capable fork; official MetaCubeX builds reject `type: smart`,
+    /// so Smart groups compile to `url-test` unless this is set.
+    pub mihomo_smart_supported: bool,
 }
 
 impl Default for CompileOptions {
@@ -45,6 +52,8 @@ impl Default for CompileOptions {
             resolved_bundle_paths: HashMap::new(),
             local_ruleset_paths: HashMap::new(),
             allow_remote_sub_js: false,
+            privileged_path_roots: None,
+            mihomo_smart_supported: false,
         }
     }
 }
@@ -92,7 +101,11 @@ pub fn compile_bundle(
 ) -> Result<CompiledArtifact> {
     if opts.control_api_secret.trim().is_empty() {
         return Err(AdapterError::Compile(
-            "控制 API 鉴权密钥 (control_api_secret) 不能为空".to_string(),
+            coreflow_ir::i18n::tr(
+                "控制 API 鉴权密钥 (control_api_secret) 不能为空",
+                "The control API secret (control_api_secret) must not be empty",
+            )
+            .to_string(),
         ));
     }
     let diagnostics = check_compatibility(bundle, kind);
@@ -107,6 +120,10 @@ pub fn compile_bundle(
     }
 
     let mut artifact = compiler_for(kind).compile(bundle, opts)?;
+    if let Some(roots) = &opts.privileged_path_roots {
+        artifact.config_content =
+            crate::config_policy::enforce_privileged_policy(kind, &artifact.config_content, roots)?;
+    }
     artifact.diagnostics = diagnostics;
     Ok(artifact)
 }
@@ -195,7 +212,10 @@ pub fn singbox_runtime_selections(config: &str) -> RuntimeSelections {
 /// Returns the Clash API calls that turn a running sing-box config into `next_config` without a
 /// restart, or `None` when the configs differ structurally and the core must be restarted.
 /// An empty plan means the running config is already equivalent (no restart, nothing to apply).
-pub fn singbox_hot_switch_plan(running_config: &str, next_config: &str) -> Option<RuntimeSelections> {
+pub fn singbox_hot_switch_plan(
+    running_config: &str,
+    next_config: &str,
+) -> Option<RuntimeSelections> {
     let mut running: serde_json::Value = serde_json::from_str(running_config).ok()?;
     let mut next: serde_json::Value = serde_json::from_str(next_config).ok()?;
     let running_defaults: HashMap<String, Option<String>> =
@@ -244,7 +264,10 @@ pub fn apply_singbox_runtime_selections_to_json(
                 .find(|o| o["type"] == "selector" && o["tag"].as_str() == Some(selector.as_str()))
                 && let Some(obj) = sel.as_object_mut()
             {
-                obj.insert("default".to_string(), serde_json::Value::String(target.clone()));
+                obj.insert(
+                    "default".to_string(),
+                    serde_json::Value::String(target.clone()),
+                );
             }
         }
     }
@@ -349,7 +372,12 @@ impl OutboundIndex {
                 if matches!(default_outbound, OutboundTarget::DefaultOutbound) {
                     direct_tag.to_string()
                 } else {
-                    self.resolve_tag(default_outbound, &OutboundTarget::Direct, direct_tag, block_tag)
+                    self.resolve_tag(
+                        default_outbound,
+                        &OutboundTarget::Direct,
+                        direct_tag,
+                        block_tag,
+                    )
                 }
             }
         }
@@ -373,12 +401,15 @@ pub fn build_tag_label_map(bundle: &UnifiedIrBundle) -> HashMap<String, String> 
             let label = if idx + 1 == chain.hops.len() {
                 chain.name.clone()
             } else {
-                format!("{} (跳 {})", chain.name, idx + 1)
+                coreflow_ir::trf!("{} (跳 {})", "{} (hop {})", chain.name, idx + 1)
             };
             map.insert(chain_hop_tag(chain.id, idx), label);
         }
     }
-    map.insert(SINGBOX_DEFAULT_SELECTOR.to_string(), "默认代理".to_string());
+    map.insert(
+        SINGBOX_DEFAULT_SELECTOR.to_string(),
+        coreflow_ir::i18n::tr("默认代理", "Default proxy").to_string(),
+    );
     map.insert("direct".to_string(), "DIRECT".to_string());
     map.insert("DIRECT".to_string(), "DIRECT".to_string());
     map.insert("block".to_string(), "REJECT".to_string());
@@ -396,6 +427,54 @@ pub fn group_tag(id: coreflow_ir::GroupId) -> String {
 
 pub fn chain_hop_tag(chain_id: coreflow_ir::ChainId, hop_index: usize) -> String {
     format!("chain-{}-hop-{}", chain_id.simple(), hop_index)
+}
+
+/// Resolves a node's `dialer` (Mihomo `dialer-proxy`) to the compiled tag it must dial through, or
+/// `None` when the target is missing, was not compiled, or would route the node through itself.
+pub(crate) fn resolve_dialer_tag(
+    node: &coreflow_ir::StandaloneNode,
+    bundle: &UnifiedIrBundle,
+    compiled_node_ids: &HashSet<NodeId>,
+    resolved_group_nodes: &HashMap<GroupId, Vec<NodeId>>,
+    available_group_ids: &HashSet<GroupId>,
+) -> Option<String> {
+    match node.dial_opts.dialer.as_ref()? {
+        OutboundTarget::Node(nid) if *nid != node.id && compiled_node_ids.contains(nid) => {
+            Some(node_tag(*nid))
+        }
+        OutboundTarget::Group(gid)
+            if available_group_ids.contains(gid)
+                && !resolved_group_nodes
+                    .get(gid)
+                    .is_some_and(|members| members.contains(&node.id)) =>
+        {
+            Some(group_tag(*gid))
+        }
+        OutboundTarget::Chain(cid) => bundle
+            .chains
+            .iter()
+            .find(|c| c.id == *cid && !c.hops.is_empty() && !c.hops.contains(&node.id))
+            .map(|c| chain_hop_tag(c.id, c.hops.len() - 1)),
+        _ => None,
+    }
+}
+
+/// Final-hop tags of the chains a group offers as members.
+pub(crate) fn group_chain_member_tags(
+    group: &coreflow_ir::ProxyGroup,
+    bundle: &UnifiedIrBundle,
+) -> Vec<String> {
+    group
+        .chains
+        .iter()
+        .filter_map(|cid| {
+            bundle
+                .chains
+                .iter()
+                .find(|c| c.id == *cid && !c.hops.is_empty())
+        })
+        .map(|c| chain_hop_tag(c.id, c.hops.len() - 1))
+        .collect()
 }
 
 pub fn resolve_outbound_tag(
@@ -428,10 +507,18 @@ pub fn resolve_outbound_tag(
             }
         }
         OutboundTarget::DefaultOutbound => {
-            if matches!(bundle.runtime.default_outbound, OutboundTarget::DefaultOutbound) {
+            if matches!(
+                bundle.runtime.default_outbound,
+                OutboundTarget::DefaultOutbound
+            ) {
                 direct_tag.to_string()
             } else {
-                resolve_outbound_tag(&bundle.runtime.default_outbound, bundle, direct_tag, block_tag)
+                resolve_outbound_tag(
+                    &bundle.runtime.default_outbound,
+                    bundle,
+                    direct_tag,
+                    block_tag,
+                )
             }
         }
     }

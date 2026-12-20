@@ -73,11 +73,11 @@ pub enum ProxyGroupKind {
 impl ProxyGroupKind {
     pub fn display_name(self) -> &'static str {
         match self {
-            Self::Select => "手动选择 (Select)",
-            Self::UrlTest => "自动测速 (URL-Test)",
-            Self::Fallback => "故障转移 (Fallback)",
-            Self::LoadBalance => "负载均衡 (Load-Balance)",
-            Self::Smart => "智能优选 (Smart)",
+            Self::Select => crate::i18n::tr("手动选择 (Select)", "Select"),
+            Self::UrlTest => crate::i18n::tr("自动测速 (URL-Test)", "URL-Test"),
+            Self::Fallback => crate::i18n::tr("故障转移 (Fallback)", "Fallback"),
+            Self::LoadBalance => crate::i18n::tr("负载均衡 (Load-Balance)", "Load-Balance"),
+            Self::Smart => crate::i18n::tr("智能优选 (Smart)", "Smart"),
         }
     }
 
@@ -103,6 +103,9 @@ pub struct ProxyGroup {
     /// Nested child policy groups (`proxy-groups` referencing other `proxy-groups`).
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub sub_groups: Vec<GroupId>,
+    /// Multi-hop chains offered as members (Clash `relay` groups referenced from other groups).
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub chains: Vec<crate::ChainId>,
     #[serde(default, skip_serializing_if = "is_false")]
     pub include_direct: bool,
     #[serde(default, skip_serializing_if = "is_false")]
@@ -163,6 +166,7 @@ impl ProxyGroup {
             kind,
             members,
             sub_groups: Vec::new(),
+            chains: Vec::new(),
             include_direct: false,
             include_reject: false,
             include_all_nodes: false,
@@ -214,8 +218,8 @@ impl ProxyGroup {
 
         for mid in &self.members {
             if let Some(&nm) = name_index.get(mid) {
-                let inc_ok = !filter_explicit_by_inc
-                    || inc_re.as_ref().is_none_or(|r| r.is_match(nm));
+                let inc_ok =
+                    !filter_explicit_by_inc || inc_re.as_ref().is_none_or(|r| r.is_match(nm));
                 let exc_hit = exc_re.as_ref().is_some_and(|r| r.is_match(nm));
                 if inc_ok && !exc_hit && seen.insert(*mid) {
                     out.push(*mid);
@@ -250,9 +254,11 @@ impl ProxyGroup {
         let mut map: HashMap<GroupId, &ProxyGroup> = HashMap::with_capacity(groups.len());
         for g in groups {
             if map.insert(g.id, g).is_some() {
-                return Err(IrError::InvalidChain(format!(
+                return Err(IrError::InvalidChain(crate::trf!(
                     "策略组「{}」存在重复 ID ({})",
-                    g.name, g.id
+                    "Group \"{}\" has a duplicate ID ({})",
+                    g.name,
+                    g.id
                 )));
             }
         }
@@ -279,9 +285,10 @@ impl ProxyGroup {
                         let name = map
                             .get(&current_gid)
                             .map(|gr| gr.name.as_str())
-                            .unwrap_or("未知策略组");
-                        return Err(IrError::InvalidChain(format!(
-                            "策略组「{name}」不能嵌套引用自身"
+                            .unwrap_or(crate::i18n::tr("未知策略组", "unknown group"));
+                        return Err(IrError::InvalidChain(crate::trf!(
+                            "策略组「{name}」不能嵌套引用自身",
+                            "Group \"{name}\" cannot contain itself"
                         )));
                     }
                     if !map.contains_key(&child) {
@@ -292,9 +299,10 @@ impl ProxyGroup {
                             let name = map
                                 .get(&child)
                                 .map(|gr| gr.name.as_str())
-                                .unwrap_or("未知策略组");
-                            return Err(IrError::InvalidChain(format!(
-                                "嵌套策略组「{name}」存在循环引用"
+                                .unwrap_or(crate::i18n::tr("未知策略组", "unknown group"));
+                            return Err(IrError::InvalidChain(crate::trf!(
+                                "嵌套策略组「{name}」存在循环引用",
+                                "Nested group \"{name}\" has a reference cycle"
                             )));
                         }
                         0 => {
@@ -327,8 +335,11 @@ pub enum SubscriptionImportMode {
 impl SubscriptionImportMode {
     pub fn display_name(self) -> &'static str {
         match self {
-            Self::FullTopology => "完整拓扑 (节点+策略组+分流规则)",
-            Self::NodesOnly => "仅提取节点",
+            Self::FullTopology => crate::i18n::tr(
+                "完整拓扑 (节点+策略组+分流规则)",
+                "Full topology (nodes + groups + rules)",
+            ),
+            Self::NodesOnly => crate::i18n::tr("仅提取节点", "Nodes only"),
         }
     }
 }
@@ -387,9 +398,30 @@ impl SubStorePipeline {
     /// so invalid syntax or unsupported PCRE lookaround is reported instead of silently failing open.
     pub fn validate_regexes(&self) -> Result<()> {
         for (label, pat, case_i) in [
-            ("Sub-Store 保留正则 (include_regex)", self.include_regex.trim(), true),
-            ("Sub-Store 排除正则 (exclude_regex)", self.exclude_regex.trim(), true),
-            ("Sub-Store 重命名正则 (rename_pattern)", self.rename_pattern.trim(), false),
+            (
+                crate::i18n::tr(
+                    "Sub-Store 保留正则 (include_regex)",
+                    "Sub-Store include regex (include_regex)",
+                ),
+                self.include_regex.trim(),
+                true,
+            ),
+            (
+                crate::i18n::tr(
+                    "Sub-Store 排除正则 (exclude_regex)",
+                    "Sub-Store exclude regex (exclude_regex)",
+                ),
+                self.exclude_regex.trim(),
+                true,
+            ),
+            (
+                crate::i18n::tr(
+                    "Sub-Store 重命名正则 (rename_pattern)",
+                    "Sub-Store rename regex (rename_pattern)",
+                ),
+                self.rename_pattern.trim(),
+                false,
+            ),
         ] {
             if pat.is_empty() {
                 continue;
@@ -399,7 +431,12 @@ impl SubStorePipeline {
                 .size_limit(MAX_GROUP_REGEX_BYTES)
                 .dfa_size_limit(MAX_GROUP_REGEX_BYTES)
                 .build()
-                .map_err(|e| IrError::InvalidShareLink(format!("{label} 语法无效: {e}")))?;
+                .map_err(|e| {
+                    IrError::InvalidShareLink(crate::trf!(
+                        "{label} 语法无效: {e}",
+                        "{label} is invalid: {e}"
+                    ))
+                })?;
         }
         Ok(())
     }

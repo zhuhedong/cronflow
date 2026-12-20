@@ -121,7 +121,8 @@ pub fn render_nodes(
                     .with_kubai_hover(),
             )
             .when(
-                store.nodes_tab == NodesTab::Subscriptions && !store.bundle.subscriptions.is_empty(),
+                store.nodes_tab == NodesTab::Subscriptions
+                    && !store.bundle.subscriptions.is_empty(),
                 |el| {
                     el.child(
                         Button::new("nodes-refresh-all-subs")
@@ -177,37 +178,33 @@ pub fn render_nodes(
     );
 
     // Top 3-way sub-tab bar (`单机节点` / `远程订阅` / `策略组`)
-    let top_tabs = h_flex()
-        .w_full()
-        .min_w_0()
-        .items_center()
-        .child(
-            TabBar::new("nodes-top-subview-tabs")
-                .segmented()
-                .small()
-                .selected_index(selected_sub_tab)
-                .on_click(cx.listener(move |this, idx: &usize, _, cx| {
-                    if let Some(&tab) = sub_tabs.get(*idx) {
-                        this.store.nodes_tab = tab;
-                        cx.notify();
-                    }
-                }))
-                .child(Tab::new().label(format!(
-                    "{} ({})",
-                    tr(lang, "节点列表", "All Nodes"),
-                    store.bundle.nodes.len()
-                )))
-                .child(Tab::new().label(format!(
-                    "{} ({})",
-                    dict.nav_subscriptions,
-                    store.bundle.subscriptions.len()
-                )))
-                .child(Tab::new().label(format!(
-                    "{} ({})",
-                    dict.nav_groups,
-                    store.bundle.proxy_groups.len()
-                ))),
-        );
+    let top_tabs = h_flex().w_full().min_w_0().items_center().child(
+        TabBar::new("nodes-top-subview-tabs")
+            .segmented()
+            .small()
+            .selected_index(selected_sub_tab)
+            .on_click(cx.listener(move |this, idx: &usize, _, cx| {
+                if let Some(&tab) = sub_tabs.get(*idx) {
+                    this.store.nodes_tab = tab;
+                    cx.notify();
+                }
+            }))
+            .child(Tab::new().label(format!(
+                "{} ({})",
+                tr(lang, "节点列表", "All Nodes"),
+                store.bundle.nodes.len()
+            )))
+            .child(Tab::new().label(format!(
+                "{} ({})",
+                dict.nav_subscriptions,
+                store.bundle.subscriptions.len()
+            )))
+            .child(Tab::new().label(format!(
+                "{} ({})",
+                dict.nav_groups,
+                store.bundle.proxy_groups.len()
+            ))),
+    );
 
     let mut root = v_flex()
         .gap_5()
@@ -404,7 +401,11 @@ pub fn render_nodes(
         ));
     } else if filtered_indices.is_empty() {
         nodes_container = nodes_container.child(empty_state_row(
-            tr(lang, "没有匹配当前筛选条件的节点", "No nodes match current filter"),
+            tr(
+                lang,
+                "没有匹配当前筛选条件的节点",
+                "No nodes match current filter",
+            ),
             cx,
         ));
     } else {
@@ -925,14 +926,17 @@ pub fn render_nodes(
         let fw_cmds = bundle.firewall_commands.join("\n");
         let docker_text = bundle.docker_compose.clone();
         let warnings = bundle.warnings.clone();
-        let kp_notice = bundle.generated_reality_keypair.as_ref().map(|kp| match lang {
-            crate::i18n::UiLang::ZhCn => {
-                format!("已生成新 Reality 密钥对 · PublicKey: {}", kp.public_key)
-            }
-            crate::i18n::UiLang::EnUs => {
-                format!("Generated Reality keypair · PublicKey: {}", kp.public_key)
-            }
-        });
+        let kp_notice = bundle
+            .generated_reality_keypair
+            .as_ref()
+            .map(|kp| match lang {
+                crate::i18n::UiLang::ZhCn => {
+                    format!("已生成新 Reality 密钥对 · PublicKey: {}", kp.public_key)
+                }
+                crate::i18n::UiLang::EnUs => {
+                    format!("Generated Reality keypair · PublicKey: {}", kp.public_key)
+                }
+            });
 
         let targets = [
             (ServerExportTarget::SingBoxJson, "sing-box"),

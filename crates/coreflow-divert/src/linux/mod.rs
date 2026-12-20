@@ -14,16 +14,16 @@ use std::time::{Duration, Instant};
 use async_trait::async_trait;
 use coreflow_ir::{EngineMode, RunningProcessInfo};
 use parking_lot::{Mutex, RwLock};
+use tokio::sync::Mutex as AsyncMutex;
 #[cfg(target_os = "linux")]
 use tokio::sync::mpsc;
-use tokio::sync::Mutex as AsyncMutex;
 
-#[cfg(target_os = "linux")]
-use crate::macos::resolve_host_ips_batch;
 use crate::macos::resolve_host_ips;
 #[cfg(target_os = "linux")]
-use crate::stack::{NetstackConfig, ParentResolverFn, ProcessResolverFn, SmoltcpNetstack};
+use crate::macos::resolve_host_ips_batch;
 use crate::stack::{DivertTelemetry, NetstackControl, is_routable_public_vps_ip};
+#[cfg(target_os = "linux")]
+use crate::stack::{NetstackConfig, ParentResolverFn, ProcessResolverFn, SmoltcpNetstack};
 use crate::traits::InstalledRoute;
 use crate::{
     DivertError, InterceptionPlan, InterceptorCapabilities, NetworkChangeEvent, ProcessFlowRouter,
@@ -274,7 +274,10 @@ impl LinuxTunSplitBackend {
                         iface.to_string(),
                     ]
                 };
-                pairs.push((add_cmd, vec!["-6".into(), "route".into(), "del".into(), cidr6]));
+                pairs.push((
+                    add_cmd,
+                    vec!["-6".into(), "route".into(), "del".into(), cidr6],
+                ));
             }
         }
 
@@ -334,7 +337,7 @@ impl TrafficInterceptor for LinuxTunSplitBackend {
             supports_process_matching: true,
             creates_virtual_nic: true,
             description:
-                "Linux 双栈 TUN (/dev/net/tun) + NETLINK_SOCK_DIAG 进程识别 + smoltcp 分流引擎"
+                coreflow_ir::i18n::tr("Linux 双栈 TUN (/dev/net/tun) + NETLINK_SOCK_DIAG 进程识别 + smoltcp 分流引擎", "Linux dual-stack TUN (/dev/net/tun) + NETLINK_SOCK_DIAG process attribution + smoltcp split engine")
                     .to_string(),
         }
     }
@@ -344,7 +347,11 @@ impl TrafficInterceptor for LinuxTunSplitBackend {
         {
             let _ = plan;
             return Err(DivertError::Unavailable(
-                "Linux TUN 拦截后端仅支持 Linux 平台".to_string(),
+                coreflow_ir::i18n::tr(
+                    "Linux TUN 拦截后端仅支持 Linux 平台",
+                    "The Linux TUN backend only runs on Linux",
+                )
+                .to_string(),
             ));
         }
 
@@ -353,7 +360,7 @@ impl TrafficInterceptor for LinuxTunSplitBackend {
             let _lifecycle = self.lifecycle_lock.lock().await;
             if unsafe { libc::geteuid() } != 0 {
                 return Err(DivertError::PrivilegeRequired(
-                    "创建 Linux TUN 设备与修改路由表需要 root 或 CAP_NET_ADMIN 权限".to_string(),
+                    coreflow_ir::i18n::tr("创建 Linux TUN 设备与修改路由表需要 root 或 CAP_NET_ADMIN 权限", "Creating the Linux TUN device and changing routes requires root or CAP_NET_ADMIN").to_string(),
                 ));
             }
 
@@ -365,7 +372,7 @@ impl TrafficInterceptor for LinuxTunSplitBackend {
                 .map(str::to_string)
                 .ok_or_else(|| {
                     DivertError::NetworkConfig(
-                        "无法识别活动物理网卡 (primary_interface)，拒绝启动 Linux TUN 分流以防止代理回环死锁"
+                        coreflow_ir::i18n::tr("无法识别活动物理网卡 (primary_interface)，拒绝启动 Linux TUN 分流以防止代理回环死锁", "Cannot identify the active physical interface (primary_interface); refusing to start Linux TUN to avoid a proxy routing loop")
                             .to_string(),
                     )
                 })?;
@@ -413,7 +420,10 @@ impl TrafficInterceptor for LinuxTunSplitBackend {
                     .mtu(1500)
                     .build_async()
                     .map_err(|e| {
-                        DivertError::NetworkConfig(format!("创建 Linux TUN 设备失败: {e}"))
+                        DivertError::NetworkConfig(coreflow_ir::trf!(
+                            "创建 Linux TUN 设备失败: {e}",
+                            "Failed to create the Linux TUN device: {e}"
+                        ))
                     })?,
             );
 
@@ -476,8 +486,9 @@ impl TrafficInterceptor for LinuxTunSplitBackend {
                             for prev_del in teardowns.into_iter().rev() {
                                 let _ = Command::new("ip").args(&prev_del).status();
                             }
-                            return Err(DivertError::NetworkConfig(format!(
-                                "安装关键 Linux 分流路由 `{cidr}` 失败，已回滚路由表"
+                            return Err(DivertError::NetworkConfig(coreflow_ir::trf!(
+                                "安装关键 Linux 分流路由 `{cidr}` 失败，已回滚路由表",
+"Failed to install critical Linux route `{cidr}`; the routing table was rolled back"
                             )));
                         } else {
                             tracing::warn!(cidr = %cidr, "secondary Linux route replace failed; continuing");
@@ -487,7 +498,8 @@ impl TrafficInterceptor for LinuxTunSplitBackend {
                 },
             )
             .await
-            .map_err(|e| DivertError::NetworkConfig(format!("Linux 路由安装任务异常: {e}")))??;
+            .map_err(|e| DivertError::NetworkConfig(coreflow_ir::trf!("Linux 路由安装任务异常: {e}",
+"The Linux route installation task failed: {e}")))??;
 
             *self.teardown_cmds.lock() = route_res.0;
             *self.installed_routes.lock() = route_res.1;
@@ -559,11 +571,21 @@ impl TrafficInterceptor for LinuxTunSplitBackend {
         self.router.update_plan(&plan);
 
         #[cfg(target_os = "linux")]
-        if let Some(tun_name) = self.active_tun.lock().clone()
-            && *self.vps_targets.lock() != plan.vps_server_ips
         {
-            *self.vps_targets.lock() = plan.vps_server_ips.clone();
-            self.reapply_linux_routes_locked(&tun_name).await;
+            let active_tun = self.active_tun.lock().clone();
+            if let Some(tun_name) = active_tun {
+                let vps_changed = {
+                    let mut vps = self.vps_targets.lock();
+                    let changed = *vps != plan.vps_server_ips;
+                    if changed {
+                        *vps = plan.vps_server_ips.clone();
+                    }
+                    changed
+                };
+                if vps_changed {
+                    self.reapply_linux_routes_locked(&tun_name).await;
+                }
+            }
         }
 
         Ok(())
@@ -598,8 +620,11 @@ impl TrafficInterceptor for LinuxTunSplitBackend {
         }
 
         #[cfg(target_os = "linux")]
-        if let Some(tun_name) = self.active_tun.lock().clone() {
-            self.reapply_linux_routes_locked(&tun_name).await;
+        {
+            let active_tun = self.active_tun.lock().clone();
+            if let Some(tun_name) = active_tun {
+                self.reapply_linux_routes_locked(&tun_name).await;
+            }
         }
 
         Ok(())
@@ -692,7 +717,10 @@ impl LinuxTunSplitBackend {
             for del_args in prev_teardowns.into_iter().rev() {
                 // Keep TUN split routes active while swapping physical bypass routes first;
                 // `ip route replace` below atomically refreshes TUN routes too.
-                if del_args.windows(2).any(|w| w[0] == "dev" && w[1] == tun_owned) {
+                if del_args
+                    .windows(2)
+                    .any(|w| w[0] == "dev" && w[1] == tun_owned)
+                {
                     continue;
                 }
                 let _ = Command::new("ip").args(&del_args).status();
@@ -708,7 +736,9 @@ impl LinuxTunSplitBackend {
                     .map(|s| s.success())
                     .unwrap_or(false);
                 if ok {
-                    let via_tun = add_args.windows(2).any(|w| w[0] == "dev" && w[1] == tun_owned);
+                    let via_tun = add_args
+                        .windows(2)
+                        .any(|w| w[0] == "dev" && w[1] == tun_owned);
                     installed.push(InstalledRoute {
                         dest_cidr: cidr,
                         is_ipv6: is_v6,
@@ -843,7 +873,10 @@ fn detect_active_desktop_session() -> Option<DesktopSessionEnv> {
     }
     if let Ok(entries) = fs::read_dir("/run/user") {
         for entry in entries.flatten() {
-            if let Some(uid) = entry.file_name().to_str().and_then(|s| s.parse::<u32>().ok())
+            if let Some(uid) = entry
+                .file_name()
+                .to_str()
+                .and_then(|s| s.parse::<u32>().ok())
                 && uid >= 1000
                 && entry.path().join("bus").exists()
                 && !candidate_uids.contains(&uid)
@@ -997,7 +1030,7 @@ fn apply_linux_desktop_proxy_blocking(
 
     if !gnome_ok && kde_bin_used.is_none() {
         return Err(DivertError::Unavailable(
-            "未检测到可用的 GNOME (gsettings) 或 KDE (kwriteconfig5/6) 桌面系统代理环境"
+            coreflow_ir::i18n::tr("未检测到可用的 GNOME (gsettings) 或 KDE (kwriteconfig5/6) 桌面系统代理环境", "No usable GNOME (gsettings) or KDE (kwriteconfig5/6) desktop proxy environment was found")
                 .to_string(),
         ));
     }
@@ -1020,7 +1053,11 @@ impl TrafficInterceptor for LinuxSystemProxyBackend {
             supports_bundle_id: false,
             supports_process_matching: false,
             creates_virtual_nic: false,
-            description: "Linux GNOME/KDE 桌面系统代理模式（免 root）".to_string(),
+            description: coreflow_ir::i18n::tr(
+                "Linux GNOME/KDE 桌面系统代理模式（免 root）",
+                "Linux GNOME/KDE desktop system proxy (no root)",
+            )
+            .to_string(),
         }
     }
 
@@ -1034,7 +1071,12 @@ impl TrafficInterceptor for LinuxSystemProxyBackend {
                 apply_linux_desktop_proxy_blocking(http_port, socks_port, &bypass)
             })
             .await
-            .map_err(|e| DivertError::NetworkConfig(format!("配置 Linux 桌面代理异常: {e}")))??;
+            .map_err(|e| {
+                DivertError::NetworkConfig(coreflow_ir::trf!(
+                    "配置 Linux 桌面代理异常: {e}",
+                    "Configuring the Linux desktop proxy failed: {e}"
+                ))
+            })??;
             *self.applied.lock() = Some(state);
             Ok(())
         }
@@ -1042,7 +1084,11 @@ impl TrafficInterceptor for LinuxSystemProxyBackend {
         {
             let _ = plan;
             Err(DivertError::Unavailable(
-                "Linux 桌面系统代理后端仅支持 Linux 平台".to_string(),
+                coreflow_ir::i18n::tr(
+                    "Linux 桌面系统代理后端仅支持 Linux 平台",
+                    "The Linux desktop proxy backend only runs on Linux",
+                )
+                .to_string(),
             ))
         }
     }
@@ -1106,10 +1152,7 @@ impl TrafficInterceptor for LinuxSystemProxyBackend {
                         .ok()
                         .filter(|o| o.status.success())
                         .is_some_and(|o| {
-                            String::from_utf8_lossy(&o.stdout)
-                                .trim()
-                                .trim_matches('\'')
-                                == "manual"
+                            String::from_utf8_lossy(&o.stdout).trim().trim_matches('\'') == "manual"
                         });
                     if !mode_ok {
                         return apply_linux_desktop_proxy_blocking(
@@ -1302,7 +1345,11 @@ pub fn list_linux_running_processes() -> Vec<RunningProcessInfo> {
     };
     let mut out = Vec::new();
     for entry in entries.flatten() {
-        let Some(pid) = entry.file_name().to_str().and_then(|s| s.parse::<u32>().ok()) else {
+        let Some(pid) = entry
+            .file_name()
+            .to_str()
+            .and_then(|s| s.parse::<u32>().ok())
+        else {
             continue;
         };
         if pid == 0 {
@@ -1520,7 +1567,7 @@ fn resolve_linux_inode_to_pid(target_inode: u64, hint_uid: Option<u32>) -> Optio
             continue;
         }
         if pid_owns_socket_link(&path, &needle) {
-            cache_linux_inode( &INODE_CACHE, target_inode, pid, now);
+            cache_linux_inode(&INODE_CACHE, target_inode, pid, now);
             return Some(pid);
         }
     }
@@ -1744,7 +1791,10 @@ mod tests {
                 .iter()
                 .any(|(add, _)| add.contains(&"198.18.0.99/32".to_string()))
         );
-        assert!(cmds.iter().any(|(add, _)| add.contains(&"::/1".to_string())));
+        assert!(
+            cmds.iter()
+                .any(|(add, _)| add.contains(&"::/1".to_string()))
+        );
     }
 
     #[test]

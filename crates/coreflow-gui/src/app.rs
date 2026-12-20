@@ -222,10 +222,8 @@ impl CoreFlowApp {
             window,
             cx,
         );
-        let node_search_input =
-            new_input_with_val("", "筛选节点名称、地址或协议", window, cx);
-        let sub_name_input =
-            new_input_with_val("", "订阅名称（可选，如：主力机场）", window, cx);
+        let node_search_input = new_input_with_val("", "筛选节点名称、地址或协议", window, cx);
+        let sub_name_input = new_input_with_val("", "订阅名称（可选，如：主力机场）", window, cx);
         let sub_url_input = new_input_with_val(
             "",
             "远程订阅地址 https://... 或 clash://install-config?url=...",
@@ -270,12 +268,8 @@ impl CoreFlowApp {
         );
         let group_name_input =
             new_input_with_val("", "策略组名称，如：自动最优 / 香港 Smart", window, cx);
-        let group_filter_regex_input = new_input_with_val(
-            "",
-            "节点名称包含正则（可选，如 (?i)香港|HK）",
-            window,
-            cx,
-        );
+        let group_filter_regex_input =
+            new_input_with_val("", "节点名称包含正则（可选，如 (?i)香港|HK）", window, cx);
         let group_exclude_regex_input = new_input_with_val(
             "",
             "节点名称排除正则（可选，如 (?i)倍率|体验|0\\.2x）",
@@ -313,8 +307,7 @@ impl CoreFlowApp {
             window,
             cx,
         );
-        let provider_name_input =
-            new_input_with_val("", "规则集标识名，如 my-direct", window, cx);
+        let provider_name_input = new_input_with_val("", "规则集标识名，如 my-direct", window, cx);
         let provider_url_input =
             new_input_with_val("", "远程规则集 URL（.srs 或 .yaml）", window, cx);
         let on_demand_ssid_input =
@@ -329,8 +322,7 @@ impl CoreFlowApp {
             new_input_with_val(init_dom_dns, "https://223.5.5.5/dns-query", window, cx);
         let remote_dns_input =
             new_input_with_val(init_rem_dns, "https://1.1.1.1/dns-query", window, cx);
-        let fake_ip_v4_input =
-            new_input_with_val(init_fake_ip_v4, "198.18.0.0/15", window, cx);
+        let fake_ip_v4_input = new_input_with_val(init_fake_ip_v4, "198.18.0.0/15", window, cx);
         let system_proxy_bypass_input = new_input_with_val(
             init_bypass_list,
             "127.0.0.1, localhost, *.local, 10.0.0.0/8, 192.168.0.0/16",
@@ -580,80 +572,81 @@ impl CoreFlowApp {
             ),
         ];
 
-        let render_nav_row =
-            |(page, icon, title, count): (ActivePage, KubaiIconName, &'static str, Option<usize>),
-             cx: &mut Context<Self>| {
-                let selected = active_page == page;
-                h_flex()
-                    .id(SharedString::from(format!("nav-{page:?}")))
-                    .w_full()
-                    .h(px(34.))
-                    .min_w_0()
-                    .px_2p5()
-                    .rounded(px(6.))
-                    .justify_between()
-                    .items_center()
-                    .gap_2()
-                    .cursor_pointer()
-                    .bg(if selected {
-                        theme.sidebar_accent
+        let render_nav_row = |(page, icon, title, count): (
+            ActivePage,
+            KubaiIconName,
+            &'static str,
+            Option<usize>,
+        ),
+                              cx: &mut Context<Self>| {
+            let selected = active_page == page;
+            h_flex()
+                .id(SharedString::from(format!("nav-{page:?}")))
+                .w_full()
+                .h(px(34.))
+                .min_w_0()
+                .px_2p5()
+                .rounded(px(6.))
+                .justify_between()
+                .items_center()
+                .gap_2()
+                .cursor_pointer()
+                .bg(if selected {
+                    theme.sidebar_accent
+                } else {
+                    transparent_black()
+                })
+                .hover(|s| {
+                    if selected {
+                        s.bg(theme.sidebar_accent)
                     } else {
-                        transparent_black()
-                    })
-                    .hover(|s| {
-                        if selected {
-                            s.bg(theme.sidebar_accent)
-                        } else {
-                            s.bg(theme.sidebar_accent.opacity(0.45))
-                        }
-                    })
-                    .on_click(cx.listener(move |this, _, _, cx| {
-                        this.store.active_page = page;
-                        cx.notify();
-                    }))
-                    .child(
-                        h_flex()
-                            .min_w_0()
-                            .items_center()
-                            .gap_2p5()
-                            .child(
-                                KubaiIcon::new(
-                                    SharedString::from(format!("nav-ico-{page:?}")),
-                                    icon,
-                                )
+                        s.bg(theme.sidebar_accent.opacity(0.45))
+                    }
+                })
+                .on_click(cx.listener(move |this, _, _, cx| {
+                    this.store.active_page = page;
+                    cx.notify();
+                }))
+                .child(
+                    h_flex()
+                        .min_w_0()
+                        .items_center()
+                        .gap_2p5()
+                        .child(
+                            KubaiIcon::new(SharedString::from(format!("nav-ico-{page:?}")), icon)
                                 .size(px(16.5))
                                 .on_sidebar(selected, cx),
-                            )
-                            .child(
-                                div()
-                                    .text_sm()
-                                    .font_weight(if selected {
-                                        FontWeight::MEDIUM
-                                    } else {
-                                        FontWeight::NORMAL
-                                    })
-                                    .text_color(if selected {
-                                        theme.foreground
-                                    } else {
-                                        theme.muted_foreground
-                                    })
-                                    .whitespace_nowrap()
-                                    .child(title),
-                            ),
-                    )
-                    .when(!compact, |el| {
-                        el.when_some(count, |el, n| {
-                            el.child(
-                                div()
-                                    .font_family(MONO_FONT)
-                                    .text_xs()
-                                    .text_color(theme.muted_foreground)
-                                    .child(n.to_string()),
-                            )
-                        })
+                        )
+                        .child(
+                            div()
+                                .text_sm()
+                                .font_weight(if selected {
+                                    FontWeight::MEDIUM
+                                } else {
+                                    FontWeight::NORMAL
+                                })
+                                .text_color(if selected {
+                                    theme.foreground
+                                } else {
+                                    theme.muted_foreground
+                                })
+                                .whitespace_nowrap()
+                                .child(title),
+                        ),
+                )
+                .when(!compact, |el| {
+                    el.when_some(count, |el, n| {
+                        el.child(
+                            div()
+                                .font_family(MONO_FONT)
+                                .text_xs()
+                                .text_color(theme.muted_foreground)
+                                .child(n.to_string()),
+                        )
                     })
-                    .with_kubai_hover()
-            };
+                })
+                .with_kubai_hover()
+        };
 
         let iface = self
             .store
@@ -834,10 +827,7 @@ impl CoreFlowApp {
                     .color(theme.primary)
                     .surface(theme.background),
             )
-            .child(format!(
-                "{}: {outbound_label} ▾",
-                tr(lang, "出口", "Exit")
-            ))
+            .child(format!("{}: {outbound_label} ▾", tr(lang, "出口", "Exit")))
             .dropdown_menu(move |mut menu, _, cx| {
                 let is_direct = matches!(current_outbound, OutboundTarget::Direct);
                 let ent = app_entity.clone();
@@ -902,8 +892,7 @@ impl CoreFlowApp {
                                 .checked(selected)
                                 .on_click(move |_, _, cx| {
                                     ent.update(cx, |this, cx| {
-                                        this.store
-                                            .set_default_outbound(OutboundTarget::Group(gid));
+                                        this.store.set_default_outbound(OutboundTarget::Group(gid));
                                         cx.notify();
                                     });
                                 }),
@@ -943,8 +932,7 @@ impl CoreFlowApp {
                                 .checked(selected)
                                 .on_click(move |_, _, cx| {
                                     ent.update(cx, |this, cx| {
-                                        this.store
-                                            .set_default_outbound(OutboundTarget::Chain(cid));
+                                        this.store.set_default_outbound(OutboundTarget::Chain(cid));
                                         cx.notify();
                                     });
                                 }),
@@ -954,6 +942,8 @@ impl CoreFlowApp {
                 menu
             });
 
+        let ne_available = self.store.engine_mode_available(EngineMode::NeAppProxy);
+        let mode_available = move |mode: EngineMode| mode != EngineMode::NeAppProxy || ne_available;
         let core_mode_icon = if active_mode == EngineMode::UtunSplit {
             KubaiIconName::Shield
         } else {
@@ -970,9 +960,11 @@ impl CoreFlowApp {
             )
             .child(format!("{} · {} ▾", active_core.display_name(), mode_short))
             .dropdown_menu(move |mut menu, _, _| {
-                menu = menu
-                    .scrollable(true)
-                    .item(PopupMenuItem::label(tr(lang, "代理内核", "Proxy Core")));
+                menu = menu.scrollable(true).item(PopupMenuItem::label(tr(
+                    lang,
+                    "代理内核",
+                    "Proxy Core",
+                )));
                 for kind in CoreKind::all() {
                     let ent = app_entity_mode.clone();
                     menu = menu.item(
@@ -1000,13 +992,20 @@ impl CoreFlowApp {
                     ),
                     (
                         EngineMode::UtunSplit,
-                        tr(lang, "utun 全局分流（需 root 守护）", "utun Global TUN (Privileged)"),
+                        tr(
+                            lang,
+                            "utun 全局分流（需 root 守护）",
+                            "utun Global TUN (Privileged)",
+                        ),
                     ),
                     (
                         EngineMode::NeAppProxy,
                         tr(lang, "Network Extension（签名扩展）", "Network Extension"),
                     ),
                 ] {
+                    if mode != active_mode && !mode_available(mode) {
+                        continue;
+                    }
                     let ent = app_entity_mode.clone();
                     menu = menu.item(
                         PopupMenuItem::new(label)
@@ -1096,8 +1095,7 @@ impl CoreFlowApp {
                             .on_click(cx.listener(|this, _, _, cx| {
                                 let cmd = this.store.shell_proxy_export_cmd();
                                 cx.write_to_clipboard(ClipboardItem::new_string(cmd));
-                                this.store
-                                    .set_notice("已复制终端代理环境变量命令", false);
+                                this.store.set_notice("已复制终端代理环境变量命令", false);
                                 cx.notify();
                             }))
                             .with_kubai_hover(),

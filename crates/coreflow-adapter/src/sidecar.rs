@@ -43,12 +43,23 @@ struct PidRecord {
     created_unix: i64,
 }
 
+/// Lifecycle events. Core log lines travel on a separate channel ([`SidecarManager::subscribe_logs`])
+/// so a burst of logs can never make a subscriber lag past `CircuitBroken` / `Stopped`.
 #[derive(Debug, Clone)]
 pub enum SidecarEvent {
-    Started { pid: u32, core_kind: CoreKind },
-    Log(LogEntry),
-    Restarting { attempt: u32, backoff_secs: u64, reason: String },
-    CircuitBroken { reason: String, recent_logs: Vec<String> },
+    Started {
+        pid: u32,
+        core_kind: CoreKind,
+    },
+    Restarting {
+        attempt: u32,
+        backoff_secs: u64,
+        reason: String,
+    },
+    CircuitBroken {
+        reason: String,
+        recent_logs: Vec<String>,
+    },
     Stopped,
 }
 
@@ -268,7 +279,11 @@ struct RunningState {
 /// never world-readable on disk.
 pub fn write_restricted_config(path: &Path, content: &str) -> Result<()> {
     let parent = path.parent().ok_or_else(|| {
-        AdapterError::Sidecar(format!("配置文件缺少父目录: {}", path.display()))
+        AdapterError::Sidecar(coreflow_ir::trf!(
+            "配置文件缺少父目录: {}",
+            "The configuration file has no parent directory: {}",
+            path.display()
+        ))
     })?;
     ensure_restricted_dir(parent)?;
 
@@ -292,8 +307,9 @@ pub fn write_restricted_config(path: &Path, content: &str) -> Result<()> {
                 .custom_flags(libc::O_NOFOLLOW)
                 .open(&tmp_path)
                 .map_err(|e| {
-                    AdapterError::Sidecar(format!(
+                    AdapterError::Sidecar(coreflow_ir::trf!(
                         "创建受限配置临时文件失败 ({}): {e}",
+                        "Failed to create the restricted temporary config file ({}): {e}",
                         tmp_path.display()
                     ))
                 })?
@@ -304,22 +320,35 @@ pub fn write_restricted_config(path: &Path, content: &str) -> Result<()> {
             .create_new(true)
             .open(&tmp_path)
             .map_err(|e| {
-                AdapterError::Sidecar(format!(
+                AdapterError::Sidecar(coreflow_ir::trf!(
                     "创建受限配置临时文件失败 ({}): {e}",
+                    "Failed to create the restricted temporary config file ({}): {e}",
                     tmp_path.display()
                 ))
             })?;
 
         file.write_all(content.as_bytes()).map_err(|e| {
-            AdapterError::Sidecar(format!("写入配置文件内容失败 ({}): {e}", tmp_path.display()))
+            AdapterError::Sidecar(coreflow_ir::trf!(
+                "写入配置文件内容失败 ({}): {e}",
+                "Failed to write the configuration file ({}): {e}",
+                tmp_path.display()
+            ))
         })?;
         file.sync_all().map_err(|e| {
-            AdapterError::Sidecar(format!("同步配置文件落盘失败 ({}): {e}", tmp_path.display()))
+            AdapterError::Sidecar(coreflow_ir::trf!(
+                "同步配置文件落盘失败 ({}): {e}",
+                "Failed to flush the configuration file to disk ({}): {e}",
+                tmp_path.display()
+            ))
         })?;
         drop(file);
 
         fs::rename(&tmp_path, path).map_err(|e| {
-            AdapterError::Sidecar(format!("原子替换配置文件失败 ({}): {e}", path.display()))
+            AdapterError::Sidecar(coreflow_ir::trf!(
+                "原子替换配置文件失败 ({}): {e}",
+                "Failed to atomically replace the configuration file ({}): {e}",
+                path.display()
+            ))
         })?;
         Ok(())
     })();
@@ -338,12 +367,17 @@ fn ensure_restricted_dir(dir: &Path) -> Result<()> {
             let mut builder = fs::DirBuilder::new();
             builder.recursive(true).mode(0o700);
             builder.create(dir).map_err(|e| {
-                AdapterError::Sidecar(format!("创建受限目录失败 ({}): {e}", dir.display()))
+                AdapterError::Sidecar(coreflow_ir::trf!(
+                    "创建受限目录失败 ({}): {e}",
+                    "Failed to create the restricted directory ({}): {e}",
+                    dir.display()
+                ))
             })?;
         } else if let Ok(meta) = fs::symlink_metadata(dir) {
             if meta.file_type().is_symlink() {
-                return Err(AdapterError::Sidecar(format!(
+                return Err(AdapterError::Sidecar(coreflow_ir::trf!(
                     "安全拦截：工作或配置目录不允许为符号链接 ({})",
+                    "Blocked: the work or config directory must not be a symlink ({})",
                     dir.display()
                 )));
             }
@@ -357,7 +391,11 @@ fn ensure_restricted_dir(dir: &Path) -> Result<()> {
     #[cfg(not(unix))]
     {
         fs::create_dir_all(dir).map_err(|e| {
-            AdapterError::Sidecar(format!("创建工作目录失败 ({}): {e}", dir.display()))
+            AdapterError::Sidecar(coreflow_ir::trf!(
+                "创建工作目录失败 ({}): {e}",
+                "Failed to create the work directory ({}): {e}",
+                dir.display()
+            ))
         })
     }
 }
@@ -369,6 +407,7 @@ pub struct SidecarManager {
     state: Arc<Mutex<Option<RunningState>>>,
     log_ring: Arc<Mutex<VecDeque<LogEntry>>>,
     events_tx: broadcast::Sender<SidecarEvent>,
+    logs_tx: broadcast::Sender<LogEntry>,
     supervisor_task: Mutex<Option<tokio::task::JoinHandle<()>>>,
     restart_count: Arc<Mutex<u32>>,
 }
@@ -381,12 +420,14 @@ impl Default for SidecarManager {
 
 impl SidecarManager {
     pub fn new() -> Self {
-        let (events_tx, _) = broadcast::channel(512);
+        let (events_tx, _) = broadcast::channel(64);
+        let (logs_tx, _) = broadcast::channel(1024);
         Self {
             lifecycle_lock: tokio::sync::Mutex::new(()),
             state: Arc::new(Mutex::new(None)),
             log_ring: Arc::new(Mutex::new(VecDeque::with_capacity(LOG_RING_CAPACITY))),
             events_tx,
+            logs_tx,
             supervisor_task: Mutex::new(None),
             restart_count: Arc::new(Mutex::new(0)),
         }
@@ -396,10 +437,21 @@ impl SidecarManager {
         self.events_tx.subscribe()
     }
 
+    /// Sanitized core log lines (high volume; receivers may lag and skip entries).
+    pub fn subscribe_logs(&self) -> broadcast::Receiver<LogEntry> {
+        self.logs_tx.subscribe()
+    }
+
     pub fn recent_logs(&self, limit: usize) -> Vec<LogEntry> {
         let ring = self.log_ring.lock();
         let skip = ring.len().saturating_sub(limit);
         ring.iter().skip(skip).cloned().collect()
+    }
+
+    /// Whether a core is supervised (running, or waiting to restart after a crash); `false` after
+    /// a stop or once the crash circuit breaker tripped.
+    pub fn is_supervising(&self) -> bool {
+        self.state.lock().is_some()
     }
 
     pub fn current_pid(&self) -> Option<u32> {
@@ -426,13 +478,17 @@ impl SidecarManager {
     /// Verifies that a local loopback TCP port is not already bound by another process before starting a core.
     pub fn ensure_local_port_available(port: u16) -> Result<()> {
         if port == 0 {
-            return Err(AdapterError::Sidecar("本地监听端口不能为 0".to_string()));
+            return Err(AdapterError::Sidecar(
+                coreflow_ir::i18n::tr("本地监听端口不能为 0", "The local listen port cannot be 0")
+                    .to_string(),
+            ));
         }
         std::net::TcpListener::bind(("127.0.0.1", port))
             .map(drop)
             .map_err(|e| {
-                AdapterError::Sidecar(format!(
-                    "本地端口 127.0.0.1:{port} 已被其他进程占用: {e}"
+                AdapterError::Sidecar(coreflow_ir::trf!(
+                    "本地端口 127.0.0.1:{port} 已被其他进程占用: {e}",
+                    "Local port 127.0.0.1:{port} is already in use by another process: {e}"
                 ))
             })
     }
@@ -444,7 +500,10 @@ impl SidecarManager {
         let started = Instant::now();
         let Some(initial_pid) = self.current_pid() else {
             let detail = self.latest_error_detail();
-            return Err(AdapterError::Sidecar(format!("内核启动后立即退出{detail}")));
+            return Err(AdapterError::Sidecar(coreflow_ir::trf!(
+                "内核启动后立即退出{detail}",
+                "The core exited right after starting{detail}"
+            )));
         };
         let initial_restarts = self.restart_count();
 
@@ -453,7 +512,10 @@ impl SidecarManager {
                 // Brief flush window so async stderr reader captures the fatal exit reason.
                 tokio::time::sleep(Duration::from_millis(65)).await;
                 let detail = self.latest_error_detail();
-                return Err(AdapterError::Sidecar(format!("内核启动后立即退出{detail}")));
+                return Err(AdapterError::Sidecar(coreflow_ir::trf!(
+                    "内核启动后立即退出{detail}",
+                    "The core exited right after starting{detail}"
+                )));
             }
 
             let probe = tokio::time::timeout(
@@ -468,15 +530,17 @@ impl SidecarManager {
                 if !self.is_initial_instance_alive(initial_pid, initial_restarts) {
                     tokio::time::sleep(Duration::from_millis(65)).await;
                     let detail = self.latest_error_detail();
-                    return Err(AdapterError::Sidecar(format!(
-                        "内核端口冲突或启动后立即退出{detail}"
+                    return Err(AdapterError::Sidecar(coreflow_ir::trf!(
+                        "内核端口冲突或启动后立即退出{detail}",
+                        "The core hit a port conflict or exited right after starting{detail}"
                     )));
                 }
                 return Ok(started.elapsed());
             }
             if started.elapsed() >= timeout {
-                return Err(AdapterError::Sidecar(format!(
+                return Err(AdapterError::Sidecar(coreflow_ir::trf!(
                     "内核在 {}s 内未开始监听 127.0.0.1:{port}",
+                    "The core did not start listening on 127.0.0.1:{port} within {}s",
                     timeout.as_secs()
                 )));
             }
@@ -580,7 +644,11 @@ impl SidecarManager {
                 cmd.arg("check").arg("-c").arg(config_path);
             }
             CoreKind::Mihomo => {
-                cmd.arg("-t").arg("-f").arg(config_path).arg("-d").arg(work_dir);
+                cmd.arg("-t")
+                    .arg("-f")
+                    .arg(config_path)
+                    .arg("-d")
+                    .arg(work_dir);
             }
             CoreKind::Xray => {
                 cmd.arg("run").arg("-test").arg("-c").arg(config_path);
@@ -605,32 +673,34 @@ impl SidecarManager {
         }
 
         let child = cmd.spawn().map_err(|e| {
-            AdapterError::Sidecar(format!(
+            AdapterError::Sidecar(coreflow_ir::trf!(
                 "执行 {} 配置预检失败: {e}",
+                "Running the {} configuration check failed: {e}",
                 core_kind.display_name()
             ))
         })?;
         let child_pid = child.id().unwrap_or(0);
 
-        let output = match tokio::time::timeout(Duration::from_secs(5), child.wait_with_output())
-            .await
-        {
-            Ok(res) => res.map_err(|e| {
-                AdapterError::Sidecar(format!(
-                    "执行 {} 配置预检失败: {e}",
-                    core_kind.display_name()
-                ))
-            })?,
-            Err(_) => {
-                if child_pid > 1 {
-                    terminate_process_tree(child_pid).await;
+        let output =
+            match tokio::time::timeout(Duration::from_secs(5), child.wait_with_output()).await {
+                Ok(res) => res.map_err(|e| {
+                    AdapterError::Sidecar(coreflow_ir::trf!(
+                        "执行 {} 配置预检失败: {e}",
+                        "Running the {} configuration check failed: {e}",
+                        core_kind.display_name()
+                    ))
+                })?,
+                Err(_) => {
+                    if child_pid > 1 {
+                        terminate_process_tree(child_pid).await;
+                    }
+                    return Err(AdapterError::Sidecar(coreflow_ir::trf!(
+                        "{} 配置预检超时（5s）",
+                        "The {} configuration check timed out (5 s)",
+                        core_kind.display_name()
+                    )));
                 }
-                return Err(AdapterError::Sidecar(format!(
-                    "{} 配置预检超时（5s）",
-                    core_kind.display_name()
-                )));
-            }
-        };
+            };
 
         if output.status.success() {
             return Ok(());
@@ -647,8 +717,9 @@ impl SidecarManager {
             .map(sanitize_log_line)
             .unwrap_or_else(|| format!("exit={}", output.status));
 
-        Err(AdapterError::Sidecar(format!(
+        Err(AdapterError::Sidecar(coreflow_ir::trf!(
             "{} 配置校验失败: {detail}",
+            "{} rejected the configuration: {detail}",
             core_kind.display_name()
         )))
     }
@@ -661,13 +732,22 @@ impl SidecarManager {
 
         let (child, verified_bin) = spawn_core_process(&spec)?;
         let pid = child.id().ok_or_else(|| {
-            AdapterError::Sidecar("无法获取内核子进程 PID".to_string())
+            AdapterError::Sidecar(
+                coreflow_ir::i18n::tr(
+                    "无法获取内核子进程 PID",
+                    "Could not get the core process PID",
+                )
+                .to_string(),
+            )
         })?;
         write_pid_file(&spec.pid_file, pid, &verified_bin);
 
         #[cfg(unix)]
         let pgid = i32::try_from(pid).map_err(|_| {
-            AdapterError::Sidecar(format!("POSIX PID 超出 i32 范围: {pid}"))
+            AdapterError::Sidecar(coreflow_ir::trf!(
+                "POSIX PID 超出 i32 范围: {pid}",
+                "POSIX PID out of i32 range: {pid}"
+            ))
         })?;
 
         {
@@ -695,10 +775,20 @@ impl SidecarManager {
         let state = Arc::clone(&self.state);
         let log_ring = Arc::clone(&self.log_ring);
         let events_tx = self.events_tx.clone();
+        let logs_tx = self.logs_tx.clone();
         let restart_count = Arc::clone(&self.restart_count);
 
         let handle = tokio::spawn(async move {
-            supervise_loop(child, spec, state, log_ring, events_tx, restart_count).await;
+            supervise_loop(
+                child,
+                spec,
+                state,
+                log_ring,
+                events_tx,
+                logs_tx,
+                restart_count,
+            )
+            .await;
         });
 
         *self.supervisor_task.lock() = Some(handle);
@@ -748,7 +838,9 @@ impl Drop for SidecarManager {
         if let Some(handle) = self.supervisor_task.lock().take() {
             handle.abort();
         }
-        if let Some(mut st) = self.state.lock().take() {
+        if let Some(st) = self.state.lock().take() {
+            #[cfg(target_os = "macos")]
+            let mut st = st;
             #[cfg(target_os = "macos")]
             if let Some(mut watcher) = st.pdeath_guard.take() {
                 watcher.disarm();
@@ -792,32 +884,37 @@ pub fn verify_sidecar_binary(
     require_root_owned: bool,
 ) -> Result<PathBuf> {
     let canonical = fs::canonicalize(binary_path).map_err(|e| {
-        AdapterError::Sidecar(format!(
+        AdapterError::Sidecar(coreflow_ir::trf!(
             "内核二进制路径不可访问 ({}): {e}",
+            "The core binary path is not accessible ({}): {e}",
             binary_path.display()
         ))
     })?;
     let mut file = fs::File::open(&canonical).map_err(|e| {
-        AdapterError::Sidecar(format!(
+        AdapterError::Sidecar(coreflow_ir::trf!(
             "打开内核二进制失败 ({}): {e}",
+            "Failed to open the core binary ({}): {e}",
             canonical.display()
         ))
     })?;
     let meta = file.metadata().map_err(|e| {
-        AdapterError::Sidecar(format!(
+        AdapterError::Sidecar(coreflow_ir::trf!(
             "读取内核二进制元数据失败 ({}): {e}",
+            "Failed to read core binary metadata ({}): {e}",
             canonical.display()
         ))
     })?;
     if !meta.is_file() {
-        return Err(AdapterError::Sidecar(format!(
+        return Err(AdapterError::Sidecar(coreflow_ir::trf!(
             "内核路径不是常规可执行文件: {}",
+            "The core path is not a regular executable: {}",
             canonical.display()
         )));
     }
     if meta.len() == 0 || meta.len() > MAX_BINARY_VERIFY_BYTES {
-        return Err(AdapterError::Sidecar(format!(
+        return Err(AdapterError::Sidecar(coreflow_ir::trf!(
             "内核二进制体积异常 ({} bytes): {}",
+            "Unexpected core binary size ({} bytes): {}",
             meta.len(),
             canonical.display()
         )));
@@ -828,32 +925,37 @@ pub fn verify_sidecar_binary(
         use std::os::unix::fs::MetadataExt;
         let mode = meta.mode();
         if (mode & 0o111) == 0 {
-            return Err(AdapterError::Sidecar(format!(
+            return Err(AdapterError::Sidecar(coreflow_ir::trf!(
                 "内核二进制缺少可执行权限: {}",
+                "The core binary is not executable: {}",
                 canonical.display()
             )));
         }
         if require_root_owned {
             if meta.uid() != 0 || (mode & 0o022) != 0 {
-                return Err(AdapterError::Sidecar(format!(
+                return Err(AdapterError::Sidecar(coreflow_ir::trf!(
                     "特权安全拦截：内核二进制必须归属 root 且不可被组或其他用户写入 ({})",
+                    "Privileged mode blocked: the core binary must be owned by root and not group/world-writable ({})",
                     canonical.display()
                 )));
             }
             // Walk every ancestor directory up to `/` so placing a root-owned subdir inside a
             // user-owned/world-writable parent (`/tmp` or `/Users/...`) cannot swap the directory via rename().
+            #[cfg(target_os = "macos")]
             let mut is_immediate_parent = true;
             let mut cursor = canonical.parent();
             while let Some(dir) = cursor {
                 let dmeta = fs::symlink_metadata(dir).map_err(|e| {
-                    AdapterError::Sidecar(format!(
+                    AdapterError::Sidecar(coreflow_ir::trf!(
                         "读取内核上级目录元数据失败 ({}): {e}",
+                        "Failed to read metadata of a core parent directory ({}): {e}",
                         dir.display()
                     ))
                 })?;
                 if dmeta.file_type().is_symlink() {
-                    return Err(AdapterError::Sidecar(format!(
+                    return Err(AdapterError::Sidecar(coreflow_ir::trf!(
                         "特权安全拦截：规范化路径的上级目录包含符号链接 ({})",
+                        "Privileged mode blocked: a parent of the canonical path is a symlink ({})",
                         dir.display()
                     )));
                 }
@@ -862,20 +964,23 @@ pub fn verify_sidecar_binary(
                 // macOS `/Applications` is `0775 root:admin` (gid 80); allow group-write ONLY on `/Applications`
                 // itself when root:admin, and forbid group-write on the immediate binary parent and everywhere else.
                 #[cfg(target_os = "macos")]
-                let allowed_group_write = !is_immediate_parent
-                    && dir == Path::new("/Applications")
-                    && dmeta.gid() == 80;
+                let allowed_group_write =
+                    !is_immediate_parent && dir == Path::new("/Applications") && dmeta.gid() == 80;
                 #[cfg(not(target_os = "macos"))]
                 let allowed_group_write = false;
 
                 let group_writable = (dmode & 0o020) != 0 && !allowed_group_write;
                 if dmeta.uid() != 0 || world_writable || group_writable {
-                    return Err(AdapterError::Sidecar(format!(
+                    return Err(AdapterError::Sidecar(coreflow_ir::trf!(
                         "特权安全拦截：内核祖先目录必须归属 root 且不可被非特权用户写入 ({})",
+                        "Privileged mode blocked: every ancestor directory of the core must be owned by root and not writable by unprivileged users ({})",
                         dir.display()
                     )));
                 }
-                is_immediate_parent = false;
+                #[cfg(target_os = "macos")]
+                {
+                    is_immediate_parent = false;
+                }
                 cursor = dir.parent();
             }
         }
@@ -888,7 +993,10 @@ pub fn verify_sidecar_binary(
         let mut buf = [0u8; 64 * 1024];
         loop {
             let n = file.read(&mut buf).map_err(|e| {
-                AdapterError::Sidecar(format!("读取内核二进制失败: {e}"))
+                AdapterError::Sidecar(coreflow_ir::trf!(
+                    "读取内核二进制失败: {e}",
+                    "Failed to read the core binary: {e}"
+                ))
             })?;
             if n == 0 {
                 break;
@@ -897,8 +1005,9 @@ pub fn verify_sidecar_binary(
         }
         let actual = hex::encode(hasher.finalize());
         if !actual.eq_ignore_ascii_case(expected) {
-            return Err(AdapterError::Sidecar(format!(
-                "内核 SHA-256 完整性校验不匹配（预期 {expected}，实际 {actual}）"
+            return Err(AdapterError::Sidecar(coreflow_ir::trf!(
+                "内核 SHA-256 完整性校验不匹配（预期 {expected}，实际 {actual}）",
+                "Core SHA-256 integrity mismatch (expected {expected}, got {actual})"
             )));
         }
     }
@@ -919,8 +1028,9 @@ fn spawn_core_process(spec: &SidecarSpec) -> Result<(Child, PathBuf)> {
         use std::os::unix::fs::{MetadataExt, PermissionsExt};
         if let Ok(meta) = fs::symlink_metadata(&spec.config_path) {
             if meta.file_type().is_symlink() {
-                return Err(AdapterError::Sidecar(format!(
+                return Err(AdapterError::Sidecar(coreflow_ir::trf!(
                     "安全拦截：内核配置文件不允许为符号链接 ({})",
+                    "Blocked: the core configuration file must not be a symlink ({})",
                     spec.config_path.display()
                 )));
             }
@@ -979,9 +1089,12 @@ fn spawn_core_process(spec: &SidecarSpec) -> Result<(Child, PathBuf)> {
         cmd.creation_flags(CREATE_NO_WINDOW);
     }
 
-    let child = cmd
-        .spawn()
-        .map_err(|e| AdapterError::Sidecar(format!("启动内核子进程失败: {e}")))?;
+    let child = cmd.spawn().map_err(|e| {
+        AdapterError::Sidecar(coreflow_ir::trf!(
+            "启动内核子进程失败: {e}",
+            "Failed to start the core process: {e}"
+        ))
+    })?;
     Ok((child, verified_bin))
 }
 
@@ -991,6 +1104,7 @@ async fn supervise_loop(
     state: Arc<Mutex<Option<RunningState>>>,
     log_ring: Arc<Mutex<VecDeque<LogEntry>>>,
     events_tx: broadcast::Sender<SidecarEvent>,
+    logs_tx: broadcast::Sender<LogEntry>,
     restart_count: Arc<Mutex<u32>>,
 ) {
     let mut crash_timestamps: VecDeque<Instant> = VecDeque::new();
@@ -1002,7 +1116,7 @@ async fn supervise_loop(
             &mut current_child,
             spec.core_kind.display_name().to_string(),
             Arc::clone(&log_ring),
-            events_tx.clone(),
+            logs_tx.clone(),
         );
 
         let exit_status = current_child.wait().await;
@@ -1044,8 +1158,14 @@ async fn supervise_loop(
         };
 
         let base_reason = match exit_status {
-            Ok(status) => format!("内核异常退出（exit={status}）"),
-            Err(err) => format!("等待内核状态失败: {err}"),
+            Ok(status) => coreflow_ir::trf!(
+                "内核异常退出（exit={status}）",
+                "The core exited unexpectedly (exit={status})"
+            ),
+            Err(err) => coreflow_ir::trf!(
+                "等待内核状态失败: {err}",
+                "Waiting for the core failed: {err}"
+            ),
         };
         let reason = match last_err_line {
             Some(line) if !line.is_empty() => format!("{base_reason}: {line}"),
@@ -1075,8 +1195,9 @@ async fn supervise_loop(
             let _ = fs::remove_file(&spec.pid_file);
             *state.lock() = None;
             let _ = events_tx.send(SidecarEvent::CircuitBroken {
-                reason: format!(
+                reason: coreflow_ir::trf!(
                     "60 秒内连续崩溃 {} 次，已触发熔断并自动回滚网络：{reason}",
+"Crashed {} times within 60 s; the circuit breaker tripped and the network was rolled back: {reason}",
                     crash_timestamps.len()
                 ),
                 recent_logs,
@@ -1135,7 +1256,10 @@ async fn supervise_loop(
             }
             Err(err) => {
                 let _ = events_tx.send(SidecarEvent::CircuitBroken {
-                    reason: format!("自愈重启内核失败: {err}"),
+                    reason: coreflow_ir::trf!(
+                        "自愈重启内核失败: {err}",
+                        "Self-healing restart of the core failed: {err}"
+                    ),
                     recent_logs: Vec::new(),
                 });
                 *state.lock() = None;
@@ -1181,11 +1305,11 @@ fn attach_log_readers(
     child: &mut Child,
     source: String,
     log_ring: Arc<Mutex<VecDeque<LogEntry>>>,
-    events_tx: broadcast::Sender<SidecarEvent>,
+    logs_tx: broadcast::Sender<LogEntry>,
 ) {
     if let Some(stdout) = child.stdout.take() {
         let ring = Arc::clone(&log_ring);
-        let tx = events_tx.clone();
+        let tx = logs_tx.clone();
         let src = source.clone();
         tokio::spawn(async move {
             let mut reader = BufReader::new(stdout);
@@ -1197,7 +1321,7 @@ fn attach_log_readers(
     }
     if let Some(stderr) = child.stderr.take() {
         let ring = Arc::clone(&log_ring);
-        let tx = events_tx;
+        let tx = logs_tx;
         tokio::spawn(async move {
             let mut reader = BufReader::new(stderr);
             let mut buf = Vec::with_capacity(512);
@@ -1216,7 +1340,7 @@ fn attach_log_readers(
 
 fn push_sanitized_log(
     ring: &Mutex<VecDeque<LogEntry>>,
-    tx: &broadcast::Sender<SidecarEvent>,
+    tx: &broadcast::Sender<LogEntry>,
     source: &str,
     level: LogLevel,
     raw_line: String,
@@ -1234,7 +1358,7 @@ fn push_sanitized_log(
         }
         guard.push_back(entry.clone());
     }
-    let _ = tx.send(SidecarEvent::Log(entry));
+    let _ = tx.send(entry);
 }
 
 #[cfg(unix)]

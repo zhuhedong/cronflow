@@ -13,9 +13,7 @@ use crate::app::CoreFlowApp;
 use crate::bridge::GuiCommand;
 use crate::i18n::{UiLang, strings, tr};
 use crate::kubai::{KubaiHoverExt as _, KubaiIcon, KubaiIconName};
-use crate::theme_hub::{
-    THEME_HUB_FAMILIES, apply_theme_selection, list_custom_theme_names,
-};
+use crate::theme_hub::{THEME_HUB_FAMILIES, apply_theme_selection, list_custom_theme_names};
 use crate::views::{
     MONO_FONT, btn_icon, btn_icon_muted, btn_icon_primary, list_container, list_row, live_dot,
     page_header_with_icon, section_bar_with_icon, section_heading, status_pill, surface_card,
@@ -874,12 +872,7 @@ pub fn render_settings(app: &CoreFlowApp, cx: &mut Context<CoreFlowApp>) -> impl
 
     // 4b. Theme Hub Section (6 Dual-Mode Presets + Custom JSON Themes)
     let cur_theme_id = store.bundle.runtime.config_override.theme_name.clone();
-    let cur_mode_pref = store
-        .bundle
-        .runtime
-        .config_override
-        .theme_mode_pref
-        .clone();
+    let cur_mode_pref = store.bundle.runtime.config_override.theme_mode_pref.clone();
     let mode_prefs = [
         ("system", tr(lang, "跟随系统", "System")),
         ("light", tr(lang, "浅色 Light", "Light")),
@@ -1121,7 +1114,7 @@ pub fn render_settings(app: &CoreFlowApp, cx: &mut Context<CoreFlowApp>) -> impl
             for tpl in OVERRIDE_HUB_TEMPLATES {
                 let ent = app_ent_tpl.clone();
                 let tid = tpl.id;
-                let ttitle = tpl.title;
+                let ttitle = tpl.localized_title();
                 let tkind = tpl.kind;
                 let tcontent = tpl.content;
                 menu = menu.item(PopupMenuItem::new(ttitle).on_click(move |_, window, cx| {
@@ -1471,10 +1464,7 @@ pub fn render_settings(app: &CoreFlowApp, cx: &mut Context<CoreFlowApp>) -> impl
     }
 
     // 6. Section 5: Daemon, Local `.cfbak` Backup/Restore & WebDAV Encrypted Cloud Sync
-    let is_root_daemon = store
-        .capabilities
-        .as_ref()
-        .is_some_and(|c| c.is_privileged);
+    let is_root_daemon = store.capabilities.as_ref().is_some_and(|c| c.is_privileged);
     let svc_os_name = privileged_service_os_label(lang);
     let (daemon_dot, daemon_title, daemon_sub) = match &store.capabilities {
         Some(caps) => (
@@ -1493,9 +1483,9 @@ pub fn render_settings(app: &CoreFlowApp, cx: &mut Context<CoreFlowApp>) -> impl
                     UiLang::ZhCn => {
                         format!("已由 {svc_os_name} 托管运行，具备 TUN 虚拟网卡与全局进程分流权限")
                     }
-                    UiLang::EnUs => format!(
-                        "Managed by {svc_os_name} with full TUN split-tunneling privileges"
-                    ),
+                    UiLang::EnUs => {
+                        format!("Managed by {svc_os_name} with full TUN split-tunneling privileges")
+                    }
                 }
             } else {
                 match lang {

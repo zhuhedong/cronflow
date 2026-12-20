@@ -3,6 +3,8 @@ name = "coreflow-service"
 version.workspace = true
 edition.workspace = true
 license.workspace = true
+rust-version.workspace = true
+repository.workspace = true
 
 [dependencies]
 coreflow-ir.workspace = true
@@ -32,6 +34,9 @@ libc.workspace = true
 
 [target.'cfg(target_os = "macos")'.dependencies]
 system-configuration.workspace = true
+
+[target.'cfg(windows)'.dependencies]
+windows-service = "0.8.1"
 
 [dev-dependencies]
 tempfile.workspace = true

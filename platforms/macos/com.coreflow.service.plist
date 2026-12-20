@@ -15,6 +15,16 @@
         <key>SuccessfulExit</key>
         <false/>
     </dict>
+    <key>SoftResourceLimits</key>
+    <dict>
+        <key>NumberOfFiles</key>
+        <integer>65536</integer>
+    </dict>
+    <key>HardResourceLimits</key>
+    <dict>
+        <key>NumberOfFiles</key>
+        <integer>65536</integer>
+    </dict>
     <key>StandardOutPath</key>
     <string>/Library/Logs/CoreFlow/service.stdout.log</string>
     <key>StandardErrorPath</key>

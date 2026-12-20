@@ -1,6 +1,8 @@
 use std::collections::HashMap;
 use std::fs;
-use std::path::{Path, PathBuf};
+use std::path::Path;
+#[cfg(any(target_os = "macos", target_os = "linux"))]
+use std::path::PathBuf;
 use std::sync::OnceLock;
 #[cfg(target_os = "macos")]
 use std::time::{Duration, Instant};
@@ -42,11 +44,7 @@ struct ProcBsdInfo {
 #[cfg(target_os = "macos")]
 unsafe extern "C" {
     fn proc_listallpids(buffer: *mut libc::c_void, buffersize: libc::c_int) -> libc::c_int;
-    fn proc_pidpath(
-        pid: libc::c_int,
-        buffer: *mut libc::c_void,
-        buffersize: u32,
-    ) -> libc::c_int;
+    fn proc_pidpath(pid: libc::c_int, buffer: *mut libc::c_void, buffersize: u32) -> libc::c_int;
     fn proc_pidinfo(
         pid: libc::c_int,
         flavor: libc::c_int,
@@ -348,7 +346,10 @@ fn extract_desktop_exec_binary(exec_line: &str) -> Option<String> {
     }
 
     let mut idx = 0;
-    if tokens.first().is_some_and(|t| t == "env" || t == "/usr/bin/env") {
+    if tokens
+        .first()
+        .is_some_and(|t| t == "env" || t == "/usr/bin/env")
+    {
         idx += 1;
         while idx < tokens.len() && tokens[idx].contains('=') && !tokens[idx].starts_with('/') {
             idx += 1;
@@ -539,10 +540,7 @@ pub fn lookup_process_by_local_port(local_port: u16, is_tcp: bool) -> Option<Run
     {
         static PORT_OWNERS: std::sync::LazyLock<crate::stack::PortOwnerCache> =
             std::sync::LazyLock::new(|| {
-                crate::stack::PortOwnerCache::new(
-                    Duration::from_secs(1),
-                    Duration::from_millis(5),
-                )
+                crate::stack::PortOwnerCache::new(Duration::from_secs(1), Duration::from_millis(5))
             });
         let pid = PORT_OWNERS.lookup(local_port, is_tcp, || pcblist_port_owners(is_tcp))?;
         resolve_process_info_by_pid(i32::try_from(pid).ok().filter(|p| *p > 0)?)
@@ -794,14 +792,20 @@ Name=Mozilla Firefox
 Exec=env MOZ_ENABLE_WAYLAND=1 /usr/lib/firefox/firefox %u
 Icon=firefox
 "#;
-        let parsed =
-            parse_xdg_desktop_entry(Path::new("/usr/share/applications/org.mozilla.firefox.desktop"), desktop)
-                .expect("valid desktop entry");
+        let parsed = parse_xdg_desktop_entry(
+            Path::new("/usr/share/applications/org.mozilla.firefox.desktop"),
+            desktop,
+        )
+        .expect("valid desktop entry");
         assert_eq!(parsed.display_name, "Mozilla Firefox");
         assert_eq!(parsed.bundle_id.as_deref(), Some("org.mozilla.firefox"));
         assert_eq!(parsed.executable_path, "/usr/lib/firefox/firefox");
 
-        let hidden = "[Desktop Entry]\nType=Application\nName=Helper\nExec=/bin/true\nNoDisplay=true\n";
-        assert!(parse_xdg_desktop_entry(Path::new("/usr/share/applications/helper.desktop"), hidden).is_none());
+        let hidden =
+            "[Desktop Entry]\nType=Application\nName=Helper\nExec=/bin/true\nNoDisplay=true\n";
+        assert!(
+            parse_xdg_desktop_entry(Path::new("/usr/share/applications/helper.desktop"), hidden)
+                .is_none()
+        );
     }
 }

@@ -133,9 +133,8 @@ pub fn enumerate_active_interfaces() -> Vec<InterfaceAddressSnapshot> {
             let sa_len = usize::MAX;
 
             if family == libc::AF_INET && sa_len >= std::mem::size_of::<libc::sockaddr_in>() {
-                let sin = unsafe {
-                    std::ptr::read_unaligned(ifa.ifa_addr as *const libc::sockaddr_in)
-                };
+                let sin =
+                    unsafe { std::ptr::read_unaligned(ifa.ifa_addr as *const libc::sockaddr_in) };
                 let ip = Ipv4Addr::from(u32::from_be(sin.sin_addr.s_addr));
                 if ip.is_loopback() || ip.is_unspecified() {
                     continue;
@@ -150,9 +149,8 @@ pub fn enumerate_active_interfaces() -> Vec<InterfaceAddressSnapshot> {
             } else if family == libc::AF_INET6
                 && sa_len >= std::mem::size_of::<libc::sockaddr_in6>()
             {
-                let sin6 = unsafe {
-                    std::ptr::read_unaligned(ifa.ifa_addr as *const libc::sockaddr_in6)
-                };
+                let sin6 =
+                    unsafe { std::ptr::read_unaligned(ifa.ifa_addr as *const libc::sockaddr_in6) };
                 let ip = Ipv6Addr::from(sin6.sin6_addr.s6_addr);
                 if ip.is_loopback() || ip.is_unspecified() {
                     continue;

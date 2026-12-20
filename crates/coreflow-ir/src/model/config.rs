@@ -21,9 +21,9 @@ pub enum RoutingMode {
 impl RoutingMode {
     pub fn display_name(self) -> &'static str {
         match self {
-            Self::Rule => "规则模式",
-            Self::Global => "全局代理",
-            Self::Direct => "全局直连",
+            Self::Rule => crate::i18n::tr("规则模式", "Rule"),
+            Self::Global => crate::i18n::tr("全局代理", "Global proxy"),
+            Self::Direct => crate::i18n::tr("全局直连", "Global direct"),
         }
     }
 
@@ -73,17 +73,26 @@ pub enum EngineMode {
     SystemProxy,
     /// Plan B (macOS signed release): NETransparentProxyProvider / NEAppProxyProvider.
     NeAppProxy,
-    /// Plan B (Windows): WinDivert / Wintun per-process routing.
+    /// Windows Wintun userspace per-process routing. The serialized name is historical (no WinDivert
+    /// driver is used) and kept so stored configurations keep loading.
     WinDivert,
 }
 
 impl EngineMode {
     pub fn display_name(self) -> &'static str {
         match self {
-            Self::UtunSplit => "方案 A · TUN 虚拟网卡分流",
-            Self::SystemProxy => "轻量模式 · 系统代理",
-            Self::NeAppProxy => "方案 B · NE 透明代理 (签名版)",
-            Self::WinDivert => "方案 B · Windows 驱动分流",
+            Self::UtunSplit => {
+                crate::i18n::tr("方案 A · TUN 虚拟网卡分流", "TUN virtual interface")
+            }
+            Self::SystemProxy => crate::i18n::tr("轻量模式 · 系统代理", "System proxy"),
+            Self::NeAppProxy => crate::i18n::tr(
+                "方案 B · NE 透明代理 (签名版)",
+                "Network Extension (signed builds)",
+            ),
+            Self::WinDivert => crate::i18n::tr(
+                "方案 B · Windows 驱动分流",
+                "Windows Wintun per-process routing",
+            ),
         }
     }
 }
@@ -107,10 +116,13 @@ impl TunStack {
         }
     }
 
-    pub const fn display_name(self) -> &'static str {
+    pub fn display_name(self) -> &'static str {
         match self {
-            Self::System => "System (内核高性能)",
-            Self::Gvisor => "gVisor (用户态高兼容)",
+            Self::System => crate::i18n::tr("System (内核高性能)", "System (kernel, fastest)"),
+            Self::Gvisor => crate::i18n::tr(
+                "gVisor (用户态高兼容)",
+                "gVisor (userspace, most compatible)",
+            ),
             Self::Mixed => "Mixed (TCP System + UDP gVisor)",
         }
     }
@@ -482,9 +494,18 @@ impl CoreBinary {
             "aarch64-unknown-linux-gnu"
         }
         #[cfg(not(any(
-            all(target_os = "macos", any(target_arch = "aarch64", target_arch = "x86_64")),
-            all(target_os = "windows", any(target_arch = "aarch64", target_arch = "x86_64")),
-            all(target_os = "linux", any(target_arch = "aarch64", target_arch = "x86_64"))
+            all(
+                target_os = "macos",
+                any(target_arch = "aarch64", target_arch = "x86_64")
+            ),
+            all(
+                target_os = "windows",
+                any(target_arch = "aarch64", target_arch = "x86_64")
+            ),
+            all(
+                target_os = "linux",
+                any(target_arch = "aarch64", target_arch = "x86_64")
+            )
         )))]
         {
             std::env::consts::ARCH

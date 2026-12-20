@@ -3,8 +3,8 @@ use std::fs;
 use std::io::Write;
 use std::net::IpAddr;
 use std::path::{Path, PathBuf};
-use std::sync::{Arc, Weak};
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+use std::sync::{Arc, Weak};
 use std::time::{Duration, Instant};
 
 use coreflow_adapter::audit::{
@@ -17,7 +17,7 @@ use coreflow_adapter::compiler::{
 };
 use coreflow_adapter::ip_intel::{RawUnlockStatus, probe_ip_intel, probe_ip_intel_direct};
 use coreflow_adapter::mitm_ca::{
-    HttpCaptureRing, MitmCaptureProxy, ensure_or_generate_mitm_ca,
+    HttpCaptureRing, MitmCaptureProxy, ensure_or_generate_mitm_ca, inspect_existing_mitm_ca,
 };
 use coreflow_adapter::probe::node_supports_tcping;
 use coreflow_adapter::sidecar::write_restricted_config;
@@ -29,15 +29,17 @@ use coreflow_adapter::{
     CompileOptions, SidecarEvent, SidecarManager, SidecarSpec, TelemetryClient, TelemetryUpdate,
     check_compatibility, compile_bundle, probe_http204_via_socks5, probe_tcping_batch,
 };
+#[cfg(target_os = "linux")]
+use coreflow_divert::linux::{
+    LinuxSystemProxyBackend, LinuxTunSplitBackend, detect_linux_primary_ipv6_gateway,
+};
 use coreflow_divert::macos::{
     MacNeAppProxyBackend, NetworkEnvironment, build_bundle_path_map, detect_network_environment,
     list_running_processes, scan_installed_apps,
 };
 #[cfg(target_os = "macos")]
-use coreflow_divert::macos::{MacSystemProxyBackend, MacUtunSplitBackend, detect_primary_ipv6_gateway};
-#[cfg(target_os = "linux")]
-use coreflow_divert::linux::{
-    LinuxSystemProxyBackend, LinuxTunSplitBackend, detect_linux_primary_ipv6_gateway,
+use coreflow_divert::macos::{
+    MacSystemProxyBackend, MacUtunSplitBackend, detect_primary_ipv6_gateway,
 };
 #[cfg(target_os = "windows")]
 use coreflow_divert::windows::{
@@ -62,18 +64,17 @@ use futures::{SinkExt, StreamExt};
 use parking_lot::Mutex;
 use tokio::io::{AsyncRead, AsyncWrite};
 #[cfg(unix)]
-use tokio::net::{UnixListener, UnixStream};
+use tokio::net::UnixListener;
+#[cfg(all(unix, test))]
+use tokio::net::UnixStream;
 use tokio::sync::{Mutex as AsyncMutex, Notify, Semaphore, broadcast, mpsc};
 use tokio_util::codec::{Framed, LengthDelimitedCodec};
 use uuid::Uuid;
 
-use crate::core_manager::{CoreBinaryManager, check_app_update};
+use crate::core_manager::CoreBinaryManager;
+use crate::ipc_auth::{MAX_PREAUTH_FRAME_BYTES, reject_ipc_client};
 #[cfg(unix)]
-use crate::core_manager::is_trusted_binary_path;
-#[cfg(unix)]
-use crate::launchd::AuthorizedClientsManifest;
-#[cfg(target_os = "macos")]
-use crate::launchd::{AUTHORIZED_CLIENTS_PATH, extract_cdhash_from_sec_code};
+use crate::ipc_auth::{collect_unix_peer_identity, verify_unix_peer};
 use crate::macos_events::{HostEventMonitorGuard, HostSystemEvent, spawn_host_event_monitor};
 use crate::network_guard::{NetworkGuard, PrimaryRouteKey, RouteSnapshot};
 use crate::platform::is_privileged_process;
@@ -94,9 +95,6 @@ type PlatformSysProxyBackend = LinuxSystemProxyBackend;
 
 const MAX_IPC_CONNECTIONS: usize = 16;
 const MAX_INFLIGHT_REQUESTS_PER_CONN: usize = 32;
-/// Maximum allowed IPC frame payload before `AuthHello` completes (4 KiB), preventing unauthenticated
-/// memory exhaustion prior to token validation.
-const MAX_PREAUTH_FRAME_BYTES: usize = 4 * 1024;
 /// Global server-wide byte budget across all concurrent in-flight IPC requests (64 MiB).
 const GLOBAL_INFLIGHT_IPC_BYTES: usize = 64 * 1024 * 1024;
 
@@ -328,6 +326,29 @@ impl ServiceRuntime {
         self.state_dir.clone()
     }
 
+    /// Whether the resolved Mihomo binary is a Smart-capable fork (official builds reject
+    /// `type: smart`, so Smart groups then compile to `url-test`).
+    async fn mihomo_smart_supported(&self, kind: CoreKind) -> bool {
+        if kind != CoreKind::Mihomo {
+            return false;
+        }
+        let cores = Arc::clone(&self.cores);
+        tokio::task::spawn_blocking(move || {
+            cores
+                .resolve_binary(kind, None)
+                .map(|path| cores.binary_version(kind, &path))
+                .is_some_and(|version| version.to_ascii_lowercase().contains("smart"))
+        })
+        .await
+        .unwrap_or(false)
+    }
+
+    /// Directories the privileged config policy allows core file paths to point into (`None` when
+    /// the daemon runs unprivileged and the core inherits only the desktop user's rights).
+    fn privileged_policy_roots(&self) -> Option<Vec<PathBuf>> {
+        is_privileged_process().then(|| vec![self.work_dir.clone()])
+    }
+
     /// Returns the primary directory where downloaded `rule-providers` are persisted.
     fn primary_rulesets_dir(&self) -> PathBuf {
         if !is_privileged_process()
@@ -341,6 +362,7 @@ impl ServiceRuntime {
 
     fn spawn_sidecar_event_bridge(self: &Arc<Self>) {
         let mut rx = self.sidecar.subscribe();
+        let mut log_rx = self.sidecar.subscribe_logs();
         let weak_rt: Weak<Self> = Arc::downgrade(self);
         let handle = tokio::spawn(async move {
             let mut log_batch: Vec<LogEntry> = Vec::new();
@@ -349,11 +371,11 @@ impl ServiceRuntime {
             let mut flush_armed = false;
             loop {
                 tokio::select! {
-                    recv_res = rx.recv() => {
-                        let ev = match recv_res {
-                            Ok(ev) => ev,
+                    log_res = log_rx.recv() => {
+                        let entry = match log_res {
+                            Ok(entry) => entry,
                             Err(broadcast::error::RecvError::Lagged(skipped)) => {
-                                tracing::debug!("sidecar event bridge lagged by {skipped} events");
+                                tracing::debug!("sidecar log bridge lagged by {skipped} lines");
                                 continue;
                             }
                             Err(broadcast::error::RecvError::Closed) => break,
@@ -361,25 +383,58 @@ impl ServiceRuntime {
                         let Some(rt) = weak_rt.upgrade() else {
                             break;
                         };
-                        match ev {
-                            SidecarEvent::Log(entry) => {
-                                rt.auditor
-                                    .ingest_log_for_dns_and_failures(&entry.source, &entry.message);
-                                if rt.live_log_watchers.load(Ordering::Relaxed) == 0 {
+                        rt.auditor
+                            .ingest_log_for_dns_and_failures(&entry.source, &entry.message);
+                        if rt.live_log_watchers.load(Ordering::Relaxed) == 0 {
+                            continue;
+                        }
+                        log_batch.push(entry);
+                        if log_batch.len() >= 32 {
+                            let batch = std::mem::take(&mut log_batch);
+                            let _ = rt.events_tx.send(IpcEvent::LogBatch(batch));
+                            flush_armed = false;
+                        } else if !flush_armed {
+                            flush.as_mut().reset(
+                                tokio::time::Instant::now() + Duration::from_millis(100),
+                            );
+                            flush_armed = true;
+                        }
+                    }
+                    recv_res = rx.recv() => {
+                        let Some(rt) = weak_rt.upgrade() else {
+                            break;
+                        };
+                        let ev = match recv_res {
+                            Ok(ev) => ev,
+                            Err(broadcast::error::RecvError::Lagged(skipped)) => {
+                                // Lost lifecycle events must not hide a tripped circuit breaker:
+                                // reconcile against the supervisor's actual state.
+                                tracing::warn!("sidecar lifecycle bridge lagged by {skipped} events; reconciling");
+                                let lost_core = !rt.sidecar.is_supervising()
+                                    && matches!(
+                                        rt.status.lock().state,
+                                        ProxyRunState::Running | ProxyRunState::Reconciling
+                                    );
+                                if !lost_core {
                                     continue;
                                 }
-                                log_batch.push(entry);
-                                if log_batch.len() >= 32 {
-                                    let batch = std::mem::take(&mut log_batch);
-                                    let _ = rt.events_tx.send(IpcEvent::LogBatch(batch));
-                                    flush_armed = false;
-                                } else if !flush_armed {
-                                    flush.as_mut().reset(
-                                        tokio::time::Instant::now() + Duration::from_millis(100),
-                                    );
-                                    flush_armed = true;
+                                SidecarEvent::CircuitBroken {
+                                    reason: coreflow_ir::i18n::tr(
+                                        "代理内核已不再受监管（生命周期事件丢失），已执行断网保护回滚",
+                                        "The proxy core is no longer supervised (lifecycle events were lost); fail-safe rollback executed",
+                                    )
+                                    .to_string(),
+                                    recent_logs: rt
+                                        .sidecar
+                                        .recent_logs(50)
+                                        .iter()
+                                        .map(|l| format!("[{:?}] {}", l.level, l.message))
+                                        .collect(),
                                 }
                             }
+                            Err(broadcast::error::RecvError::Closed) => break,
+                        };
+                        match ev {
                             SidecarEvent::Started { pid, core_kind } => {
                                 // Guard against delayed broadcast events overwriting an intentional Stop!
                                 if rt.sidecar.current_pid() != Some(pid) {
@@ -404,8 +459,10 @@ impl ServiceRuntime {
                             SidecarEvent::Restarting { attempt, backoff_secs, reason } => {
                                 let _ = rt.events_tx.send(IpcEvent::Alert {
                                     severity: DiagnosticSeverity::Warning,
-                                    title: format!("代理内核异常重启中（第 {attempt} 次）"),
-                                    message: format!("{reason}，将在 {backoff_secs} 秒后自动恢复。"),
+                                    title: coreflow_ir::trf!("代理内核异常重启中（第 {attempt} 次）",
+                "Proxy core is restarting after a crash (attempt {attempt})"),
+                                    message: coreflow_ir::trf!("{reason}，将在 {backoff_secs} 秒后自动恢复。",
+                "{reason}; recovering automatically in {backoff_secs} s."),
                                     recent_logs: Vec::new(),
                                 });
                             }
@@ -429,7 +486,7 @@ impl ServiceRuntime {
                                 let _ = rt.events_tx.send(IpcEvent::StateChanged(snap));
                                 let _ = rt.events_tx.send(IpcEvent::Alert {
                                     severity: DiagnosticSeverity::Error,
-                                    title: "内核连续崩溃，已自动触发断网保护".to_string(),
+                                    title: coreflow_ir::i18n::tr("内核连续崩溃，已自动触发断网保护", "The core crashed repeatedly; fail-safe network protection was triggered").to_string(),
                                     message: reason,
                                     recent_logs,
                                 });
@@ -558,7 +615,7 @@ impl ServiceRuntime {
                         let _ = rt.stop_proxy_internal().await;
                         let (reason_msg, logs) = suppressed.unwrap_or_else(|| {
                             (
-                                "休眠期间内核异常退出，唤醒后自动重启失败".to_string(),
+                                coreflow_ir::i18n::tr("休眠期间内核异常退出，唤醒后自动重启失败", "The core exited during sleep and could not be restarted after wake-up").to_string(),
                                 Vec::new(),
                             )
                         });
@@ -571,7 +628,7 @@ impl ServiceRuntime {
                         let _ = rt.events_tx.send(IpcEvent::StateChanged(snap));
                         let _ = rt.events_tx.send(IpcEvent::Alert {
                             severity: DiagnosticSeverity::Error,
-                            title: "唤醒恢复失败，已自动触发断网保护".to_string(),
+                            title: coreflow_ir::i18n::tr("唤醒恢复失败，已自动触发断网保护", "Recovery after wake-up failed; fail-safe network protection was triggered").to_string(),
                             message: reason_msg,
                             recent_logs: logs,
                         });
@@ -656,7 +713,8 @@ impl ServiceRuntime {
 
         if let Some(tun_name) = active_utun {
             let guard_routes = Arc::clone(&self.guard);
-            let snaps: Vec<RouteSnapshot> = installed.into_iter().map(RouteSnapshot::from).collect();
+            let snaps: Vec<RouteSnapshot> =
+                installed.into_iter().map(RouteSnapshot::from).collect();
             let _ = tokio::task::spawn_blocking(move || {
                 let _ = guard_routes.update_snapshot_routes(Some(tun_name), snaps);
             })
@@ -678,8 +736,8 @@ impl ServiceRuntime {
                 );
                 let _ = self.events_tx.send(IpcEvent::Alert {
                     severity: DiagnosticSeverity::Warning,
-                    title: "系统代理已被其他程序修改".to_string(),
-                    message: "CoreFlow 已自动恢复系统代理设置，避免流量绕过代理。".to_string(),
+                    title: coreflow_ir::i18n::tr("系统代理已被其他程序修改", "The system proxy was changed by another program").to_string(),
+                    message: coreflow_ir::i18n::tr("CoreFlow 已自动恢复系统代理设置，避免流量绕过代理。", "CoreFlow restored the system proxy settings so traffic does not bypass the proxy.").to_string(),
                     recent_logs: Vec::new(),
                 });
             }
@@ -740,9 +798,9 @@ impl ServiceRuntime {
     async fn cached_network_environment(&self) -> NetworkEnvironment {
         let hit = {
             let guard = self.env_cache.lock();
-            guard.as_ref().and_then(|(ts, env)| {
-                (ts.elapsed() < Duration::from_secs(15)).then(|| env.clone())
-            })
+            guard
+                .as_ref()
+                .and_then(|(ts, env)| (ts.elapsed() < Duration::from_secs(15)).then(|| env.clone()))
         };
         if let Some(env) = hit {
             return env;
@@ -866,7 +924,7 @@ impl ServiceRuntime {
         let is_privileged = is_privileged_process();
         let effective_override = if is_privileged {
             if core_binary_override.is_some() {
-                tracing::warn!("系统提权模式下已忽略客户端传入的 core_binary_path");
+                tracing::warn!("Privileged mode: ignoring the client-supplied core_binary_path");
             }
             None
         } else {
@@ -904,16 +962,31 @@ impl ServiceRuntime {
             cores.resolve_binary(core_kind, ov_clone.as_deref())
         })
         .await
-        .map_err(|e| anyhow::anyhow!("解析内核路径任务失败: {e}"))?
-        .ok_or_else(|| anyhow::anyhow!("未找到 {} 内核二进制文件", core_kind.display_name()))?;
+        .map_err(|e| {
+            anyhow::anyhow!(coreflow_ir::trf!(
+                "解析内核路径任务失败: {e}",
+                "Resolving the core path failed: {e}"
+            ))
+        })?
+        .ok_or_else(|| {
+            anyhow::anyhow!(coreflow_ir::trf!(
+                "未找到 {} 内核二进制文件",
+                "{} core binary not found",
+                core_kind.display_name()
+            ))
+        })?;
 
         let cores_for_hash = Arc::clone(&self.cores);
         let bin_for_hash = binary_path.clone();
-        let bin_sha256 = tokio::task::spawn_blocking(move || {
-            cores_for_hash.cached_sha256(&bin_for_hash)
-        })
-        .await
-        .map_err(|e| anyhow::anyhow!("校验内核摘要任务失败: {e}"))??;
+        let bin_sha256 =
+            tokio::task::spawn_blocking(move || cores_for_hash.cached_sha256(&bin_for_hash))
+                .await
+                .map_err(|e| {
+                    anyhow::anyhow!(coreflow_ir::trf!(
+                        "校验内核摘要任务失败: {e}",
+                        "Verifying the core digest failed: {e}"
+                    ))
+                })??;
 
         let ((primary_iface, primary_gw), primary_gw_v6) = tokio::task::spawn_blocking(|| {
             (
@@ -938,6 +1011,8 @@ impl ServiceRuntime {
             resolved_bundle_paths,
             local_ruleset_paths,
             allow_remote_sub_js: false,
+            privileged_path_roots: self.privileged_policy_roots(),
+            mihomo_smart_supported: self.mihomo_smart_supported(core_kind).await,
         };
         let bundle_for_compile = bundle.clone();
         let opts_for_compile = compile_opts.clone();
@@ -945,7 +1020,12 @@ impl ServiceRuntime {
             compile_bundle(&bundle_for_compile, core_kind, &opts_for_compile)
         })
         .await
-        .map_err(|e| anyhow::anyhow!("编译配置任务失败: {e}"))??;
+        .map_err(|e| {
+            anyhow::anyhow!(coreflow_ir::trf!(
+                "编译配置任务失败: {e}",
+                "Compiling the configuration failed: {e}"
+            ))
+        })??;
 
         let tag_labels = build_tag_label_map(&bundle);
         if let Some(tc) = self.telemetry_client.lock().as_ref() {
@@ -1229,7 +1309,8 @@ impl ServiceRuntime {
                     .lock()
                     .as_ref()
                     .map(|(b, _)| b.clone())
-                    .ok_or_else(|| anyhow::anyhow!("守护服务尚未缓存运行配置，请附带完整配置重试"))?;
+                    .ok_or_else(|| anyhow::anyhow!(coreflow_ir::trf!("守护服务尚未缓存运行配置，请附带完整配置重试",
+"The service has no cached configuration yet; retry with the full configuration")))?;
                 if let Some(g) = cached.proxy_groups.iter_mut().find(|g| g.id == group_id) {
                     g.selected = Some(target.clone());
                 }
@@ -1273,9 +1354,10 @@ impl ServiceRuntime {
                     *self.running_singbox_config.lock() = Some(cfg);
                 }
             }
-            let (primary_iface, _) = tokio::task::spawn_blocking(NetworkGuard::detect_primary_route)
-                .await
-                .unwrap_or((None, None));
+            let (primary_iface, _) =
+                tokio::task::spawn_blocking(NetworkGuard::detect_primary_route)
+                    .await
+                    .unwrap_or((None, None));
             let resolved_bundle_paths = self.cached_bundle_paths().await;
             let local_ruleset_paths = self.discover_local_rulesets();
             let secret = self.active_secret.lock().clone();
@@ -1294,6 +1376,8 @@ impl ServiceRuntime {
                 resolved_bundle_paths,
                 local_ruleset_paths,
                 allow_remote_sub_js: false,
+                privileged_path_roots: self.privileged_policy_roots(),
+                mihomo_smart_supported: self.mihomo_smart_supported(core_kind).await,
             };
             let work_dir = self.work_dir.clone();
             let bundle_for_persist = bundle.clone();
@@ -1312,7 +1396,11 @@ impl ServiceRuntime {
             return Ok(self.current_status());
         }
 
-        let prev_override = self.last_bundle.lock().as_ref().and_then(|(_, b)| b.clone());
+        let prev_override = self
+            .last_bundle
+            .lock()
+            .as_ref()
+            .and_then(|(_, b)| b.clone());
         self.reload_proxy_unlocked(bundle, prev_override).await
     }
 
@@ -1338,14 +1426,15 @@ impl ServiceRuntime {
             && tun_enabled
             && !is_privileged
         {
-            anyhow::bail!(
-                "透明虚拟网卡 (TUN) 模式需要系统提权守护服务权限。请先切换为「轻量模式 · 系统代理」立即使用，或在设置中点击「一键授权启用守护服务」。"
-            );
+            anyhow::bail!(coreflow_ir::trf!(
+                "透明虚拟网卡 (TUN) 模式需要系统提权守护服务权限。请先切换为「轻量模式 · 系统代理」立即使用，或在设置中点击「一键授权启用守护服务」。",
+                "TUN mode needs the privileged system service. Switch to System Proxy mode to continue now, or run the one-click service authorization in Settings."
+            ));
         }
 
         let effective_override = if is_privileged {
             if core_binary_override.is_some() {
-                tracing::warn!("系统提权模式下已忽略客户端传入的 core_binary_path");
+                tracing::warn!("Privileged mode: ignoring the client-supplied core_binary_path");
             }
             None
         } else {
@@ -1371,21 +1460,27 @@ impl ServiceRuntime {
             cores.resolve_binary(core_kind, ov_clone.as_deref())
         })
         .await
-        .map_err(|e| anyhow::anyhow!("解析内核路径任务失败: {e}"))?
+        .map_err(|e| anyhow::anyhow!(coreflow_ir::trf!("解析内核路径任务失败: {e}",
+"Resolving the core path failed: {e}")))?
         .ok_or_else(|| {
             anyhow::anyhow!(
-                "未找到 {} 内核二进制文件，请在「内核与设置」页面下载或安装后重试",
+                coreflow_ir::trf!("未找到 {} 内核二进制文件，请在「内核与设置」页面下载或安装后重试",
+"{} core binary not found; download or install it on the Cores & Settings page and retry",
                 core_kind.display_name()
-            )
+            ))
         })?;
 
         let cores_for_hash = Arc::clone(&self.cores);
         let bin_for_hash = binary_path.clone();
-        let bin_sha256 = tokio::task::spawn_blocking(move || {
-            cores_for_hash.cached_sha256(&bin_for_hash)
-        })
-        .await
-        .map_err(|e| anyhow::anyhow!("校验内核摘要任务失败: {e}"))??;
+        let bin_sha256 =
+            tokio::task::spawn_blocking(move || cores_for_hash.cached_sha256(&bin_for_hash))
+                .await
+                .map_err(|e| {
+                    anyhow::anyhow!(coreflow_ir::trf!(
+                        "校验内核摘要任务失败: {e}",
+                        "Verifying the core digest failed: {e}"
+                    ))
+                })??;
 
         let ((primary_iface, primary_gw), primary_gw_v6) = tokio::task::spawn_blocking(|| {
             (
@@ -1412,6 +1507,8 @@ impl ServiceRuntime {
             resolved_bundle_paths,
             local_ruleset_paths,
             allow_remote_sub_js: false,
+            privileged_path_roots: self.privileged_policy_roots(),
+            mihomo_smart_supported: self.mihomo_smart_supported(core_kind).await,
         };
 
         let bundle_for_compile = bundle.clone();
@@ -1419,7 +1516,12 @@ impl ServiceRuntime {
             compile_bundle(&bundle_for_compile, core_kind, &compile_opts)
         })
         .await
-        .map_err(|e| anyhow::anyhow!("编译内核配置任务失败: {e}"))??;
+        .map_err(|e| {
+            anyhow::anyhow!(coreflow_ir::trf!(
+                "编译内核配置任务失败: {e}",
+                "Compiling the core configuration failed: {e}"
+            ))
+        })??;
 
         // Write atomically with 0o600 + O_NOFOLLOW before verified preflight validation
         let staging_path = self.work_dir.join(format!(
@@ -1452,11 +1554,21 @@ impl ServiceRuntime {
             || (matches!(engine_mode, EngineMode::UtunSplit | EngineMode::WinDivert)
                 && bundle.runtime.system_proxy_enabled);
 
+        // Fail-safe invariant: never touch routes, DNS or system proxy without a durable snapshot to
+        // roll back to after a crash.
         let guard_for_snap = Arc::clone(&self.guard);
-        let _ = tokio::task::spawn_blocking(move || {
+        let snapshot_res = tokio::task::spawn_blocking(move || {
             guard_for_snap.capture_snapshot_with_scope(None, will_touch_dns, will_touch_proxy)
         })
-        .await;
+        .await
+        .map_err(|e| anyhow::anyhow!("snapshot task failed: {e}"))
+        .and_then(|res| res);
+        if let Err(err) = snapshot_res {
+            return Err(anyhow::anyhow!(coreflow_ir::trf!(
+                "写入宿主网络安全快照失败，已中止启动以免无法回滚网络设置: {err}",
+                "Failed to write the host network safety snapshot; start aborted so network settings can always be rolled back: {err}"
+            )));
+        }
 
         let spec = SidecarSpec {
             core_kind,
@@ -1576,6 +1688,15 @@ impl ServiceRuntime {
                         let _ = guard_routes.update_snapshot_routes(Some(tun_label), Vec::new());
                     })
                     .await;
+                    // sing-box excludes private ranges from its TUN routes and macOS prefers the
+                    // connected route to a LAN resolver anyway: steer system DNS into the TUN.
+                    #[cfg(target_os = "macos")]
+                    if core_kind == CoreKind::SingBox {
+                        let _ = tokio::task::spawn_blocking(
+                            coreflow_divert::macos::point_network_services_dns_at_tun_sentinel,
+                        )
+                        .await;
+                    }
                 }
                 if backend_err.is_none() && bundle.runtime.system_proxy_enabled {
                     let sys_plan = InterceptionPlan {
@@ -1587,7 +1708,9 @@ impl ServiceRuntime {
                         ..Default::default()
                     };
                     if let Err(err) = self.sys_proxy_backend.start(sys_plan).await {
-                        tracing::warn!("TUN 模式下附带启用系统代理失败: {err}");
+                        tracing::warn!(
+                            "Enabling the system proxy alongside TUN mode failed: {err}"
+                        );
                     } else {
                         sys_proxy_active = true;
                     }
@@ -1671,7 +1794,9 @@ impl ServiceRuntime {
             *self.telemetry_stream_task.lock() = Some(stream_handle);
             tokio::spawn(async move {
                 while let Some(update) = rx.recv().await {
-                    let Some(rt) = weak_rt.upgrade() else { break; };
+                    let Some(rt) = weak_rt.upgrade() else {
+                        break;
+                    };
                     match update {
                         TelemetryUpdate::Traffic(tick) => {
                             if rt.live_traffic_watchers.load(Ordering::Relaxed) > 0 {
@@ -1754,13 +1879,16 @@ impl ServiceRuntime {
         Ok(snap)
     }
 
-    async fn build_mitm_ca_info(&self, regenerate: bool) -> Result<MitmCaInfo, String> {
+    /// Builds capture status. Key material is only generated when `generate` is `Some` (an
+    /// explicit user request); status queries never create a root CA.
+    async fn build_mitm_ca_info(&self, generate: Option<bool>) -> Result<MitmCaInfo, String> {
         let mitm_parent = self.mitm_parent_dir();
-        let ca = tokio::task::spawn_blocking(move || {
-            ensure_or_generate_mitm_ca(&mitm_parent, regenerate)
+        let ca = tokio::task::spawn_blocking(move || match generate {
+            Some(regenerate) => ensure_or_generate_mitm_ca(&mitm_parent, regenerate).map(Some),
+            None => Ok(inspect_existing_mitm_ca(&mitm_parent)),
         })
         .await
-        .map_err(|e| format!("生成 MITM CA 任务失败: {e}"))??;
+        .map_err(|e| format!("MITM CA task failed: {e}"))??;
 
         let capture_enabled = self.mitm_proxy.lock().await.is_some();
         let captured_requests: Vec<CapturedHttpEntry> = self
@@ -1798,6 +1926,7 @@ impl ServiceRuntime {
             })
             .collect();
 
+        let ca = ca.unwrap_or_default();
         Ok(MitmCaInfo {
             cert_pem_path: ca.cert_pem_path.to_string_lossy().into_owned(),
             cert_fingerprint: ca.cert_fingerprint_sha256,
@@ -1827,19 +1956,20 @@ impl ServiceRuntime {
 
         if enabled {
             if !is_running || mixed_port == 0 {
-                return Err("请先启动代理后再开启 HTTP 抓包监听".to_string());
+                return Err(coreflow_ir::i18n::tr(
+                    "请先启动代理后再开启 HTTP 抓包监听",
+                    "Start the proxy before enabling HTTP capture",
+                )
+                .to_string());
             }
             let capture_port = {
                 let mut guard = self.mitm_proxy.lock().await;
                 if let Some(existing) = guard.as_ref() {
                     existing.listen_addr().port()
                 } else {
-                    let proxy = MitmCaptureProxy::start(
-                        0,
-                        raw_http_port,
-                        Arc::clone(&self.http_capture),
-                    )
-                    .await?;
+                    let proxy =
+                        MitmCaptureProxy::start(0, raw_http_port, Arc::clone(&self.http_capture))
+                            .await?;
                     let p = proxy.listen_addr().port();
                     *guard = Some(proxy);
                     p
@@ -1892,21 +2022,38 @@ impl ServiceRuntime {
             }
         }
 
-        self.build_mitm_ca_info(false).await
+        self.build_mitm_ca_info(None).await
     }
 
     pub async fn handle_request(&self, req: IpcRequest) -> IpcResult {
+        // Network fetches and parsing of remote content need no privileges: a root / LocalSystem
+        // daemon leaves them to the desktop client process to keep its own attack surface small.
+        if req.runs_in_client_process() && is_privileged_process() {
+            return IpcResult::Err {
+                code: "HANDLED_BY_CLIENT".to_string(),
+                message: coreflow_ir::i18n::tr(
+                    "系统提权守护服务不执行订阅拉取、WebDAV、出口检测、更新检查与任意目标测速，这些操作由桌面客户端直接完成",
+                    "The privileged service does not run subscription fetches, WebDAV, exit-IP checks, update checks or arbitrary-target probes; the desktop client performs them itself",
+                )
+                .to_string(),
+            };
+        }
         match req {
             IpcRequest::AuthHello {
                 protocol_version,
                 dev_token,
+                ui_language,
                 ..
             } => {
+                if let Some(code) = ui_language.as_deref() {
+                    coreflow_ir::i18n::set_message_lang_code(code);
+                }
                 if protocol_version != IPC_PROTOCOL_VERSION {
                     return IpcResult::Err {
                         code: "PROTOCOL_MISMATCH".to_string(),
-                        message: format!(
-                            "IPC 协议版本不兼容 (client={protocol_version}, server={IPC_PROTOCOL_VERSION})"
+                        message: coreflow_ir::trf!(
+                            "守护服务 IPC 协议版本 ({IPC_PROTOCOL_VERSION}) 与客户端 ({protocol_version}) 不兼容，请重新执行一键授权以升级守护服务",
+                            "The service IPC protocol ({IPC_PROTOCOL_VERSION}) is incompatible with this client ({protocol_version}); re-run the one-click authorization to upgrade the service"
                         ),
                     };
                 }
@@ -1915,11 +2062,21 @@ impl ServiceRuntime {
                 {
                     return IpcResult::Err {
                         code: "UNAUTHORIZED".to_string(),
-                        message: "IPC 鉴权令牌无效".to_string(),
+                        message: coreflow_ir::i18n::tr(
+                            "IPC 鉴权令牌无效",
+                            "Invalid IPC authentication token",
+                        )
+                        .to_string(),
                     };
                 }
                 IpcResult::Ok {
                     data: IpcResponseData::Hello(self.capabilities()),
+                }
+            }
+            IpcRequest::SetMessageLanguage { code } => {
+                coreflow_ir::i18n::set_message_lang_code(&code);
+                IpcResult::Ok {
+                    data: IpcResponseData::Ack,
                 }
             }
             IpcRequest::ProxyStart {
@@ -1976,7 +2133,7 @@ impl ServiceRuntime {
                     return IpcResult::Err {
                         code: "PRIVILEGED_DAEMON_PROTECTED".to_string(),
                         message:
-                            "系统级守护进程由系统服务管理器托管，不随图形界面退出而关闭".to_string(),
+                            coreflow_ir::i18n::tr("系统级守护进程由系统服务管理器托管，不随图形界面退出而关闭", "The system service is managed by the OS service manager and does not exit with the GUI").to_string(),
                     };
                 }
                 let _ = self.stop_proxy_internal().await;
@@ -2012,28 +2169,14 @@ impl ServiceRuntime {
                     None => self.last_bundle.lock().as_ref().map(|(b, _)| b.clone()),
                 };
                 let Some(bundle) = effective_bundle else {
-                    let now = chrono::Utc::now();
-                    let msg = "守护服务尚未缓存运行配置，请先启动代理或附带完整配置重试".to_string();
+                    let _now = chrono::Utc::now();
+                    let msg = coreflow_ir::i18n::tr("守护服务尚未缓存运行配置，请先启动代理或附带完整配置重试", "The service has no cached configuration yet; start the proxy first or retry with the full configuration").to_string();
                     let mut results = Vec::with_capacity(node_ids.len() + chain_ids.len());
                     for nid in node_ids {
-                        results.push(ProbeResult {
-                            node_id: Some(nid),
-                            chain_id: None,
-                            tcping_ms: None,
-                            http204_ms: None,
-                            error: Some(msg.clone()),
-                            checked_at: now,
-                        });
+                        results.push(ProbeResult::failure(Some(nid), None, msg.clone()));
                     }
                     for cid in chain_ids {
-                        results.push(ProbeResult {
-                            node_id: None,
-                            chain_id: Some(cid),
-                            tcping_ms: None,
-                            http204_ms: None,
-                            error: Some(msg.clone()),
-                            checked_at: now,
-                        });
+                        results.push(ProbeResult::failure(None, Some(cid), msg.clone()));
                     }
                     return IpcResult::Ok {
                         data: IpcResponseData::ProbeResults(results),
@@ -2084,81 +2227,28 @@ impl ServiceRuntime {
                             && matches!(active_core, Some(CoreKind::SingBox | CoreKind::Mihomo))
                             && let Some(client) = tc
                         {
-                            return match client.probe_proxy_delay(&tag, &test_url, 5000).await {
-                                Ok(ms) => ProbeResult {
-                                    node_id: Some(node_id),
-                                    chain_id: None,
-                                    tcping_ms: None,
-                                    http204_ms: Some(ms),
-                                    error: None,
-                                    checked_at: chrono::Utc::now(),
-                                },
-                                Err(e) => ProbeResult {
-                                    node_id: Some(node_id),
-                                    chain_id: None,
-                                    tcping_ms: None,
-                                    http204_ms: None,
-                                    error: Some(e.to_string()),
-                                    checked_at: chrono::Utc::now(),
-                                },
-                            };
+                            return ProbeResult::http204(Some(node_id), None, (client.probe_proxy_delay(&tag, &test_url, 5000).await).map_err(|e| e.to_string()));
                         }
 
                         if is_running && let Some(socks_url) = dyn_socks {
-                            return match probe_http204_via_socks5(
+                            return ProbeResult::http204(Some(node_id), None, probe_http204_via_socks5(
                                 &socks_url,
                                 &test_url,
                                 Duration::from_secs(5),
                             )
-                            .await
-                            {
-                                Ok(ms) => ProbeResult {
-                                    node_id: Some(node_id),
-                                    chain_id: None,
-                                    tcping_ms: None,
-                                    http204_ms: Some(ms),
-                                    error: None,
-                                    checked_at: chrono::Utc::now(),
-                                },
-                                Err(e) => ProbeResult {
-                                    node_id: Some(node_id),
-                                    chain_id: None,
-                                    tcping_ms: None,
-                                    http204_ms: None,
-                                    error: Some(e),
-                                    checked_at: chrono::Utc::now(),
-                                },
-                            };
+                            .await);
                         }
 
                         // Strictly NEVER probe mixed_port for a non-default target! Only allow mixed_port
                         // when this exact node is the active default outbound.
                         if is_active_default {
                             let mixed_url = format!("socks5h://127.0.0.1:{mixed_port}");
-                            return match probe_http204_via_socks5(
+                            return ProbeResult::http204(Some(node_id), None, probe_http204_via_socks5(
                                 &mixed_url,
                                 &test_url,
                                 Duration::from_secs(5),
                             )
-                            .await
-                            {
-                                Ok(ms) => ProbeResult {
-                                    node_id: Some(node_id),
-                                    chain_id: None,
-                                    tcping_ms: None,
-                                    http204_ms: Some(ms),
-                                    error: None,
-                                    checked_at: chrono::Utc::now(),
-                                },
-                                Err(e) => ProbeResult {
-                                    node_id: Some(node_id),
-                                    chain_id: None,
-                                    tcping_ms: None,
-                                    http204_ms: None,
-                                    error: Some(e),
-                                    checked_at: chrono::Utc::now(),
-                                },
-                            };
+                            .await);
                         }
 
                         // Honest offline / unmapped Xray fallback: TCPing if supported, never fake mixed_port!
@@ -2172,34 +2262,11 @@ impl ServiceRuntime {
                                 .await
                                 .into_iter()
                                 .next()
-                                .unwrap_or_else(|| ProbeResult {
-                                    node_id: Some(node_id),
-                                    chain_id: None,
-                                    tcping_ms: None,
-                                    http204_ms: None,
-                                    error: Some("TCPing 探测失败".to_string()),
-                                    checked_at: chrono::Utc::now(),
-                                })
+                                .unwrap_or_else(|| ProbeResult::failure(Some(node_id), None, coreflow_ir::i18n::tr("TCPing 探测失败", "TCPing failed")))
                             }
-                            Some(_) => ProbeResult {
-                                node_id: Some(node_id),
-                                chain_id: None,
-                                tcping_ms: None,
-                                http204_ms: None,
-                                error: Some(
-                                    "纯 UDP/QUIC 协议不支持 TCP 握手测速，请启动 sing-box 或 Mihomo 后执行真连接 HTTP-204 测速"
-                                        .to_string(),
-                                ),
-                                checked_at: chrono::Utc::now(),
-                            },
-                            None => ProbeResult {
-                                node_id: Some(node_id),
-                                chain_id: None,
-                                tcping_ms: None,
-                                http204_ms: None,
-                                error: Some("未找到对应节点配置".to_string()),
-                                checked_at: chrono::Utc::now(),
-                            },
+                            Some(_) => ProbeResult::failure(Some(node_id), None, coreflow_ir::i18n::tr("纯 UDP/QUIC 协议不支持 TCP 握手测速，请启动 sing-box 或 Mihomo 后执行真连接 HTTP-204 测速", "UDP/QUIC-only protocols cannot be tested with a TCP handshake; start sing-box or Mihomo and run a real HTTP-204 test")
+                                        .to_string(),),
+                            None => ProbeResult::failure(Some(node_id), None, coreflow_ir::i18n::tr("未找到对应节点配置", "Node configuration not found")),
                         }
                     }
                 });
@@ -2222,24 +2289,10 @@ impl ServiceRuntime {
                     async move {
                         let _permit = sem.acquire_owned().await.ok();
                         let Some(chain) = chain_opt else {
-                            return ProbeResult {
-                                node_id: None,
-                                chain_id: Some(chain_id),
-                                tcping_ms: None,
-                                http204_ms: None,
-                                error: Some("未找到对应链式代理配置".to_string()),
-                                checked_at: chrono::Utc::now(),
-                            };
+                            return ProbeResult::failure(None, Some(chain_id), coreflow_ir::i18n::tr("未找到对应链式代理配置", "Proxy chain configuration not found"));
                         };
                         if chain.hops.is_empty() {
-                            return ProbeResult {
-                                node_id: None,
-                                chain_id: Some(chain_id),
-                                tcping_ms: None,
-                                http204_ms: None,
-                                error: Some("链式代理跳数为空".to_string()),
-                                checked_at: chrono::Utc::now(),
-                            };
+                            return ProbeResult::failure(None, Some(chain_id), coreflow_ir::i18n::tr("链式代理跳数为空", "The proxy chain has no hops"));
                         }
                         let exit_tag = chain_hop_tag(chain_id, chain.hops.len() - 1);
 
@@ -2247,79 +2300,26 @@ impl ServiceRuntime {
                             && matches!(active_core, Some(CoreKind::SingBox | CoreKind::Mihomo))
                             && let Some(client) = tc
                         {
-                            return match client.probe_proxy_delay(&exit_tag, &test_url, 6000).await {
-                                Ok(ms) => ProbeResult {
-                                    node_id: None,
-                                    chain_id: Some(chain_id),
-                                    tcping_ms: None,
-                                    http204_ms: Some(ms),
-                                    error: None,
-                                    checked_at: chrono::Utc::now(),
-                                },
-                                Err(e) => ProbeResult {
-                                    node_id: None,
-                                    chain_id: Some(chain_id),
-                                    tcping_ms: None,
-                                    http204_ms: None,
-                                    error: Some(e.to_string()),
-                                    checked_at: chrono::Utc::now(),
-                                },
-                            };
+                            return ProbeResult::http204(None, Some(chain_id), (client.probe_proxy_delay(&exit_tag, &test_url, 6000).await).map_err(|e| e.to_string()));
                         }
 
                         if is_running && let Some(socks_url) = dyn_socks {
-                            return match probe_http204_via_socks5(
+                            return ProbeResult::http204(None, Some(chain_id), probe_http204_via_socks5(
                                 &socks_url,
                                 &test_url,
                                 Duration::from_secs(6),
                             )
-                            .await
-                            {
-                                Ok(ms) => ProbeResult {
-                                    node_id: None,
-                                    chain_id: Some(chain_id),
-                                    tcping_ms: None,
-                                    http204_ms: Some(ms),
-                                    error: None,
-                                    checked_at: chrono::Utc::now(),
-                                },
-                                Err(e) => ProbeResult {
-                                    node_id: None,
-                                    chain_id: Some(chain_id),
-                                    tcping_ms: None,
-                                    http204_ms: None,
-                                    error: Some(e),
-                                    checked_at: chrono::Utc::now(),
-                                },
-                            };
+                            .await);
                         }
 
                         if is_active_default {
                             let mixed_url = format!("socks5h://127.0.0.1:{mixed_port}");
-                            return match probe_http204_via_socks5(
+                            return ProbeResult::http204(None, Some(chain_id), probe_http204_via_socks5(
                                 &mixed_url,
                                 &test_url,
                                 Duration::from_secs(6),
                             )
-                            .await
-                            {
-                                Ok(ms) => ProbeResult {
-                                    node_id: None,
-                                    chain_id: Some(chain_id),
-                                    tcping_ms: None,
-                                    http204_ms: Some(ms),
-                                    error: None,
-                                    checked_at: chrono::Utc::now(),
-                                },
-                                Err(e) => ProbeResult {
-                                    node_id: None,
-                                    chain_id: Some(chain_id),
-                                    tcping_ms: None,
-                                    http204_ms: None,
-                                    error: Some(e),
-                                    checked_at: chrono::Utc::now(),
-                                },
-                            };
+                            .await);
                         }
 
                         match entry_node {
@@ -2341,26 +2341,10 @@ impl ServiceRuntime {
                                         error: pr.error,
                                         checked_at: pr.checked_at,
                                     },
-                                    None => ProbeResult {
-                                        node_id: None,
-                                        chain_id: Some(chain_id),
-                                        tcping_ms: None,
-                                        http204_ms: None,
-                                        error: Some("入口节点 TCPing 测速失败".to_string()),
-                                        checked_at: chrono::Utc::now(),
-                                    },
+                                    None => ProbeResult::failure(None, Some(chain_id), coreflow_ir::i18n::tr("入口节点 TCPing 测速失败", "TCPing to the entry hop failed")),
                                 }
                             }
-                            _ => ProbeResult {
-                                node_id: None,
-                                chain_id: Some(chain_id),
-                                tcping_ms: None,
-                                http204_ms: None,
-                                error: Some(
-                                    "请先启动代理后再对链式拓扑执行端到端 HTTP-204 测速".to_string(),
-                                ),
-                                checked_at: chrono::Utc::now(),
-                            },
+                            _ => ProbeResult::failure(None, Some(chain_id), coreflow_ir::i18n::tr("请先启动代理后再对链式拓扑执行端到端 HTTP-204 测速", "Start the proxy before running an end-to-end HTTP-204 test on a chain").to_string(),),
                         }
                     }
                 });
@@ -2391,7 +2375,8 @@ impl ServiceRuntime {
                 let path_buf = PathBuf::from(&binary_path);
                 let verify_res = tokio::task::spawn_blocking(move || {
                     if !cores.is_within_managed_dirs(&path_buf) {
-                        anyhow::bail!("安全拒绝：仅允许校验受管内核目录内的二进制文件");
+                        anyhow::bail!(coreflow_ir::trf!("安全拒绝：仅允许校验受管内核目录内的二进制文件",
+"Refused: only binaries inside the managed cores directory can be verified"));
                     }
                     CoreBinaryManager::compute_sha256(&path_buf)
                 })
@@ -2411,7 +2396,10 @@ impl ServiceRuntime {
                     },
                     Err(err) => IpcResult::Err {
                         code: "CORE_VERIFY_FAILED".to_string(),
-                        message: format!("内核校验任务失败: {err}"),
+                        message: coreflow_ir::trf!(
+                            "内核校验任务失败: {err}",
+                            "Core verification failed: {err}"
+                        ),
                     },
                 }
             }
@@ -2573,11 +2561,7 @@ impl ServiceRuntime {
                 match fetch_remote_subscription(&url, &user_agent, proxy_port).await {
                     Ok(raw) => match import_mode {
                         SubscriptionImportMode::FullTopology => {
-                            match parse_subscription_full(
-                                &raw.body,
-                                &group_name,
-                                Some(&pipeline),
-                            ) {
+                            match parse_subscription_full(&raw.body, &group_name, Some(&pipeline)) {
                                 Ok(parsed) => IpcResult::Ok {
                                     data: IpcResponseData::FetchedSubscription(
                                         FetchedSubscription {
@@ -2586,6 +2570,7 @@ impl ServiceRuntime {
                                             traffic_rules: parsed.traffic_rules,
                                             rule_providers: parsed.rule_providers,
                                             default_target: parsed.default_target,
+                                            chains: parsed.chains,
                                             upload_bytes: raw.upload_bytes,
                                             download_bytes: raw.download_bytes,
                                             total_bytes: raw.total_bytes,
@@ -2644,7 +2629,11 @@ impl ServiceRuntime {
                     if body.trim().is_empty() {
                         return IpcResult::Err {
                             code: "WEBDAV_EMPTY_PAYLOAD".to_string(),
-                            message: "待上传的加密备份内容为空".to_string(),
+                            message: coreflow_ir::i18n::tr(
+                                "待上传的加密备份内容为空",
+                                "The encrypted backup to upload is empty",
+                            )
+                            .to_string(),
                         };
                     }
                     match webdav_upload(
@@ -2659,7 +2648,10 @@ impl ServiceRuntime {
                         Ok(target_url) => IpcResult::Ok {
                             data: IpcResponseData::WebDavSyncResult(WebDavSyncResult {
                                 payload_json: None,
-                                message: format!("已上传加密备份至 {target_url}"),
+                                message: coreflow_ir::trf!(
+                                    "已上传加密备份至 {target_url}",
+                                    "Uploaded the encrypted backup to {target_url}"
+                                ),
                             }),
                         },
                         Err(err) => IpcResult::Err {
@@ -2683,12 +2675,18 @@ impl ServiceRuntime {
                                 Ok(text) => IpcResult::Ok {
                                     data: IpcResponseData::WebDavSyncResult(WebDavSyncResult {
                                         payload_json: Some(text),
-                                        message: format!("已从云端拉取备份 ({len} 字节)"),
+                                        message: coreflow_ir::trf!(
+                                            "已从云端拉取备份 ({len} 字节)",
+                                            "Downloaded the cloud backup ({len} bytes)"
+                                        ),
                                     }),
                                 },
                                 Err(err) => IpcResult::Err {
                                     code: "WEBDAV_DECODE_FAILED".to_string(),
-                                    message: format!("远端备份内容不是有效 UTF-8 JSON: {err}"),
+                                    message: coreflow_ir::trf!(
+                                        "远端备份内容不是有效 UTF-8 JSON: {err}",
+                                        "The remote backup is not valid UTF-8 JSON: {err}"
+                                    ),
                                 },
                             }
                         }
@@ -2723,6 +2721,8 @@ impl ServiceRuntime {
                     resolved_bundle_paths,
                     local_ruleset_paths,
                     allow_remote_sub_js: false,
+                    privileged_path_roots: self.privileged_policy_roots(),
+                    mihomo_smart_supported: self.mihomo_smart_supported(target_core).await,
                     ..Default::default()
                 };
                 let compile_res = tokio::task::spawn_blocking(move || {
@@ -2742,7 +2742,10 @@ impl ServiceRuntime {
                     },
                     Err(err) => IpcResult::Err {
                         code: "PREVIEW_COMPILE_FAILED".to_string(),
-                        message: format!("预览编译任务失败: {err}"),
+                        message: coreflow_ir::trf!(
+                            "预览编译任务失败: {err}",
+                            "Preview compilation failed: {err}"
+                        ),
                     },
                 }
             }
@@ -2857,8 +2860,17 @@ impl ServiceRuntime {
                     }),
                 }
             }
+            IpcRequest::MitmCaptureStatus => match self.build_mitm_ca_info(None).await {
+                Ok(info) => IpcResult::Ok {
+                    data: IpcResponseData::MitmCaInfo(info),
+                },
+                Err(err) => IpcResult::Err {
+                    code: "MITM_STATUS_FAILED".to_string(),
+                    message: err,
+                },
+            },
             IpcRequest::MitmStatusOrGenerateCa { regenerate } => {
-                match self.build_mitm_ca_info(regenerate).await {
+                match self.build_mitm_ca_info(Some(regenerate)).await {
                     Ok(info) => IpcResult::Ok {
                         data: IpcResponseData::MitmCaInfo(info),
                     },
@@ -2887,7 +2899,10 @@ impl ServiceRuntime {
                 if let Err(err) = fs::create_dir_all(&rulesets_dir) {
                     return IpcResult::Err {
                         code: "RULESET_DIR_FAILED".to_string(),
-                        message: format!("创建规则集缓存目录失败: {err}"),
+                        message: coreflow_ir::trf!(
+                            "创建规则集缓存目录失败: {err}",
+                            "Failed to create the rule-set cache directory: {err}"
+                        ),
                     };
                 }
                 let canon_rulesets_dir = match fs::canonicalize(&rulesets_dir) {
@@ -2895,7 +2910,10 @@ impl ServiceRuntime {
                     Err(err) => {
                         return IpcResult::Err {
                             code: "RULESET_DIR_FAILED".to_string(),
-                            message: format!("解析规则集缓存目录失败: {err}"),
+                            message: coreflow_ir::trf!(
+                                "解析规则集缓存目录失败: {err}",
+                                "Failed to resolve the rule-set cache directory: {err}"
+                            ),
                         };
                     }
                 };
@@ -2913,9 +2931,11 @@ impl ServiceRuntime {
                     else {
                         return IpcResult::Err {
                             code: "RULE_PROVIDER_REFRESH_FAILED".to_string(),
-                            message: format!(
+                            message: coreflow_ir::trf!(
                                 "规则集「{}」包含不受支持的格式「{}」",
-                                provider.name, provider.format
+                                "Rule set \"{}\" uses unsupported format \"{}\"",
+                                provider.name,
+                                provider.format
                             ),
                         };
                     };
@@ -2924,7 +2944,11 @@ impl ServiceRuntime {
                     if dest.parent() != Some(canon_rulesets_dir.as_path()) {
                         return IpcResult::Err {
                             code: "RULE_PROVIDER_REFRESH_FAILED".to_string(),
-                            message: format!("安全拒绝：规则集「{}」目标路径越界", provider.name),
+                            message: coreflow_ir::trf!(
+                                "安全拒绝：规则集「{}」目标路径越界",
+                                "Refused: the target path of rule set \"{}\" escapes the cache directory",
+                                provider.name
+                            ),
                         };
                     }
                     match download_rule_or_geo_asset_with_mirror(
@@ -2941,7 +2965,11 @@ impl ServiceRuntime {
                         Err(err) => {
                             return IpcResult::Err {
                                 code: "RULE_PROVIDER_REFRESH_FAILED".to_string(),
-                                message: format!("更新规则集「{}」失败: {err}", provider.name),
+                                message: coreflow_ir::trf!(
+                                    "更新规则集「{}」失败: {err}",
+                                    "Updating rule set \"{}\" failed: {err}",
+                                    provider.name
+                                ),
                             };
                         }
                     }
@@ -2970,7 +2998,12 @@ impl ServiceRuntime {
                     (st.state == ProxyRunState::Running && st.mixed_port > 0)
                         .then_some(st.mixed_port)
                 };
-                match check_app_update(&current_version, mirror_prefix.as_deref(), proxy_port).await
+                match coreflow_adapter::check_app_update(
+                    &current_version,
+                    mirror_prefix.as_deref(),
+                    proxy_port,
+                )
+                .await
                 {
                     Ok(info) => IpcResult::Ok {
                         data: IpcResponseData::AppUpdateInfo(info),
@@ -3187,15 +3220,22 @@ pub async fn run_ipc_server(endpoint: &Path, runtime: Arc<ServiceRuntime>) -> an
     }
 }
 
+/// Maximum number of peer verifications (code-signature / binary hashing) running at once.
 #[cfg(unix)]
-pub async fn run_uds_server(socket_path: &Path, runtime: Arc<ServiceRuntime>) -> anyhow::Result<()> {
+const MAX_PENDING_PEER_VERIFICATIONS: usize = 4;
+
+#[cfg(unix)]
+pub async fn run_uds_server(
+    socket_path: &Path,
+    runtime: Arc<ServiceRuntime>,
+) -> anyhow::Result<()> {
     if let Some(parent) = socket_path.parent() {
         fs::create_dir_all(parent)?;
     }
     if let Ok(smeta) = fs::symlink_metadata(socket_path) {
         if smeta.file_type().is_symlink() {
             anyhow::bail!(
-                "安全拒绝：IPC 套接字路径是符号链接，拒绝删除或绑定 ({})",
+                "Refusing to remove or bind the IPC socket path because it is a symlink ({})",
                 socket_path.display()
             );
         }
@@ -3207,28 +3247,53 @@ pub async fn run_uds_server(socket_path: &Path, runtime: Arc<ServiceRuntime>) ->
         use std::os::unix::fs::PermissionsExt;
         // Connectable by local desktop session users when privileged while enforcing strict
         // kernel peer credential + binary trust / CDHash verification on accept.
-        let mode = if is_privileged_process() { 0o666 } else { 0o600 };
+        let mode = if is_privileged_process() {
+            0o666
+        } else {
+            0o600
+        };
         let _ = fs::set_permissions(socket_path, fs::Permissions::from_mode(mode));
     }
 
     tracing::info!("CoreFlow IPC server listening on {}", socket_path.display());
 
     let conn_sem = Arc::new(Semaphore::new(MAX_IPC_CONNECTIONS));
+    let verify_sem = Arc::new(Semaphore::new(MAX_PENDING_PEER_VERIFICATIONS));
 
     loop {
         let (stream, _) = listener.accept().await?;
-        if let Err(reason) = verify_unix_peer(&stream) {
-            tracing::warn!("Rejected unauthorized IPC connection: {reason}");
-            continue;
-        }
-        let Ok(permit) = Arc::clone(&conn_sem).try_acquire_owned() else {
-            tracing::warn!(
-                "Rejected IPC connection: concurrent client limit ({MAX_IPC_CONNECTIONS}) reached"
-            );
+        let Ok(verify_permit) = Arc::clone(&verify_sem).try_acquire_owned() else {
+            tracing::warn!("Rejected IPC connection: too many pending peer verifications");
             continue;
         };
+        let peer = match collect_unix_peer_identity(&stream) {
+            Ok(peer) => peer,
+            Err(reason) => {
+                tracing::warn!("Rejected unauthorized IPC connection: {reason}");
+                drop(verify_permit);
+                tokio::spawn(reject_ipc_client(stream));
+                continue;
+            }
+        };
         let rt = Arc::clone(&runtime);
+        let conn_sem = Arc::clone(&conn_sem);
         tokio::spawn(async move {
+            // Code-signature and binary-hash checks block; run them off the accept loop.
+            let verdict = tokio::task::spawn_blocking(move || verify_unix_peer(&peer))
+                .await
+                .unwrap_or_else(|e| Err(format!("peer verification task failed: {e}")));
+            drop(verify_permit);
+            if let Err(reason) = verdict {
+                tracing::warn!("Rejected unauthorized IPC connection: {reason}");
+                reject_ipc_client(stream).await;
+                return;
+            }
+            let Ok(permit) = conn_sem.try_acquire_owned() else {
+                tracing::warn!(
+                    "Rejected IPC connection: concurrent client limit ({MAX_IPC_CONNECTIONS}) reached"
+                );
+                return;
+            };
             let _conn_permit = permit;
             if let Err(err) = handle_client_connection(stream, rt).await {
                 tracing::debug!("IPC client disconnected: {err}");
@@ -3242,18 +3307,35 @@ async fn run_windows_named_pipe_server(
     pipe_path: &Path,
     runtime: Arc<ServiceRuntime>,
 ) -> anyhow::Result<()> {
+    use std::os::windows::io::AsRawHandle;
+
     let pipe_name = pipe_path.to_string_lossy().into_owned();
     let privileged = is_privileged_process();
-    if privileged {
-        let _ = crate::platform::harden_windows_service_dirs(&runtime.base_dir);
-    }
+    let authorized_sids = if privileged {
+        crate::platform::harden_windows_service_dirs(&runtime.base_dir)?;
+        let sids = crate::platform::load_windows_authorized_sids(&runtime.base_dir);
+        if sids.is_empty() {
+            tracing::warn!(
+                "No authorized desktop user SIDs in authorized_clients.json; only SYSTEM / Administrators can connect. Re-run --install-service from the desktop client."
+            );
+        }
+        sids
+    } else {
+        Vec::new()
+    };
+    let own_sid = coreflow_ir::winsec::current_process_user_sid();
 
     let token = format!("{}{}", Uuid::new_v4().simple(), Uuid::new_v4().simple());
     *runtime.ipc_token.lock() = Some(token.clone());
     let token_path = write_file_atomic_0600(&runtime.run_dir, "ipc.token", token.as_bytes())?;
-    let _ = crate::platform::harden_windows_ipc_token_acl(&token_path);
+    crate::platform::harden_windows_ipc_token_acl(&token_path, &authorized_sids)?;
 
-    let mut server = crate::platform::create_named_pipe_with_sddl(&pipe_name, true, privileged)?;
+    let mut server = crate::platform::create_named_pipe_with_sddl(
+        &pipe_name,
+        true,
+        privileged,
+        &authorized_sids,
+    )?;
 
     tracing::info!("CoreFlow Windows Named Pipe IPC listening on {pipe_name}");
     let conn_sem = Arc::new(Semaphore::new(MAX_IPC_CONNECTIONS));
@@ -3261,7 +3343,28 @@ async fn run_windows_named_pipe_server(
     loop {
         server.connect().await?;
         let connected = server;
-        server = crate::platform::create_named_pipe_with_sddl(&pipe_name, false, privileged)?;
+        server = crate::platform::create_named_pipe_with_sddl(
+            &pipe_name,
+            false,
+            privileged,
+            &authorized_sids,
+        )?;
+
+        let client_sid = coreflow_ir::winsec::named_pipe_client_pid(connected.as_raw_handle())
+            .and_then(coreflow_ir::winsec::process_user_sid);
+        let allowed = match client_sid.as_deref() {
+            Some(sid) if privileged => authorized_sids.iter().any(|a| a == sid),
+            Some(sid) => own_sid.as_deref() == Some(sid),
+            None => false,
+        };
+        if !allowed {
+            tracing::warn!(
+                "Rejected Windows IPC client (sid={})",
+                client_sid.as_deref().unwrap_or("unknown")
+            );
+            tokio::spawn(reject_ipc_client(connected));
+            continue;
+        }
 
         let Ok(permit) = Arc::clone(&conn_sem).try_acquire_owned() else {
             tracing::warn!(
@@ -3277,349 +3380,6 @@ async fn run_windows_named_pipe_server(
             }
         });
     }
-}
-
-/// Verifies local Unix peer credentials (`LOCAL_PEERCRED` on macOS, `SO_PEERCRED` on Linux):
-/// - Non-root daemon: strictly requires `peer_uid == my_uid`.
-/// - Root daemon: allows `peer_uid == 0`, or the active local desktop user running a verified
-///   CoreFlow client executable (live `SecCodeRef` TeamID+BundleID or CDHash on macOS; `/proc/<pid>/exe`
-///   root-owned or manifest-verified binary on Linux).
-#[cfg(unix)]
-fn verify_unix_peer(stream: &UnixStream) -> Result<(), String> {
-    let cred = stream
-        .peer_cred()
-        .map_err(|e| format!("无法获取对端凭证: {e}"))?;
-    let peer_uid = cred.uid();
-    let my_uid = unsafe { libc::geteuid() };
-
-    if my_uid != 0 {
-        if peer_uid != my_uid {
-            return Err(format!("UID 不匹配 (peer={peer_uid}, self={my_uid})"));
-        }
-        return Ok(());
-    }
-
-    if peer_uid == 0 {
-        return Ok(());
-    }
-
-    #[cfg(target_os = "macos")]
-    {
-        use std::os::unix::fs::MetadataExt;
-        let meta = fs::metadata("/dev/console")
-            .map_err(|e| format!("安全拒绝：无法读取 /dev/console 控制台归属 ({e})"))?;
-        let console_uid = meta.uid();
-        if peer_uid != console_uid {
-            return Err(format!(
-                "非活跃控制台用户 (peer_uid={peer_uid}, console_uid={console_uid})"
-            ));
-        }
-        let Some(pid) = cred.pid() else {
-            return Err("安全拒绝：无法获取对端 PID".to_string());
-        };
-        verify_macos_peer_process(pid)?;
-        tracing::debug!(
-            peer_uid = peer_uid,
-            peer_pid = pid,
-            "Authorized macOS console user IPC peer"
-        );
-        Ok(())
-    }
-
-    #[cfg(target_os = "linux")]
-    {
-        verify_linux_peer_process(peer_uid, cred.pid())
-    }
-
-    #[cfg(not(any(target_os = "macos", target_os = "linux")))]
-    {
-        Err(format!(
-            "安全拒绝：root 守护进程不支持当前 Unix 平台的非 root 对端连接 (peer_uid={peer_uid})"
-        ))
-    }
-}
-
-#[cfg(unix)]
-fn load_verified_authorized_clients(path: &Path) -> Option<AuthorizedClientsManifest> {
-    use std::io::Read;
-    use std::os::unix::fs::{MetadataExt, OpenOptionsExt};
-
-    let mut file = fs::OpenOptions::new()
-        .read(true)
-        .custom_flags(libc::O_NOFOLLOW)
-        .open(path)
-        .ok()?;
-    let meta = file.metadata().ok()?;
-    if !meta.is_file() || meta.uid() != 0 || (meta.mode() & 0o022) != 0 || meta.len() > 256 * 1024 {
-        return None;
-    }
-    let mut raw = String::new();
-    file.read_to_string(&mut raw).ok()?;
-    serde_json::from_str::<AuthorizedClientsManifest>(&raw).ok()
-}
-
-#[cfg(target_os = "macos")]
-fn verify_macos_peer_process(pid: i32) -> Result<(), String> {
-    if pid <= 0 {
-        return Err(format!("无效的对端 PID: {pid}"));
-    }
-    const PROC_PIDPATHINFO_MAXSIZE: usize = 4096;
-    unsafe extern "C" {
-        fn proc_pidpath(pid: i32, buffer: *mut std::ffi::c_void, buffersize: u32) -> i32;
-    }
-    let mut buf = vec![0u8; PROC_PIDPATHINFO_MAXSIZE];
-    let len = unsafe {
-        proc_pidpath(
-            pid,
-            buf.as_mut_ptr() as *mut std::ffi::c_void,
-            PROC_PIDPATHINFO_MAXSIZE as u32,
-        )
-    };
-    if len <= 0 {
-        return Err(format!("安全拒绝：无法解析对端进程路径 (pid={pid})"));
-    }
-    let path_str = String::from_utf8_lossy(&buf[..len as usize]).into_owned();
-    let canon_peer = fs::canonicalize(&path_str)
-        .map_err(|e| format!("安全拒绝：对端路径规范化失败 ({path_str}): {e}"))?;
-    let fname = canon_peer
-        .file_name()
-        .and_then(|s| s.to_str())
-        .unwrap_or("");
-    let is_coreflow_client = matches!(fname, "coreflow-gui" | "coreflow-service" | "CoreFlow");
-    if !is_coreflow_client {
-        return Err(format!(
-            "安全拒绝：对端进程 ({fname}) 不是受信任的 CoreFlow 客户端"
-        ));
-    }
-
-    let manifest = load_verified_authorized_clients(Path::new(AUTHORIZED_CLIENTS_PATH));
-    verify_macos_peer_codesign_and_trust(pid, &canon_peer, manifest.as_ref())
-}
-
-#[cfg(target_os = "macos")]
-fn verify_macos_peer_codesign_and_trust(
-    pid: i32,
-    canon_peer: &Path,
-    manifest: Option<&AuthorizedClientsManifest>,
-) -> Result<(), String> {
-    use std::ffi::c_void;
-    use std::ptr;
-
-    #[link(name = "Security", kind = "framework")]
-    unsafe extern "C" {
-        static kSecGuestAttributePid: *const c_void;
-        fn SecCodeCopyGuestWithAttributes(
-            host: *const c_void,
-            attributes: *const c_void,
-            flags: u32,
-            guest: *mut *const c_void,
-        ) -> i32;
-        fn SecCodeCheckValidity(code: *const c_void, flags: u32, requirement: *const c_void)
-            -> i32;
-        fn SecRequirementCreateWithString(
-            text: *const c_void,
-            flags: u32,
-            requirement: *mut *const c_void,
-        ) -> i32;
-    }
-    #[link(name = "CoreFoundation", kind = "framework")]
-    unsafe extern "C" {
-        fn CFNumberCreate(
-            allocator: *const c_void,
-            the_type: isize,
-            value_ptr: *const c_void,
-        ) -> *const c_void;
-        fn CFDictionaryCreate(
-            allocator: *const c_void,
-            keys: *const *const c_void,
-            values: *const *const c_void,
-            num_values: isize,
-            key_callbacks: *const c_void,
-            value_callbacks: *const c_void,
-        ) -> *const c_void;
-        fn CFStringCreateWithBytes(
-            alloc: *const c_void,
-            bytes: *const u8,
-            num_bytes: isize,
-            encoding: u32,
-            is_external_representation: u8,
-        ) -> *const c_void;
-        fn CFRelease(cf: *const c_void);
-        static kCFTypeDictionaryKeyCallBacks: c_void;
-        static kCFTypeDictionaryValueCallBacks: c_void;
-    }
-
-    struct CfRef(*const c_void);
-    impl Drop for CfRef {
-        fn drop(&mut self) {
-            if !self.0.is_null() {
-                unsafe { CFRelease(self.0) };
-            }
-        }
-    }
-
-    const K_CF_NUMBER_SINT32_TYPE: isize = 3;
-    const K_CF_STRING_ENCODING_UTF8: u32 = 0x0800_0100;
-
-    let guest = unsafe {
-        let cf_pid = CfRef(CFNumberCreate(
-            ptr::null(),
-            K_CF_NUMBER_SINT32_TYPE,
-            (&pid as *const i32) as *const c_void,
-        ));
-        if cf_pid.0.is_null() {
-            return Err("无法创建 CFNumber(pid)".to_string());
-        }
-        let keys = [kSecGuestAttributePid];
-        let vals = [cf_pid.0];
-        let attrs = CfRef(CFDictionaryCreate(
-            ptr::null(),
-            keys.as_ptr(),
-            vals.as_ptr(),
-            1,
-            &kCFTypeDictionaryKeyCallBacks as *const c_void,
-            &kCFTypeDictionaryValueCallBacks as *const c_void,
-        ));
-        if attrs.0.is_null() {
-            return Err("无法创建 SecCode 属性字典".to_string());
-        }
-        let mut raw_guest: *const c_void = ptr::null();
-        let copy_status = SecCodeCopyGuestWithAttributes(ptr::null(), attrs.0, 0, &mut raw_guest);
-        if copy_status != 0 || raw_guest.is_null() {
-            return Err(format!(
-                "安全拒绝：无法获取对端代码签名对象 (OSStatus={copy_status})"
-            ));
-        }
-        let g = CfRef(raw_guest);
-        let valid_status = SecCodeCheckValidity(g.0, 0, ptr::null());
-        if valid_status != 0 {
-            return Err(format!(
-                "安全拒绝：对端客户端代码签名校验失败 (OSStatus={valid_status})"
-            ));
-        }
-        g
-    };
-
-    // Trust Anchor A: Apple Developer Team ID + CoreFlow Bundle Identifier (`DIV-SVC-05`)
-    let configured_team_id = option_env!("COREFLOW_APPLE_TEAM_ID")
-        .or_else(|| manifest.and_then(|m| m.apple_team_id.as_deref()));
-    if let Some(team_id) = configured_team_id
-        .map(str::trim)
-        .filter(|s| (1..=16).contains(&s.len()) && s.chars().all(|c| c.is_ascii_alphanumeric()))
-    {
-        let req_str = format!(
-            "anchor apple generic and certificate leaf[subject.OU] = \"{team_id}\" and (identifier \"com.coreflow.gui\" or identifier \"com.coreflow.service\")"
-        );
-        let team_ok = unsafe {
-            let cf_req_str = CfRef(CFStringCreateWithBytes(
-                ptr::null(),
-                req_str.as_ptr(),
-                req_str.len() as isize,
-                K_CF_STRING_ENCODING_UTF8,
-                0,
-            ));
-            if !cf_req_str.0.is_null() {
-                let mut raw_req: *const c_void = ptr::null();
-                if SecRequirementCreateWithString(cf_req_str.0, 0, &mut raw_req) == 0
-                    && !raw_req.is_null()
-                {
-                    let req = CfRef(raw_req);
-                    SecCodeCheckValidity(guest.0, 0, req.0) == 0
-                } else {
-                    false
-                }
-            } else {
-                false
-            }
-        };
-        if team_ok {
-            return Ok(());
-        }
-    }
-
-    // Trust Anchor B1: Live kernel-verified `kSecCodeInfoUnique` CDHash pinned in root-owned
-    // `authorized_clients.json` (eliminates TOCTOU file-swap / hardlink bypasses!).
-    let live_cdhash = extract_cdhash_from_sec_code(guest.0);
-    if let (Some(live_hash), Some(mf)) = (live_cdhash.as_deref(), manifest)
-        && mf.clients.iter().any(|entry| {
-            entry
-                .cdhash
-                .as_deref()
-                .is_some_and(|expected| expected.eq_ignore_ascii_case(live_hash))
-        })
-    {
-        return Ok(());
-    }
-
-    // Trust Anchor B2: Root-owned immutable system installation directory (e.g. `/Applications/CoreFlow.app`)
-    if is_trusted_binary_path(canon_peer, true) {
-        return Ok(());
-    }
-
-    Err(format!(
-        "安全拒绝：对端客户端 ({}) 未通过 TeamID 或 CDHash 授信校验，请在设置中重新执行「一键授权启用守护服务」",
-        canon_peer.display()
-    ))
-}
-
-#[cfg(target_os = "linux")]
-fn verify_linux_peer_process(peer_uid: u32, peer_pid: Option<i32>) -> Result<(), String> {
-    use std::os::unix::fs::MetadataExt;
-
-    if peer_uid < 1000 || peer_uid == 65534 {
-        return Err(format!(
-            "安全拒绝：不允许非桌面系统账号连接守护进程 (peer_uid={peer_uid})"
-        ));
-    }
-    let runtime_session_dir = PathBuf::from(format!("/run/user/{peer_uid}"));
-    let session_meta = fs::symlink_metadata(&runtime_session_dir).map_err(|e| {
-        format!(
-            "安全拒绝：未检测到活跃桌面会话目录 {} ({e})",
-            runtime_session_dir.display()
-        )
-    })?;
-    if !session_meta.is_dir() || session_meta.uid() != peer_uid {
-        return Err(format!(
-            "安全拒绝：桌面会话目录归属异常 ({})",
-            runtime_session_dir.display()
-        ));
-    }
-
-    let Some(pid) = peer_pid.filter(|&p| p > 0) else {
-        return Err("安全拒绝：无法获取对端进程 PID".to_string());
-    };
-    let proc_exe = PathBuf::from(format!("/proc/{pid}/exe"));
-    let target = fs::read_link(&proc_exe)
-        .map_err(|e| format!("安全拒绝：无法读取 {} ({e})", proc_exe.display()))?;
-    let target_str = target.to_string_lossy();
-    if target_str.ends_with(" (deleted)") {
-        return Err("安全拒绝：对端可执行文件已被替换或删除".to_string());
-    }
-    let fname = target.file_name().and_then(|s| s.to_str()).unwrap_or("");
-    if !matches!(fname, "coreflow-gui" | "coreflow-service" | "CoreFlow") {
-        return Err(format!(
-            "安全拒绝：对端进程 ({fname}) 不是受信任的 CoreFlow 客户端"
-        ));
-    }
-
-    if is_trusted_binary_path(&target, true) {
-        return Ok(());
-    }
-
-    if let Some(mf) = load_verified_authorized_clients(Path::new("/etc/coreflow/authorized_clients.json"))
-        && let Ok(live_sha) = CoreBinaryManager::compute_sha256(&proc_exe)
-        && mf
-            .clients
-            .iter()
-            .any(|c| c.sha256.eq_ignore_ascii_case(&live_sha))
-    {
-        return Ok(());
-    }
-
-    Err(format!(
-        "安全拒绝：Linux 对端客户端 ({}) 未安装在受信任的系统目录中",
-        target.display()
-    ))
 }
 
 struct ClientTelemetryState {
@@ -3665,10 +3425,14 @@ impl ClientTelemetrySubscription {
         }
         st.active = true;
         if st.logs {
-            self.runtime.live_log_watchers.fetch_add(1, Ordering::Relaxed);
+            self.runtime
+                .live_log_watchers
+                .fetch_add(1, Ordering::Relaxed);
         }
         if st.conns {
-            self.runtime.live_conn_watchers.fetch_add(1, Ordering::Relaxed);
+            self.runtime
+                .live_conn_watchers
+                .fetch_add(1, Ordering::Relaxed);
             self.runtime.sync_live_connections_flag();
         }
         if st.traffic {
@@ -3681,22 +3445,31 @@ impl ClientTelemetrySubscription {
     fn update(&self, enable_logs: bool, enable_connections: bool, enable_traffic: bool) {
         let mut st = self.state.lock();
         self.wants_logs.store(enable_logs, Ordering::Relaxed);
-        self.wants_conns.store(enable_connections, Ordering::Relaxed);
+        self.wants_conns
+            .store(enable_connections, Ordering::Relaxed);
         self.wants_traffic.store(enable_traffic, Ordering::Relaxed);
 
         if st.active {
             if st.logs != enable_logs {
                 if enable_logs {
-                    self.runtime.live_log_watchers.fetch_add(1, Ordering::Relaxed);
+                    self.runtime
+                        .live_log_watchers
+                        .fetch_add(1, Ordering::Relaxed);
                 } else {
-                    self.runtime.live_log_watchers.fetch_sub(1, Ordering::Relaxed);
+                    self.runtime
+                        .live_log_watchers
+                        .fetch_sub(1, Ordering::Relaxed);
                 }
             }
             if st.conns != enable_connections {
                 if enable_connections {
-                    self.runtime.live_conn_watchers.fetch_add(1, Ordering::Relaxed);
+                    self.runtime
+                        .live_conn_watchers
+                        .fetch_add(1, Ordering::Relaxed);
                 } else {
-                    self.runtime.live_conn_watchers.fetch_sub(1, Ordering::Relaxed);
+                    self.runtime
+                        .live_conn_watchers
+                        .fetch_sub(1, Ordering::Relaxed);
                 }
                 self.runtime.sync_live_connections_flag();
             }
@@ -3736,10 +3509,14 @@ impl Drop for ClientTelemetrySubscription {
         }
         st.active = false;
         if st.logs {
-            self.runtime.live_log_watchers.fetch_sub(1, Ordering::Relaxed);
+            self.runtime
+                .live_log_watchers
+                .fetch_sub(1, Ordering::Relaxed);
         }
         if st.conns {
-            self.runtime.live_conn_watchers.fetch_sub(1, Ordering::Relaxed);
+            self.runtime
+                .live_conn_watchers
+                .fetch_sub(1, Ordering::Relaxed);
             self.runtime.sync_live_connections_flag();
         }
         if st.traffic {
@@ -3750,10 +3527,7 @@ impl Drop for ClientTelemetrySubscription {
     }
 }
 
-async fn handle_client_connection<S>(
-    stream: S,
-    runtime: Arc<ServiceRuntime>,
-) -> anyhow::Result<()>
+async fn handle_client_connection<S>(stream: S, runtime: Arc<ServiceRuntime>) -> anyhow::Result<()>
 where
     S: AsyncRead + AsyncWrite + Unpin + Send + 'static,
 {
@@ -3836,7 +3610,8 @@ where
                             request_id: Uuid::nil(),
                             result: IpcResult::Err {
                                 code: "BAD_FRAME".to_string(),
-                                message: format!("无效 IPC 帧: {err}"),
+                                message: coreflow_ir::trf!("无效 IPC 帧: {err}",
+        "Invalid IPC frame: {err}"),
                             },
                         };
                         let _ = out_tx.send(resp).await;
@@ -3855,7 +3630,7 @@ where
                             request_id,
                             result: IpcResult::Err {
                                 code: "UNAUTHORIZED".to_string(),
-                                message: "请先完成 IPC AuthHello 鉴权握手".to_string(),
+                                message: coreflow_ir::i18n::tr("请先完成 IPC AuthHello 鉴权握手", "Complete the IPC AuthHello handshake first").to_string(),
                             },
                         };
                         if let Ok(raw) = serde_json::to_vec(&resp) {
@@ -3930,9 +3705,7 @@ where
 #[cfg(test)]
 mod tests {
     use super::*;
-    use coreflow_ir::{
-        CoreKind, TrafficTick, UnifiedIrBundle, parse_share_link,
-    };
+    use coreflow_ir::{CoreKind, TrafficTick, UnifiedIrBundle, parse_share_link};
     use tempfile::tempdir;
 
     #[cfg(unix)]
@@ -3970,6 +3743,8 @@ mod tests {
                 protocol_version: IPC_PROTOCOL_VERSION,
                 client_version: "0.1.0".to_string(),
                 dev_token: None,
+
+                ui_language: None,
             },
         };
         sink.send(tokio_util::bytes::Bytes::from(
@@ -4091,10 +3866,7 @@ mod tests {
                 assert_eq!(snap.history[0].matched_rule, "DOMAIN-SUFFIX,claude.ai");
                 assert_eq!(snap.dns_queries.len(), 1);
                 assert_eq!(snap.dns_queries[0].domain, "claude.ai");
-                assert_eq!(
-                    snap.dns_queries[0].fake_ip.as_deref(),
-                    Some("198.18.0.42")
-                );
+                assert_eq!(snap.dns_queries[0].fake_ip.as_deref(), Some("198.18.0.42"));
             }
             other => panic!("unexpected audit snapshot: {other:?}"),
         }
@@ -4109,6 +3881,22 @@ mod tests {
             Some(42),
             Some("curl".to_string()),
         );
+        // A status query must never mint root CA key material on its own.
+        match rt.handle_request(IpcRequest::MitmCaptureStatus).await {
+            IpcResult::Ok {
+                data: IpcResponseData::MitmCaInfo(info),
+            } => {
+                assert!(info.cert_pem_path.is_empty());
+                assert!(
+                    !rt.mitm_parent_dir()
+                        .join("mitm")
+                        .join("coreflow-ca.key")
+                        .exists()
+                );
+                assert_eq!(info.captured_requests.len(), 1);
+            }
+            other => panic!("unexpected capture status: {other:?}"),
+        }
         match rt
             .handle_request(IpcRequest::MitmStatusOrGenerateCa { regenerate: false })
             .await
@@ -4233,6 +4021,8 @@ mod tests {
                 protocol_version: IPC_PROTOCOL_VERSION + 99,
                 client_version: "9.9.9".to_string(),
                 dev_token: None,
+
+                ui_language: None,
             })
             .await
         {
@@ -4358,6 +4148,8 @@ mod tests {
                 protocol_version: IPC_PROTOCOL_VERSION,
                 client_version: "0.1.0".to_string(),
                 dev_token: Some("secret-token-123".to_string()),
+
+                ui_language: None,
             },
         };
         framed2
@@ -4469,13 +4261,7 @@ mod tests {
         };
         assert!(info_on.capture_enabled);
 
-        let capture_addr = rt
-            .mitm_proxy
-            .lock()
-            .await
-            .as_ref()
-            .unwrap()
-            .listen_addr();
+        let capture_addr = rt.mitm_proxy.lock().await.as_ref().unwrap().listen_addr();
         let mut client = TcpStream::connect(capture_addr).await.unwrap();
         client
             .write_all(
@@ -4511,7 +4297,11 @@ mod tests {
             info_off.captured_requests[0].url,
             "http://api.example.com/v1/ping?api_key=***"
         );
-        assert!(info_off.captured_requests[0].request_body_preview.is_empty());
+        assert!(
+            info_off.captured_requests[0]
+                .request_body_preview
+                .is_empty()
+        );
 
         // Verify DaemonShutdown notifies waiters in non-privileged mode
         if !is_privileged_process() {
@@ -4672,6 +4462,8 @@ mod tests {
                 protocol_version: IPC_PROTOCOL_VERSION,
                 client_version: "0.1.0".to_string(),
                 dev_token: Some(token),
+
+                ui_language: None,
             },
         };
         sink.send(tokio_util::bytes::Bytes::from(

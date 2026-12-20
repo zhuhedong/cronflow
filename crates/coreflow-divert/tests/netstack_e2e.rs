@@ -279,10 +279,12 @@ async fn test_smoltcp_tcp_reassembly_through_authenticated_socks5() {
         client_iface.poll(now2, &mut client_dev, &mut client_sockets);
 
         let sock = client_sockets.get_mut::<tcp::Socket>(client_handle);
-        if sock.can_send() && sent_offset < payload.len()
-            && let Ok(n) = sock.send_slice(&payload[sent_offset..]) {
-                sent_offset += n;
-            }
+        if sock.can_send()
+            && sent_offset < payload.len()
+            && let Ok(n) = sock.send_slice(&payload[sent_offset..])
+        {
+            sent_offset += n;
+        }
         if sock.can_recv() {
             let mut buf = [0u8; 8192];
             if let Ok(n) = sock.recv_slice(&mut buf) {
@@ -411,7 +413,8 @@ async fn test_smoltcp_udp_reassembly_socks5_associate_direct_and_block() {
     let dst_ip = IpAddr::V4(Ipv4Addr::new(127, 0, 0, 1));
 
     // A) Send UDP from Zed (40001) -> must relay over RFC 1928 SOCKS5 UDP ASSOCIATE
-    let pkt_zed = build_udp_ip_packet(client_ip, 40001, dst_ip, echo_port, b"hello-socks5-udp").unwrap();
+    let pkt_zed =
+        build_udp_ip_packet(client_ip, 40001, dst_ip, echo_port, b"hello-socks5-udp").unwrap();
     to_stack_tx.send(pkt_zed).await.unwrap();
 
     let reply_zed = tokio::time::timeout(Duration::from_secs(3), from_stack_rx.recv())
@@ -426,7 +429,8 @@ async fn test_smoltcp_udp_reassembly_socks5_associate_direct_and_block() {
     assert_eq!(rpayload, b"ECHO:hello-socks5-udp");
 
     // B) Send UDP from curl (40002) -> Blocked, must produce NO reply
-    let pkt_blocked = build_udp_ip_packet(client_ip, 40002, dst_ip, echo_port, b"should-block").unwrap();
+    let pkt_blocked =
+        build_udp_ip_packet(client_ip, 40002, dst_ip, echo_port, b"should-block").unwrap();
     to_stack_tx.send(pkt_blocked).await.unwrap();
     assert!(
         tokio::time::timeout(Duration::from_millis(150), from_stack_rx.recv())
@@ -436,13 +440,15 @@ async fn test_smoltcp_udp_reassembly_socks5_associate_direct_and_block() {
     );
 
     // C) Send UDP from dig (40003, unmatched under whitelist) -> Direct relay
-    let pkt_direct = build_udp_ip_packet(client_ip, 40003, dst_ip, echo_port, b"hello-direct-udp").unwrap();
+    let pkt_direct =
+        build_udp_ip_packet(client_ip, 40003, dst_ip, echo_port, b"hello-direct-udp").unwrap();
     to_stack_tx.send(pkt_direct).await.unwrap();
     let reply_direct = tokio::time::timeout(Duration::from_secs(3), from_stack_rx.recv())
         .await
         .expect("direct udp reply timeout")
         .expect("channel open");
-    let (dtuple, dpayload) = parse_udp_datagram(&reply_direct).expect("valid direct IPv4+UDP reply");
+    let (dtuple, dpayload) =
+        parse_udp_datagram(&reply_direct).expect("valid direct IPv4+UDP reply");
     assert_eq!(dtuple.dst_port, 40003);
     assert_eq!(dpayload, b"ECHO:hello-direct-udp");
 
@@ -852,7 +858,8 @@ async fn test_smoltcp_tcp_block_immediate_rst_sni_telemetry_and_close_connection
         tokio::time::sleep(Duration::from_millis(3)).await;
     }
 
-    let conn_id = upgraded_conn_id.expect("telemetry target_host should upgrade to sni.cloudflare.com");
+    let conn_id =
+        upgraded_conn_id.expect("telemetry target_host should upgrade to sni.cloudflare.com");
     assert!(
         control.close_connection(&conn_id).await,
         "NetstackControl::close_connection should find and abort active TCP session"

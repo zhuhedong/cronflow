@@ -23,8 +23,8 @@ impl AppMatcher {
     pub fn summary(&self) -> String {
         match self {
             Self::BundleId(b) => format!("Bundle: {b}"),
-            Self::ProcessName(p) => format!("进程名: {p}"),
-            Self::ExecutablePath(path) => format!("路径: {path}"),
+            Self::ProcessName(p) => crate::trf!("进程名: {p}", "Process: {p}"),
+            Self::ExecutablePath(path) => crate::trf!("路径: {path}", "Path: {path}"),
         }
     }
 
@@ -158,26 +158,42 @@ pub enum TrafficRuleKind {
 impl TrafficRuleKind {
     pub fn display_name(self) -> &'static str {
         match self {
-            Self::Domain => "完整域名 (DOMAIN)",
-            Self::DomainSuffix => "域名后缀 (DOMAIN-SUFFIX)",
-            Self::DomainKeyword => "域名关键字 (DOMAIN-KEYWORD)",
-            Self::DomainRegex => "域名正则 (DOMAIN-REGEX)",
-            Self::DomainWildcard => "通配符域名 (DOMAIN-WILDCARD)",
-            Self::IpCidr => "目标网段 (IP-CIDR)",
-            Self::SrcIpCidr => "源 IP 网段 (SRC-IP-CIDR)",
-            Self::IpSuffix => "IP 后缀 (IP-SUFFIX)",
-            Self::GeoSite => "GeoSite 域名集",
-            Self::GeoIp => "GeoIP 国家/地区",
-            Self::IpAsn => "自治系统号 (IP-ASN)",
-            Self::DstPort => "目标端口 (DST-PORT)",
-            Self::SrcPort => "源端口 (SRC-PORT)",
-            Self::Network => "传输层协议 (NETWORK)",
-            Self::ProcessName => "进程名称 (PROCESS-NAME)",
-            Self::ProcessPath => "进程路径 (PROCESS-PATH)",
-            Self::RuleSet => "规则集 (RULE-SET)",
-            Self::LogicalAnd => "逻辑与复合 (AND)",
-            Self::LogicalOr => "逻辑或复合 (OR)",
-            Self::LogicalNot => "逻辑非复合 (NOT)",
+            Self::Domain => crate::i18n::tr("完整域名 (DOMAIN)", "Domain (DOMAIN)"),
+            Self::DomainSuffix => {
+                crate::i18n::tr("域名后缀 (DOMAIN-SUFFIX)", "Domain suffix (DOMAIN-SUFFIX)")
+            }
+            Self::DomainKeyword => crate::i18n::tr(
+                "域名关键字 (DOMAIN-KEYWORD)",
+                "Domain keyword (DOMAIN-KEYWORD)",
+            ),
+            Self::DomainRegex => {
+                crate::i18n::tr("域名正则 (DOMAIN-REGEX)", "Domain regex (DOMAIN-REGEX)")
+            }
+            Self::DomainWildcard => crate::i18n::tr(
+                "通配符域名 (DOMAIN-WILDCARD)",
+                "Domain wildcard (DOMAIN-WILDCARD)",
+            ),
+            Self::IpCidr => crate::i18n::tr("目标网段 (IP-CIDR)", "Destination CIDR (IP-CIDR)"),
+            Self::SrcIpCidr => {
+                crate::i18n::tr("源 IP 网段 (SRC-IP-CIDR)", "Source CIDR (SRC-IP-CIDR)")
+            }
+            Self::IpSuffix => crate::i18n::tr("IP 后缀 (IP-SUFFIX)", "IP suffix (IP-SUFFIX)"),
+            Self::GeoSite => crate::i18n::tr("GeoSite 域名集", "GeoSite domain set"),
+            Self::GeoIp => crate::i18n::tr("GeoIP 国家/地区", "GeoIP country/region"),
+            Self::IpAsn => crate::i18n::tr("自治系统号 (IP-ASN)", "Autonomous system (IP-ASN)"),
+            Self::DstPort => crate::i18n::tr("目标端口 (DST-PORT)", "Destination port (DST-PORT)"),
+            Self::SrcPort => crate::i18n::tr("源端口 (SRC-PORT)", "Source port (SRC-PORT)"),
+            Self::Network => crate::i18n::tr("传输层协议 (NETWORK)", "Transport (NETWORK)"),
+            Self::ProcessName => {
+                crate::i18n::tr("进程名称 (PROCESS-NAME)", "Process name (PROCESS-NAME)")
+            }
+            Self::ProcessPath => {
+                crate::i18n::tr("进程路径 (PROCESS-PATH)", "Process path (PROCESS-PATH)")
+            }
+            Self::RuleSet => crate::i18n::tr("规则集 (RULE-SET)", "Rule set (RULE-SET)"),
+            Self::LogicalAnd => crate::i18n::tr("逻辑与复合 (AND)", "Logical AND"),
+            Self::LogicalOr => crate::i18n::tr("逻辑或复合 (OR)", "Logical OR"),
+            Self::LogicalNot => crate::i18n::tr("逻辑非复合 (NOT)", "Logical NOT"),
         }
     }
 
@@ -255,11 +271,7 @@ pub struct TrafficRule {
 }
 
 impl TrafficRule {
-    pub fn new(
-        kind: TrafficRuleKind,
-        payload: impl Into<String>,
-        target: OutboundTarget,
-    ) -> Self {
+    pub fn new(kind: TrafficRuleKind, payload: impl Into<String>, target: OutboundTarget) -> Self {
         Self {
             id: Uuid::now_v7(),
             kind,
@@ -452,8 +464,8 @@ impl OnDemandNetworkType {
     pub fn summary(&self) -> String {
         match self {
             Self::WifiSsid(ssid) => format!("Wi-Fi: {ssid}"),
-            Self::Ethernet => "有线以太网".to_string(),
-            Self::AnyWifi => "任意 Wi-Fi".to_string(),
+            Self::Ethernet => crate::i18n::tr("有线以太网", "Wired Ethernet").to_string(),
+            Self::AnyWifi => crate::i18n::tr("任意 Wi-Fi", "Any Wi-Fi").to_string(),
         }
     }
 }
@@ -470,9 +482,11 @@ pub enum OnDemandAction {
 impl OnDemandAction {
     pub fn summary(&self) -> String {
         match self {
-            Self::Connect => "开启代理".to_string(),
-            Self::Disconnect => "断开代理".to_string(),
-            Self::SwitchMode(mode) => format!("切换模式: {}", mode.display_name()),
+            Self::Connect => crate::i18n::tr("开启代理", "Connect proxy").to_string(),
+            Self::Disconnect => crate::i18n::tr("断开代理", "Disconnect proxy").to_string(),
+            Self::SwitchMode(mode) => {
+                crate::trf!("切换模式: {}", "Switch mode: {}", mode.display_name())
+            }
         }
     }
 }

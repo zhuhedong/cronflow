@@ -141,12 +141,15 @@ fn test_vps_reverse_export_and_sanitization() {
     assert!(sb.generated_reality_keypair.is_some());
     assert!(sb.server_config.contains("\"reality\""));
 
-    let anytls = parse_share_link("anytls://my-anytls-pass@any.example.com:443/?sni=any.example.com#AnyTLS").unwrap();
+    let anytls =
+        parse_share_link("anytls://my-anytls-pass@any.example.com:443/?sni=any.example.com#AnyTLS")
+            .unwrap();
     let any_sb = export_vps_server_config(&anytls, ServerExportTarget::SingBoxJson).unwrap();
     assert!(any_sb.server_config.contains("\"type\": \"anytls\""));
     assert!(any_sb.server_config.contains("my-anytls-pass"));
 
-    let dirty = "dial 203.0.113.88:443 uuid=11111111-2222-3333-4444-555555555555 password=supersecret";
+    let dirty =
+        "dial 203.0.113.88:443 uuid=11111111-2222-3333-4444-555555555555 password=supersecret";
     let clean = sanitize_log_line(dirty);
     assert!(!clean.contains("203.0.113.88"));
     assert!(!clean.contains("11111111-2222-3333-4444-555555555555"));
@@ -205,7 +208,8 @@ fn test_vmess_http_ssh_roundtrip_and_reverse_export() {
     let h1_re = parse_share_link(&h1_out).unwrap();
     assert_eq!(h1.protocol, h1_re.protocol);
 
-    let https_link = "https://secuser:secpass@proxy.example.com:8443?sni=proxy.example.com#Corp-HTTPS";
+    let https_link =
+        "https://secuser:secpass@proxy.example.com:8443?sni=proxy.example.com#Corp-HTTPS";
     let h2 = parse_share_link(https_link).expect("parse https proxy");
     if let ProtocolConfig::HttpProxy(cfg) = &h2.protocol {
         assert!(cfg.tls.enabled);
@@ -220,7 +224,8 @@ fn test_vmess_http_ssh_roundtrip_and_reverse_export() {
     assert!(export_vps_server_config(&h2, ServerExportTarget::XrayJson).is_ok());
 
     // 3. SSH proxy link roundtrip + reverse export unsupported error
-    let ssh_link = "ssh://ubuntu:s3cr3t@bastion.example.com:2222?host_key=ssh-ed25519+AAAA#Bastion-SSH";
+    let ssh_link =
+        "ssh://ubuntu:s3cr3t@bastion.example.com:2222?host_key=ssh-ed25519+AAAA#Bastion-SSH";
     let s1 = parse_share_link(ssh_link).expect("parse ssh link");
     assert_eq!(s1.protocol_kind(), ProtocolKind::Ssh);
     assert_eq!(s1.port, 2222);
@@ -478,7 +483,10 @@ fn test_new_sqlite_tables_vault_webdav_and_restore_bundle() {
     assert_eq!(after_restore.traffic_rules.len(), 1);
     assert_eq!(after_restore.rule_providers.len(), 1);
     assert_eq!(after_restore.on_demand_rules.len(), 1);
-    assert_eq!(after_restore.runtime.webdav.password, "WEBDAV_TOP_SECRET_PW");
+    assert_eq!(
+        after_restore.runtime.webdav.password,
+        "WEBDAV_TOP_SECRET_PW"
+    );
 
     // Verify backwards compatibility deserializing legacy UnifiedIrBundle JSON
     let legacy_json = r#"{"nodes":[],"chains":[],"app_rules":[],"runtime":{}}"#;
@@ -688,8 +696,8 @@ proxies:
         enabled: false,
         ..Default::default()
     };
-    let anchored_parsed =
-        parse_subscription_full(anchored_yaml, "锚点订阅", Some(&raw_pipe)).expect("parse merge key");
+    let anchored_parsed = parse_subscription_full(anchored_yaml, "锚点订阅", Some(&raw_pipe))
+        .expect("parse merge key");
     assert_eq!(anchored_parsed.nodes.len(), 2);
     // Default target must skip the bogus "剩余流量" placeholder and select the real Singapore node!
     assert_eq!(
@@ -738,7 +746,13 @@ fn test_batch_sqlite_transactions_and_probe_updates() {
 
     // Batch traffic rules & delete
     let rules: Vec<TrafficRule> = (0..100)
-        .map(|i| TrafficRule::new(TrafficRuleKind::DomainSuffix, format!("d{i}.com"), OutboundTarget::Direct))
+        .map(|i| {
+            TrafficRule::new(
+                TrafficRuleKind::DomainSuffix,
+                format!("d{i}.com"),
+                OutboundTarget::Direct,
+            )
+        })
         .collect();
     store.upsert_traffic_rules_batch(&rules).unwrap();
     assert_eq!(store.list_traffic_rules().unwrap().len(), 100);
@@ -786,8 +800,13 @@ fn test_security_remediation_crypto_uri_yaml_and_reverse() {
     assert_eq!(hy2.protocol, hy2_re.protocol);
 
     // 3. Deep link rejects non-http(s) URLs
-    assert!(extract_subscription_deep_link("clash://install-config?url=file:///etc/passwd").is_none());
-    assert!(extract_subscription_deep_link("coreflow://install-config?url=https://sub.example.com/a").is_some());
+    assert!(
+        extract_subscription_deep_link("clash://install-config?url=file:///etc/passwd").is_none()
+    );
+    assert!(
+        extract_subscription_deep_link("coreflow://install-config?url=https://sub.example.com/a")
+            .is_some()
+    );
 
     // 4. WireGuard conf with IPv6 endpoint and multiple [Peer] sections only uses first peer
     let wg_conf = r#"
@@ -867,10 +886,22 @@ rules:
         ..Default::default()
     };
     let parsed = parse_subscription_full(clash, "Sub", Some(&pipe)).unwrap();
-    assert_eq!(parsed.nodes.len(), 2, "distinct CDN nodes must not be deduplicated");
+    assert_eq!(
+        parsed.nodes.len(),
+        2,
+        "distinct CDN nodes must not be deduplicated"
+    );
     assert!(ProxyGroup::validate_dag(&parsed.proxy_groups).is_ok());
-    let root_grp = parsed.proxy_groups.iter().find(|g| g.name == "Root").unwrap();
-    assert_eq!(root_grp.sub_groups.len(), 1, "non-cyclic GoodChild edge must be preserved");
+    let root_grp = parsed
+        .proxy_groups
+        .iter()
+        .find(|g| g.name == "Root")
+        .unwrap();
+    assert_eq!(
+        root_grp.sub_groups.len(),
+        1,
+        "non-cyclic GoodChild edge must be preserved"
+    );
     assert!(!root_grp.include_reject, "PASS must not map to REJECT");
     assert_eq!(parsed.traffic_rules[0].kind, TrafficRuleKind::DomainRegex);
     assert_eq!(parsed.traffic_rules[0].payload, r"^foo{1,3}\.bar$");
@@ -895,15 +926,23 @@ rules:
     let db_path = dir.path().join("sec.db");
     let vault = SecretVault::from_provider(&InMemoryKeyProvider::random()).unwrap();
     let store = CoreFlowStore::open_with_vault(&db_path, vault).unwrap();
-    let sub = SubscriptionProfile::new("Private", "https://sub.example.com/api?token=SUPER_TOKEN_XYZ");
+    let sub = SubscriptionProfile::new(
+        "Private",
+        "https://sub.example.com/api?token=SUPER_TOKEN_XYZ",
+    );
     store.upsert_subscription(&sub).unwrap();
     let raw_conn = Connection::open(&db_path).unwrap();
     let raw_sub_json: String = raw_conn
-        .query_row("SELECT sub_json FROM subscriptions LIMIT 1", [], |r| r.get(0))
+        .query_row("SELECT sub_json FROM subscriptions LIMIT 1", [], |r| {
+            r.get(0)
+        })
         .unwrap();
     assert!(!raw_sub_json.contains("SUPER_TOKEN_XYZ"));
     let bundle = store.load_bundle().unwrap();
-    assert_eq!(bundle.subscriptions[0].url, "https://sub.example.com/api?token=SUPER_TOKEN_XYZ");
+    assert_eq!(
+        bundle.subscriptions[0].url,
+        "https://sub.example.com/api?token=SUPER_TOKEN_XYZ"
+    );
     let scrubbed = bundle.scrubbed_for_ipc();
     assert!(scrubbed.subscriptions[0].url.is_empty());
     assert!(EncryptedBackupFile::seal(&bundle, "12345").is_err());
@@ -925,7 +964,6 @@ rules:
         "/Applications/Google Chrome.app/Contents/MacOS/Google Chrome"
     ));
 }
-
 
 #[test]
 fn test_ir01_yaml_indentless_bomb_anchor_chars_and_post_budget() {
@@ -1000,8 +1038,7 @@ fn test_ir02_uri_base64_plus_and_slash_roundtrip() {
     assert_eq!(wg_node.protocol, wg_reparsed.protocol);
 
     // 2. Shadowsocks-2022 raw userinfo with `+` and `/` in Base64 PSK
-    let ss2022_uri =
-        "ss://2022-blake3-aes-256-gcm:YWJj+ZGVm/Z2hpamtsbW5vcHFyc3R1dnd4eXo=@198.51.100.20:8388#SS2022-Slash";
+    let ss2022_uri = "ss://2022-blake3-aes-256-gcm:YWJj+ZGVm/Z2hpamtsbW5vcHFyc3R1dnd4eXo=@198.51.100.20:8388#SS2022-Slash";
     let ss_node = parse_share_link(ss2022_uri).expect("parse ss2022 with + and / in key");
     if let ProtocolConfig::Shadowsocks(ref ss) = ss_node.protocol {
         assert_eq!(ss.password, "YWJj+ZGVm/Z2hpamtsbW5vcHFyc3R1dnd4eXo=");
@@ -1129,6 +1166,8 @@ fn test_ir04_debug_redaction_and_log_sanitizer() {
         protocol_version: 1,
         client_version: "0.1.2".to_string(),
         dev_token: Some("SECRET_DEV_TOKEN_ABC".to_string()),
+
+        ui_language: None,
     };
     assert!(!format!("{:?}", ipc_req).contains("SECRET_DEV_TOKEN_ABC"));
 
@@ -1149,8 +1188,14 @@ fn test_ir04_debug_redaction_and_log_sanitizer() {
     assert!(!sanitized.contains("2001:db8::"));
     assert!(!sanitized.contains("198.51.100.99"));
     assert!(!sanitized.contains("2606:4700::6810:85e5"));
-    assert!(sanitized.contains("[::1]:1080"), "IPv6 loopback must not be redacted");
-    assert!(sanitized.contains("fe80::1"), "link-local IPv6 must not be redacted");
+    assert!(
+        sanitized.contains("[::1]:1080"),
+        "IPv6 loopback must not be redacted"
+    );
+    assert!(
+        sanitized.contains("fe80::1"),
+        "link-local IPv6 must not be redacted"
+    );
 }
 
 #[test]
@@ -1213,7 +1258,11 @@ proxy-groups:
 
     // 1. TFO-Test-A and TFO-Test-B have distinct dial_opts (tfo=false vs tfo=true), so neither is deduped away
     assert_eq!(
-        parsed.nodes.iter().filter(|n| n.server == "198.51.100.50").count(),
+        parsed
+            .nodes
+            .iter()
+            .filter(|n| n.server == "198.51.100.50")
+            .count(),
         2,
         "deduplication must preserve nodes with distinct NodeDialOptions"
     );
@@ -1282,7 +1331,10 @@ fn test_ir07_ir15_reverse_export_completeness() {
     vless.reverse_hints.reality_handshake_dest = Some("handshake.example.com:8443".to_string());
     let sb_vless = export_vps_server_config(&vless, ServerExportTarget::SingBoxJson).unwrap();
     let sb_json: serde_json::Value = serde_json::from_str(&sb_vless.server_config).unwrap();
-    assert_eq!(sb_json["inbounds"][0]["tls"]["server_name"], "sni.example.com");
+    assert_eq!(
+        sb_json["inbounds"][0]["tls"]["server_name"],
+        "sni.example.com"
+    );
     assert_eq!(
         sb_json["inbounds"][0]["tls"]["reality"]["handshake"]["server"],
         "handshake.example.com"
@@ -1299,7 +1351,8 @@ fn test_ir07_ir15_reverse_export_completeness() {
     .unwrap();
     trojan_xhttp.reverse_hints.tls_cert_path = Some("/srv/custom-certs/fullchain.pem".to_string());
     trojan_xhttp.reverse_hints.tls_key_path = Some("/srv/custom-certs/privkey.pem".to_string());
-    let sb_trojan = export_vps_server_config(&trojan_xhttp, ServerExportTarget::SingBoxJson).unwrap();
+    let sb_trojan =
+        export_vps_server_config(&trojan_xhttp, ServerExportTarget::SingBoxJson).unwrap();
     assert!(
         sb_trojan
             .docker_compose
@@ -1307,7 +1360,10 @@ fn test_ir07_ir15_reverse_export_completeness() {
         "custom TLS directory must be volume-mounted in docker-compose.yml"
     );
     assert!(
-        sb_trojan.warnings.iter().any(|w| w.contains("XHTTP") || w.contains("xhttp")),
+        sb_trojan
+            .warnings
+            .iter()
+            .any(|w| w.contains("XHTTP") || w.contains("xhttp")),
         "sing-box reverse export must warn when degrading XHTTP transport"
     );
 
@@ -1321,8 +1377,12 @@ fn test_ir07_ir15_reverse_export_completeness() {
         });
     }
     let xray_socks = export_vps_server_config(&socks_tls, ServerExportTarget::XrayJson).unwrap();
-    let xray_socks_json: serde_json::Value = serde_json::from_str(&xray_socks.server_config).unwrap();
-    assert_eq!(xray_socks_json["inbounds"][0]["streamSettings"]["security"], "tls");
+    let xray_socks_json: serde_json::Value =
+        serde_json::from_str(&xray_socks.server_config).unwrap();
+    assert_eq!(
+        xray_socks_json["inbounds"][0]["streamSettings"]["security"],
+        "tls"
+    );
     let sb_socks = export_vps_server_config(&socks_tls, ServerExportTarget::SingBoxJson).unwrap();
     assert!(!sb_socks.warnings.is_empty());
 
@@ -1356,7 +1416,11 @@ fn test_ir07_ir15_reverse_export_completeness() {
         cfg.zero_rtt = true;
     }
     let tuic_sb = export_vps_server_config(&tuic, ServerExportTarget::SingBoxJson).unwrap();
-    assert!(tuic_sb.server_config.contains("\"zero_rtt_handshake\": true"));
+    assert!(
+        tuic_sb
+            .server_config
+            .contains("\"zero_rtt_handshake\": true")
+    );
 }
 
 #[test]
@@ -1433,7 +1497,9 @@ fn test_ir08_ir12_storage_cascades_chain_transport_and_wal_concurrency() {
         "group.internal",
         OutboundTarget::Group(group.id),
     );
-    store.upsert_traffic_rules_batch(&[tr_chain.clone(), tr_group.clone()]).unwrap();
+    store
+        .upsert_traffic_rules_batch(&[tr_chain.clone(), tr_group.clone()])
+        .unwrap();
 
     let mut rt_cfg = store.load_runtime_config().unwrap();
     rt_cfg.webdav.url = "https://dav.example.com/private-backup-folder".to_string();
@@ -1522,7 +1588,13 @@ fn test_ir08_ir12_storage_cascades_chain_transport_and_wal_concurrency() {
         .delete_subscription_with_children(sub.id, true)
         .unwrap();
     assert!(skipped_sub_nodes.is_empty());
-    assert!(store.list_nodes().unwrap().iter().all(|n| n.id != sub_node.id));
+    assert!(
+        store
+            .list_nodes()
+            .unwrap()
+            .iter()
+            .all(|n| n.id != sub_node.id)
+    );
     assert!(store.list_proxy_groups().unwrap().is_empty());
     assert!(store.list_subscriptions().unwrap().is_empty());
 
@@ -1613,7 +1685,9 @@ fn test_ir10_ir11_ir14_ir16_protocols_dial_opts_rules_and_ipc_contracts() {
     }
     assert_eq!(
         hy2_hop.protocol,
-        parse_share_link(&to_share_link(&hy2_hop).unwrap()).unwrap().protocol
+        parse_share_link(&to_share_link(&hy2_hop).unwrap())
+            .unwrap()
+            .protocol
     );
 
     let trojan_plain =
@@ -1704,7 +1778,10 @@ rules:
         .find(|p| p.name == "inline_rules")
         .unwrap();
     assert_eq!(inline_rp.format, "inline");
-    assert_eq!(inline_rp.inline_payload, vec!["DOMAIN-SUFFIX,internal.corp"]);
+    assert_eq!(
+        inline_rp.inline_payload,
+        vec!["DOMAIN-SUFFIX,internal.corp"]
+    );
 
     let file_rp = parsed
         .rule_providers
@@ -1713,7 +1790,12 @@ rules:
         .unwrap();
     assert_eq!(file_rp.file_path.as_deref(), Some("./rules/private.yaml"));
     let stem = RuleProvider::new_inline("../evil/../../name", "domain", vec![]).sanitized_stem();
-    assert!(!stem.contains('/') && !stem.contains("..") && stem.starts_with("evil") && stem.ends_with("name"));
+    assert!(
+        !stem.contains('/')
+            && !stem.contains("..")
+            && stem.starts_with("evil")
+            && stem.ends_with("name")
+    );
 
     assert_eq!(
         parsed.traffic_rules.len(),
@@ -1724,7 +1806,10 @@ rules:
         parsed.default_target,
         Some(OutboundTarget::Group(parsed.proxy_groups[0].id))
     );
-    assert_eq!(parsed.traffic_rules[0].kind, TrafficRuleKind::DomainWildcard);
+    assert_eq!(
+        parsed.traffic_rules[0].kind,
+        TrafficRuleKind::DomainWildcard
+    );
     assert_eq!(parsed.traffic_rules[1].kind, TrafficRuleKind::IpSuffix);
     assert_eq!(parsed.traffic_rules[2].kind, TrafficRuleKind::ProcessName);
     assert_eq!(parsed.traffic_rules[3].kind, TrafficRuleKind::ProcessPath);
@@ -1752,10 +1837,9 @@ rules:
     ));
 
     // Legacy SubscribeTelemetry `{enable_logs: true}` defaults `enable_traffic` and `enable_connections` to `true`
-    let legacy_sub: IpcRequest = serde_json::from_str(
-        r#"{"method":"subscribe_telemetry","params":{"enable_logs":true}}"#,
-    )
-    .unwrap();
+    let legacy_sub: IpcRequest =
+        serde_json::from_str(r#"{"method":"subscribe_telemetry","params":{"enable_logs":true}}"#)
+            .unwrap();
     assert!(matches!(
         legacy_sub,
         IpcRequest::SubscribeTelemetry {
@@ -1785,4 +1869,214 @@ rules:
     assert_eq!(legacy_ca.untrust_command, "");
     assert!(!legacy_ca.system_trusted);
     assert!(!legacy_ca.capture_enabled);
+}
+
+#[test]
+fn test_runtime_override_programs_are_sealed_and_tamper_resistant() {
+    let dir = tempdir().unwrap();
+    let db_path = dir.path().join("coreflow.db");
+    let provider = InMemoryKeyProvider::random();
+    let vault = SecretVault::from_provider(&provider).unwrap();
+    let store = CoreFlowStore::open_with_vault(&db_path, vault).unwrap();
+
+    let mut cfg = RuntimeConfig::default();
+    cfg.config_override.enabled = true;
+    cfg.config_override.js_enabled = true;
+    cfg.config_override.js_script =
+        "function main(c){ c.marker = 'SEALED_JS'; return c; }".to_string();
+    cfg.config_override.json_patch = r#"{"log":{"level":"warn"}}"#.to_string();
+    store.save_runtime_config(&cfg).unwrap();
+
+    let raw: String = Connection::open(&db_path)
+        .unwrap()
+        .query_row(
+            "SELECT value_json FROM runtime_settings WHERE key = 'runtime_config'",
+            [],
+            |row| row.get(0),
+        )
+        .unwrap();
+    assert!(!raw.contains("SEALED_JS"));
+    assert!(!raw.contains("\"level\""));
+
+    let loaded = store.load_runtime_config().unwrap();
+    assert!(loaded.config_override.js_script.contains("SEALED_JS"));
+    assert!(loaded.config_override.enabled && loaded.config_override.js_enabled);
+
+    // Editing the plaintext row cannot inject a different override program.
+    let mut tampered: serde_json::Value = serde_json::from_str(&raw).unwrap();
+    tampered["config_override"]["js_enabled"] = serde_json::json!(true);
+    tampered["config_override"]["js_script"] =
+        serde_json::json!("function main(c){ return EVIL; }");
+    Connection::open(&db_path)
+        .unwrap()
+        .execute(
+            "UPDATE runtime_settings SET value_json = ?1 WHERE key = 'runtime_config'",
+            [tampered.to_string()],
+        )
+        .unwrap();
+    let reloaded = store.load_runtime_config().unwrap();
+    assert!(reloaded.config_override.js_script.contains("SEALED_JS"));
+    assert!(!reloaded.config_override.js_script.contains("EVIL"));
+}
+
+#[test]
+fn test_clash_relay_dialer_proxy_and_proxy_providers_topology() {
+    let yaml = r#"
+proxies:
+  - { name: entry, type: socks5, server: 1.1.1.1, port: 1080 }
+  - { name: exit, type: socks5, server: 2.2.2.2, port: 1080 }
+  - { name: via-entry, type: socks5, server: 3.3.3.3, port: 1080, dialer-proxy: entry }
+  - { name: loop-a, type: socks5, server: 4.4.4.4, port: 1080, dialer-proxy: loop-b }
+  - { name: loop-b, type: socks5, server: 5.5.5.5, port: 1080, dialer-proxy: loop-a }
+proxy-providers:
+  airport:
+    type: http
+    url: https://example.com/provider.yaml
+    path: ./providers/airport.yaml
+  local-only:
+    type: file
+    path: ./providers/local.yaml
+proxy-groups:
+  - { name: Relay, type: relay, proxies: [entry, exit] }
+  - { name: Auto, type: url-test, use: [airport], proxies: [exit] }
+  - { name: Proxy, type: select, proxies: [Relay, Auto, DIRECT] }
+rules:
+  - DOMAIN-SUFFIX,example.org,Relay
+  - MATCH,Proxy
+"#;
+    let topo = parse_subscription_topology(yaml).unwrap();
+    assert_eq!(topo.chains.len(), 1, "relay must become a chain");
+    let chain = &topo.chains[0];
+    let name_of = |id: &NodeId| {
+        topo.nodes
+            .iter()
+            .find(|n| n.id == *id)
+            .unwrap()
+            .name
+            .clone()
+    };
+    assert_eq!(
+        chain.hops.iter().map(name_of).collect::<Vec<_>>(),
+        vec!["entry", "exit"]
+    );
+    assert!(!topo.proxy_groups.iter().any(|g| g.name == "Relay"));
+    let proxy = topo
+        .proxy_groups
+        .iter()
+        .find(|g| g.name == "Proxy")
+        .unwrap();
+    assert_eq!(proxy.chains, vec![chain.id]);
+    assert!(
+        topo.traffic_rules
+            .iter()
+            .any(|r| r.target == OutboundTarget::Chain(chain.id))
+    );
+    assert_eq!(
+        topo.proxy_providers,
+        vec![(
+            "airport".to_string(),
+            "https://example.com/provider.yaml".to_string()
+        )]
+    );
+
+    let entry_id = topo.nodes.iter().find(|n| n.name == "entry").unwrap().id;
+    let via = topo.nodes.iter().find(|n| n.name == "via-entry").unwrap();
+    assert_eq!(via.dial_opts.dialer, Some(OutboundTarget::Node(entry_id)));
+    for looping in ["loop-a", "loop-b"] {
+        let n = topo.nodes.iter().find(|n| n.name == looping).unwrap();
+        assert!(n.dial_opts.dialer.is_none(), "dialer loop must be broken");
+    }
+
+    let provider_payload =
+        "proxies:\n  - { name: p1, type: socks5, server: 9.9.9.9, port: 1080 }\n".to_string();
+    let parsed = finalize_subscription(
+        topo,
+        &[("airport".to_string(), provider_payload)],
+        "机场",
+        None,
+    )
+    .unwrap();
+    let p1 = parsed
+        .nodes
+        .iter()
+        .find(|n| n.name == "p1")
+        .expect("provider node merged");
+    let auto = parsed
+        .proxy_groups
+        .iter()
+        .find(|g| g.name == "Auto")
+        .unwrap();
+    assert!(auto.members.contains(&p1.id));
+    assert!(parsed.nodes.iter().all(|n| n.group == "机场"));
+}
+
+/// Deterministic mutation fuzzing of the untrusted-input parsers (share links, Clash / sing-box
+/// subscriptions, Base64 payloads): any input must yield `Ok` or `Err`, never a panic or hang.
+#[test]
+fn test_parsers_survive_randomized_and_mutated_inputs() {
+    struct XorShift(u64);
+    impl XorShift {
+        fn next(&mut self) -> u64 {
+            self.0 ^= self.0 << 13;
+            self.0 ^= self.0 >> 7;
+            self.0 ^= self.0 << 17;
+            self.0
+        }
+        fn below(&mut self, n: usize) -> usize {
+            (self.next() % n as u64) as usize
+        }
+    }
+
+    let seeds: Vec<String> = vec![
+        "vless://11111111-2222-3333-4444-555555555555@jp.example.com:443?encryption=none&security=reality&sni=a.com&pbk=k&sid=ab&type=grpc&serviceName=x#JP".into(),
+        "vmess://eyJ2IjoiMiIsInBzIjoiSEsiLCJhZGQiOiJoay5leGFtcGxlLmNvbSIsInBvcnQiOiI0NDMiLCJpZCI6IjExMTExMTExLTIyMjItMzMzMy00NDQ0LTU1NTU1NTU1NTU1NSIsIm5ldCI6IndzIn0=".into(),
+        "ss://YWVzLTI1Ni1nY206cGFzcw@1.2.3.4:8388#SS".into(),
+        "hysteria2://pw@[2001:db8::1]:443?sni=h.example.com&mport=2000-3000#H2".into(),
+        "tuic://u:p@t.example.com:443?alpn=h3#T".into(),
+        "wireguard://cHJpdg==@wg.example.com:51820?publickey=cHVi&address=10.0.0.2/32#WG".into(),
+        "ssr://MS4yLjMuNDo4Mzg4Om9yaWdpbjphZXMtMjU2LWNmYjpwbGFpbjpjR0Z6Y3cvP3JlbWFya3M9VTFOUw".into(),
+        "proxies:\n  - { name: a, type: ss, server: 1.1.1.1, port: 1, cipher: aes-128-gcm, password: p }\nproxy-groups:\n  - { name: G, type: relay, proxies: [a, a] }\nrules:\n  - MATCH,G\n".into(),
+        r#"{"outbounds":[{"type":"vless","tag":"v","server":"v.example.com","server_port":443,"uuid":"11111111-2222-3333-4444-555555555555"}]}"#.into(),
+    ];
+    let alphabet: &[u8] = b"abcXYZ019:/@?#&=%[]{}()<>,.;'\"\\ \n\t-_+*!~|`^$\x00\xff";
+    let mut rng = XorShift(0x9E37_79B9_7F4A_7C15);
+
+    for round in 0..1500 {
+        let mut input: Vec<u8> = seeds[round % seeds.len()].clone().into_bytes();
+        for _ in 0..(1 + rng.below(6)) {
+            match rng.below(4) {
+                0 if !input.is_empty() => {
+                    let at = rng.below(input.len());
+                    input[at] = alphabet[rng.below(alphabet.len())];
+                }
+                1 => {
+                    let at = rng.below(input.len() + 1);
+                    input.insert(at, alphabet[rng.below(alphabet.len())]);
+                }
+                2 if !input.is_empty() => {
+                    let at = rng.below(input.len());
+                    let len = rng.below(input.len() - at + 1);
+                    input.drain(at..at + len);
+                }
+                _ => {
+                    let other = seeds[rng.below(seeds.len())].as_bytes();
+                    let cut = rng.below(other.len() + 1);
+                    input.extend_from_slice(&other[..cut]);
+                }
+            }
+        }
+        let text = String::from_utf8_lossy(&input).into_owned();
+        let _ = parse_share_link(&text);
+        let _ = parse_subscription_payload(&text, "fuzz");
+        let _ = parse_subscription_full(&text, "fuzz", None);
+        let _ = parse_subscription_topology(&text);
+    }
+
+    for _ in 0..300 {
+        let len = rng.below(512);
+        let bytes: Vec<u8> = (0..len).map(|_| (rng.next() & 0xff) as u8).collect();
+        let text = String::from_utf8_lossy(&bytes).into_owned();
+        let _ = parse_share_link(&text);
+        let _ = parse_subscription_full(&text, "fuzz", None);
+    }
 }

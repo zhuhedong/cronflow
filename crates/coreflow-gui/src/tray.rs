@@ -316,10 +316,7 @@ fn build_dynamic_menu(
     let _ = menu.append(&PredefinedMenuItem::separator());
 
     // 1. Routing Mode Submenu
-    let mode_submenu = Submenu::new(
-        format_mode_submenu_label(lang, snap.routing_mode),
-        true,
-    );
+    let mode_submenu = Submenu::new(format_mode_submenu_label(lang, snap.routing_mode), true);
     let mut routing_items = Vec::with_capacity(3);
     for mode in RoutingMode::all() {
         let chk = CheckMenuItem::new(
@@ -439,7 +436,11 @@ fn build_dynamic_menu(
     let _ = menu.append(&item_copy_env);
 
     let item_recover = MenuItem::new(
-        tr(lang, "Fail-Safe 恢复宿主机网络", "Fail-Safe Network Recovery"),
+        tr(
+            lang,
+            "Fail-Safe 恢复宿主机网络",
+            "Fail-Safe Network Recovery",
+        ),
         true,
         None,
     );

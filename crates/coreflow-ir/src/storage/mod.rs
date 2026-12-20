@@ -31,7 +31,10 @@ fn harden_unix_mode(path: &Path, mode: u32) {
     #[cfg(unix)]
     {
         use std::os::unix::fs::PermissionsExt;
-        if path.symlink_metadata().is_ok_and(|m| !m.file_type().is_symlink()) {
+        if path
+            .symlink_metadata()
+            .is_ok_and(|m| !m.file_type().is_symlink())
+        {
             let _ = fs::set_permissions(path, fs::Permissions::from_mode(mode));
         }
     }
@@ -62,8 +65,12 @@ impl CoreFlowStore {
 
     pub fn open_default() -> Result<Self> {
         let dir = Self::default_data_dir();
-        fs::create_dir_all(&dir)
-            .map_err(|e| IrError::Storage(format!("创建数据目录失败: {e}")))?;
+        fs::create_dir_all(&dir).map_err(|e| {
+            IrError::Storage(crate::trf!(
+                "创建数据目录失败: {e}",
+                "Failed to create the data directory: {e}"
+            ))
+        })?;
         harden_unix_mode(&dir, 0o700);
         let vault = SecretVault::open_default(&dir)?;
         Self::open_with_vault(dir.join("coreflow.db"), vault)
@@ -76,19 +83,32 @@ impl CoreFlowStore {
             && let Some(parent) = db_path.parent()
             && !parent.as_os_str().is_empty()
         {
-            fs::create_dir_all(parent)
-                .map_err(|e| IrError::Storage(format!("创建数据库目录失败: {e}")))?;
+            fs::create_dir_all(parent).map_err(|e| {
+                IrError::Storage(crate::trf!(
+                    "创建数据库目录失败: {e}",
+                    "Failed to create the database directory: {e}"
+                ))
+            })?;
             harden_unix_mode(parent, 0o700);
         }
-        let conn = Connection::open(&db_path)
-            .map_err(|e| IrError::Storage(format!("打开 SQLite 数据库失败: {e}")))?;
+        let conn = Connection::open(&db_path).map_err(|e| {
+            IrError::Storage(crate::trf!(
+                "打开 SQLite 数据库失败: {e}",
+                "Failed to open the SQLite database: {e}"
+            ))
+        })?;
         conn.execute_batch(
             "PRAGMA busy_timeout = 5000;
              PRAGMA journal_mode = WAL;
              PRAGMA synchronous = NORMAL;
              PRAGMA foreign_keys = ON;",
         )
-        .map_err(|e| IrError::Storage(format!("配置 SQLite WAL 失败: {e}")))?;
+        .map_err(|e| {
+            IrError::Storage(crate::trf!(
+                "配置 SQLite WAL 失败: {e}",
+                "Failed to configure SQLite WAL: {e}"
+            ))
+        })?;
         if !is_memory {
             harden_unix_mode(&db_path, 0o600);
             if let Some(name) = db_path.file_name().and_then(|s| s.to_str()) {
@@ -142,9 +162,12 @@ impl CoreFlowStore {
 
     fn migrate(&self) -> Result<()> {
         let mut conn = self.conn.lock();
-        let tx = conn
-            .transaction()
-            .map_err(|e| IrError::Storage(format!("开启迁移事务失败: {e}")))?;
+        let tx = conn.transaction().map_err(|e| {
+            IrError::Storage(crate::trf!(
+                "开启迁移事务失败: {e}",
+                "Failed to begin the migration transaction: {e}"
+            ))
+        })?;
 
         tx.execute_batch(
             "CREATE TABLE IF NOT EXISTS schema_meta (
@@ -152,7 +175,12 @@ impl CoreFlowStore {
                 value TEXT NOT NULL
             );",
         )
-        .map_err(|e| IrError::Storage(format!("初始化 schema_meta 失败: {e}")))?;
+        .map_err(|e| {
+            IrError::Storage(crate::trf!(
+                "初始化 schema_meta 失败: {e}",
+                "Failed to initialize schema_meta: {e}"
+            ))
+        })?;
 
         let existing_ver: Option<u32> = tx
             .query_row(
@@ -161,14 +189,20 @@ impl CoreFlowStore {
                 |row| row.get::<_, String>(0),
             )
             .optional()
-            .map_err(|e| IrError::Storage(format!("读取数据库版本失败: {e}")))?
+            .map_err(|e| {
+                IrError::Storage(crate::trf!(
+                    "读取数据库版本失败: {e}",
+                    "Failed to read the database version: {e}"
+                ))
+            })?
             .and_then(|v| v.trim().parse::<u32>().ok());
 
         if let Some(ver) = existing_ver
             && ver > CURRENT_SCHEMA_VERSION
         {
-            return Err(IrError::Storage(format!(
-                "数据库架构版本 v{ver} 高于当前程序支持的版本 v{CURRENT_SCHEMA_VERSION}，请升级 CoreFlow"
+            return Err(IrError::Storage(crate::trf!(
+                "数据库架构版本 v{ver} 高于当前程序支持的版本 v{CURRENT_SCHEMA_VERSION}，请升级 CoreFlow",
+                "Database schema v{ver} is newer than the supported v{CURRENT_SCHEMA_VERSION}; upgrade CoreFlow"
             )));
         }
 
@@ -258,16 +292,30 @@ impl CoreFlowStore {
                 updated_at TEXT NOT NULL
             );",
         )
-        .map_err(|e| IrError::Storage(format!("执行数据库迁移失败: {e}")))?;
+        .map_err(|e| {
+            IrError::Storage(crate::trf!(
+                "执行数据库迁移失败: {e}",
+                "Database migration failed: {e}"
+            ))
+        })?;
 
         tx.execute(
             "INSERT OR REPLACE INTO schema_meta (key, value) VALUES ('version', ?1)",
             params![CURRENT_SCHEMA_VERSION.to_string()],
         )
-        .map_err(|e| IrError::Storage(format!("更新数据库版本号失败: {e}")))?;
+        .map_err(|e| {
+            IrError::Storage(crate::trf!(
+                "更新数据库版本号失败: {e}",
+                "Failed to update the database version: {e}"
+            ))
+        })?;
 
-        tx.commit()
-            .map_err(|e| IrError::Storage(format!("提交数据库迁移事务失败: {e}")))?;
+        tx.commit().map_err(|e| {
+            IrError::Storage(crate::trf!(
+                "提交数据库迁移事务失败: {e}",
+                "Failed to commit the migration transaction: {e}"
+            ))
+        })?;
         Ok(())
     }
 
@@ -289,7 +337,9 @@ impl CoreFlowStore {
         let groups = Self::read_proxy_groups_with_conn(tx)?;
         {
             let mut upd = tx
-                .prepare_cached("UPDATE proxy_groups SET group_json = ?1, updated_at = ?2 WHERE id = ?3")
+                .prepare_cached(
+                    "UPDATE proxy_groups SET group_json = ?1, updated_at = ?2 WHERE id = ?3",
+                )
                 .map_err(|e| IrError::Storage(e.to_string()))?;
             for mut g in groups {
                 let mut changed = false;
@@ -322,7 +372,9 @@ impl CoreFlowStore {
         let app_rules = Self::read_app_rules_with_conn(tx)?;
         {
             let mut upd = tx
-                .prepare_cached("UPDATE app_rules SET rule_json = ?1, updated_at = ?2 WHERE id = ?3")
+                .prepare_cached(
+                    "UPDATE app_rules SET rule_json = ?1, updated_at = ?2 WHERE id = ?3",
+                )
                 .map_err(|e| IrError::Storage(e.to_string()))?;
             for mut r in app_rules {
                 if target_is_deleted(&r.target, deleted_nodes, deleted_groups, deleted_chains) {
@@ -362,7 +414,9 @@ impl CoreFlowStore {
                 .collect::<std::result::Result<Vec<_>, _>>()
                 .map_err(|e| IrError::Storage(e.to_string()))?;
             let mut upd = tx
-                .prepare_cached("UPDATE subscriptions SET sub_json = ?1, updated_at = ?2 WHERE id = ?3")
+                .prepare_cached(
+                    "UPDATE subscriptions SET sub_json = ?1, updated_at = ?2 WHERE id = ?3",
+                )
                 .map_err(|e| IrError::Storage(e.to_string()))?;
             for (id_str, raw_json) in rows {
                 let mut sub: SubscriptionProfile = serde_json::from_str(&raw_json)
@@ -448,7 +502,8 @@ impl CoreFlowStore {
                 Utc::now().to_rfc3339(),
             ],
         )
-        .map_err(|e| IrError::Storage(format!("保存节点失败: {e}")))?;
+        .map_err(|e| IrError::Storage(crate::trf!("保存节点失败: {e}",
+"Failed to save the node: {e}")))?;
         Ok(())
     }
 
@@ -458,18 +513,25 @@ impl CoreFlowStore {
 
     pub fn delete_node(&self, node_id: NodeId) -> Result<()> {
         let mut conn = self.conn.lock();
-        let tx = conn
-            .transaction()
-            .map_err(|e| IrError::Storage(format!("开启删除节点事务失败: {e}")))?;
+        let tx = conn.transaction().map_err(|e| {
+            IrError::Storage(crate::trf!(
+                "开启删除节点事务失败: {e}",
+                "Failed to begin the node deletion transaction: {e}"
+            ))
+        })?;
         let chains = Self::read_chains_with_conn(&tx)?;
         if let Some(used) = chains.iter().find(|c| c.hops.contains(&node_id)) {
-            return Err(IrError::InvalidChain(format!(
+            return Err(IrError::InvalidChain(crate::trf!(
                 "节点正被链式代理「{}」引用，请先调整或删除对应链路",
+                "The node is used by proxy chain \"{}\"; edit or delete that chain first",
                 used.name
             )));
         }
-        tx.execute("DELETE FROM nodes WHERE id = ?1", params![node_id.to_string()])
-            .map_err(|e| IrError::Storage(e.to_string()))?;
+        tx.execute(
+            "DELETE FROM nodes WHERE id = ?1",
+            params![node_id.to_string()],
+        )
+        .map_err(|e| IrError::Storage(e.to_string()))?;
         tx.execute(
             "DELETE FROM latency_history WHERE node_id = ?1",
             params![node_id.to_string()],
@@ -485,8 +547,12 @@ impl CoreFlowStore {
             &HashSet::new(),
         )?;
 
-        tx.commit()
-            .map_err(|e| IrError::Storage(format!("提交删除节点事务失败: {e}")))?;
+        tx.commit().map_err(|e| {
+            IrError::Storage(crate::trf!(
+                "提交删除节点事务失败: {e}",
+                "Failed to commit the node deletion: {e}"
+            ))
+        })?;
         Ok(())
     }
 
@@ -506,9 +572,12 @@ impl CoreFlowStore {
         }
 
         let mut conn = self.conn.lock();
-        let tx = conn
-            .transaction()
-            .map_err(|e| IrError::Storage(format!("开启节点批量事务失败: {e}")))?;
+        let tx = conn.transaction().map_err(|e| {
+            IrError::Storage(crate::trf!(
+                "开启节点批量事务失败: {e}",
+                "Failed to begin the node batch transaction: {e}"
+            ))
+        })?;
         {
             let mut stmt = tx
                 .prepare_cached(
@@ -534,11 +603,20 @@ impl CoreFlowStore {
                     node.created_at.to_rfc3339(),
                     &now,
                 ])
-                .map_err(|e| IrError::Storage(format!("批量保存节点失败: {e}")))?;
+                .map_err(|e| {
+                    IrError::Storage(crate::trf!(
+                        "批量保存节点失败: {e}",
+                        "Failed to save nodes: {e}"
+                    ))
+                })?;
             }
         }
-        tx.commit()
-            .map_err(|e| IrError::Storage(format!("提交节点批量事务失败: {e}")))?;
+        tx.commit().map_err(|e| {
+            IrError::Storage(crate::trf!(
+                "提交节点批量事务失败: {e}",
+                "Failed to commit the node batch: {e}"
+            ))
+        })?;
         Ok(())
     }
 
@@ -549,9 +627,12 @@ impl CoreFlowStore {
             return Ok(Vec::new());
         }
         let mut conn = self.conn.lock();
-        let tx = conn
-            .transaction()
-            .map_err(|e| IrError::Storage(format!("开启节点批量删除事务失败: {e}")))?;
+        let tx = conn.transaction().map_err(|e| {
+            IrError::Storage(crate::trf!(
+                "开启节点批量删除事务失败: {e}",
+                "Failed to begin the node batch deletion: {e}"
+            ))
+        })?;
         let chains = Self::read_chains_with_conn(&tx)?;
         let chain_hops: HashSet<NodeId> =
             chains.iter().flat_map(|c| c.hops.iter().copied()).collect();
@@ -584,8 +665,12 @@ impl CoreFlowStore {
             &HashSet::new(),
             &HashSet::new(),
         )?;
-        tx.commit()
-            .map_err(|e| IrError::Storage(format!("提交节点批量删除事务失败: {e}")))?;
+        tx.commit().map_err(|e| {
+            IrError::Storage(crate::trf!(
+                "提交节点批量删除事务失败: {e}",
+                "Failed to commit the node batch deletion: {e}"
+            ))
+        })?;
         Ok(skipped_chain_nodes)
     }
 
@@ -608,9 +693,12 @@ impl CoreFlowStore {
         }
 
         let mut conn = self.conn.lock();
-        let tx = conn
-            .transaction()
-            .map_err(|e| IrError::Storage(format!("开启测速回写事务失败: {e}")))?;
+        let tx = conn.transaction().map_err(|e| {
+            IrError::Storage(crate::trf!(
+                "开启测速回写事务失败: {e}",
+                "Failed to begin the latency write-back transaction: {e}"
+            ))
+        })?;
         {
             let mut upd_stmt = tx
                 .prepare_cached("UPDATE nodes SET public_json = ?1, updated_at = ?2 WHERE id = ?3")
@@ -638,8 +726,12 @@ impl CoreFlowStore {
             }
             Self::prune_latency_history_in_tx(&tx)?;
         }
-        tx.commit()
-            .map_err(|e| IrError::Storage(format!("提交测速回写事务失败: {e}")))?;
+        tx.commit().map_err(|e| {
+            IrError::Storage(crate::trf!(
+                "提交测速回写事务失败: {e}",
+                "Failed to commit the latency write-back: {e}"
+            ))
+        })?;
         Ok(())
     }
 
@@ -733,9 +825,12 @@ impl CoreFlowStore {
             serde_json::to_string(chain).map_err(|e| IrError::Serialization(e.to_string()))?;
         let hop_ids: HashSet<NodeId> = chain.hops.iter().copied().collect();
         let mut conn = self.conn.lock();
-        let tx = conn
-            .transaction()
-            .map_err(|e| IrError::Storage(format!("开启链式代理事务失败: {e}")))?;
+        let tx = conn.transaction().map_err(|e| {
+            IrError::Storage(crate::trf!(
+                "开启链式代理事务失败: {e}",
+                "Failed to begin the proxy chain transaction: {e}"
+            ))
+        })?;
         let hop_nodes = Self::read_public_nodes_by_ids_with_conn(&tx, &hop_ids)?;
         chain.validate(&hop_nodes)?;
         tx.execute(
@@ -753,9 +848,18 @@ impl CoreFlowStore {
                 Utc::now().to_rfc3339(),
             ],
         )
-        .map_err(|e| IrError::Storage(format!("保存链式代理失败: {e}")))?;
-        tx.commit()
-            .map_err(|e| IrError::Storage(format!("提交链式代理事务失败: {e}")))?;
+        .map_err(|e| {
+            IrError::Storage(crate::trf!(
+                "保存链式代理失败: {e}",
+                "Failed to save the proxy chain: {e}"
+            ))
+        })?;
+        tx.commit().map_err(|e| {
+            IrError::Storage(crate::trf!(
+                "提交链式代理事务失败: {e}",
+                "Failed to commit the proxy chain: {e}"
+            ))
+        })?;
         Ok(())
     }
 
@@ -765,9 +869,12 @@ impl CoreFlowStore {
 
     pub fn delete_chain(&self, chain_id: ChainId) -> Result<()> {
         let mut conn = self.conn.lock();
-        let tx = conn
-            .transaction()
-            .map_err(|e| IrError::Storage(format!("开启删除链路事务失败: {e}")))?;
+        let tx = conn.transaction().map_err(|e| {
+            IrError::Storage(crate::trf!(
+                "开启删除链路事务失败: {e}",
+                "Failed to begin the chain deletion transaction: {e}"
+            ))
+        })?;
         tx.execute(
             "DELETE FROM proxy_chains WHERE id = ?1",
             params![chain_id.to_string()],
@@ -781,8 +888,12 @@ impl CoreFlowStore {
             &HashSet::new(),
             &deleted_chains,
         )?;
-        tx.commit()
-            .map_err(|e| IrError::Storage(format!("提交删除链路事务失败: {e}")))?;
+        tx.commit().map_err(|e| {
+            IrError::Storage(crate::trf!(
+                "提交删除链路事务失败: {e}",
+                "Failed to commit the chain deletion: {e}"
+            ))
+        })?;
         Ok(())
     }
 
@@ -806,7 +917,8 @@ impl CoreFlowStore {
     }
 
     pub fn upsert_app_rule(&self, rule: &AppRule) -> Result<()> {
-        let json = serde_json::to_string(rule).map_err(|e| IrError::Serialization(e.to_string()))?;
+        let json =
+            serde_json::to_string(rule).map_err(|e| IrError::Serialization(e.to_string()))?;
         let conn = self.conn.lock();
         conn.execute(
             "INSERT INTO app_rules (id, priority, enabled, rule_json, created_at, updated_at)
@@ -825,7 +937,12 @@ impl CoreFlowStore {
                 Utc::now().to_rfc3339(),
             ],
         )
-        .map_err(|e| IrError::Storage(format!("保存应用分流规则失败: {e}")))?;
+        .map_err(|e| {
+            IrError::Storage(crate::trf!(
+                "保存应用分流规则失败: {e}",
+                "Failed to save the app rule: {e}"
+            ))
+        })?;
         Ok(())
     }
 
@@ -851,9 +968,12 @@ impl CoreFlowStore {
         let kind_str = binary.kind.binary_name();
         let id_str = binary.id.to_string();
         let mut conn = self.conn.lock();
-        let tx = conn
-            .transaction()
-            .map_err(|e| IrError::Storage(format!("开启内核资产事务失败: {e}")))?;
+        let tx = conn.transaction().map_err(|e| {
+            IrError::Storage(crate::trf!(
+                "开启内核资产事务失败: {e}",
+                "Failed to begin the core asset transaction: {e}"
+            ))
+        })?;
 
         if binary.is_active {
             let siblings: Vec<(String, String)> = {
@@ -896,8 +1016,12 @@ impl CoreFlowStore {
             ],
         )
         .map_err(|e| IrError::Storage(e.to_string()))?;
-        tx.commit()
-            .map_err(|e| IrError::Storage(format!("提交内核资产事务失败: {e}")))?;
+        tx.commit().map_err(|e| {
+            IrError::Storage(crate::trf!(
+                "提交内核资产事务失败: {e}",
+                "Failed to commit the core assets: {e}"
+            ))
+        })?;
         Ok(())
     }
 
@@ -923,8 +1047,11 @@ impl CoreFlowStore {
 
     pub fn delete_core_binary(&self, id: Uuid) -> Result<()> {
         let conn = self.conn.lock();
-        conn.execute("DELETE FROM core_binaries WHERE id = ?1", params![id.to_string()])
-            .map_err(|e| IrError::Storage(e.to_string()))?;
+        conn.execute(
+            "DELETE FROM core_binaries WHERE id = ?1",
+            params![id.to_string()],
+        )
+        .map_err(|e| IrError::Storage(e.to_string()))?;
         Ok(())
     }
 
@@ -945,9 +1072,12 @@ impl CoreFlowStore {
         let now = Utc::now().to_rfc3339();
 
         let mut conn = self.conn.lock();
-        let tx = conn
-            .transaction()
-            .map_err(|e| IrError::Storage(format!("开启订阅保存事务失败: {e}")))?;
+        let tx = conn.transaction().map_err(|e| {
+            IrError::Storage(crate::trf!(
+                "开启订阅保存事务失败: {e}",
+                "Failed to begin the subscription save transaction: {e}"
+            ))
+        })?;
         tx.execute(
             "INSERT INTO subscriptions (id, name, enabled, sub_json, updated_at)
              VALUES (?1, ?2, ?3, ?4, ?5)
@@ -956,9 +1086,20 @@ impl CoreFlowStore {
                 enabled = excluded.enabled,
                 sub_json = excluded.sub_json,
                 updated_at = excluded.updated_at",
-            params![sub.id.to_string(), sub.name, i32::from(sub.enabled), json, &now],
+            params![
+                sub.id.to_string(),
+                sub.name,
+                i32::from(sub.enabled),
+                json,
+                &now
+            ],
         )
-        .map_err(|e| IrError::Storage(format!("保存机场订阅失败: {e}")))?;
+        .map_err(|e| {
+            IrError::Storage(crate::trf!(
+                "保存机场订阅失败: {e}",
+                "Failed to save the subscription: {e}"
+            ))
+        })?;
         if let Some(blob) = url_blob {
             tx.execute(
                 "INSERT INTO secret_kv (key, secret_blob, updated_at)
@@ -968,13 +1109,22 @@ impl CoreFlowStore {
                     updated_at = excluded.updated_at",
                 params![secret_key, blob, &now],
             )
-            .map_err(|e| IrError::Storage(format!("保存订阅加密地址失败: {e}")))?;
+            .map_err(|e| {
+                IrError::Storage(crate::trf!(
+                    "保存订阅加密地址失败: {e}",
+                    "Failed to save the encrypted subscription URL: {e}"
+                ))
+            })?;
         } else {
             tx.execute("DELETE FROM secret_kv WHERE key = ?1", params![secret_key])
                 .map_err(|e| IrError::Storage(e.to_string()))?;
         }
-        tx.commit()
-            .map_err(|e| IrError::Storage(format!("提交订阅保存事务失败: {e}")))?;
+        tx.commit().map_err(|e| {
+            IrError::Storage(crate::trf!(
+                "提交订阅保存事务失败: {e}",
+                "Failed to commit the subscription: {e}"
+            ))
+        })?;
         Ok(())
     }
 
@@ -1029,9 +1179,12 @@ impl CoreFlowStore {
     ) -> Result<Vec<NodeId>> {
         let now = Utc::now().to_rfc3339();
         let mut conn = self.conn.lock();
-        let tx = conn
-            .transaction()
-            .map_err(|e| IrError::Storage(format!("开启订阅删除事务失败: {e}")))?;
+        let tx = conn.transaction().map_err(|e| {
+            IrError::Storage(crate::trf!(
+                "开启订阅删除事务失败: {e}",
+                "Failed to begin the subscription deletion: {e}"
+            ))
+        })?;
 
         let sub_opt: Option<SubscriptionProfile> = tx
             .query_row(
@@ -1229,8 +1382,12 @@ impl CoreFlowStore {
             )?;
         }
 
-        tx.commit()
-            .map_err(|e| IrError::Storage(format!("提交订阅删除事务失败: {e}")))?;
+        tx.commit().map_err(|e| {
+            IrError::Storage(crate::trf!(
+                "提交订阅删除事务失败: {e}",
+                "Failed to commit the subscription deletion: {e}"
+            ))
+        })?;
         Ok(skipped_chain_nodes)
     }
 
@@ -1257,9 +1414,12 @@ impl CoreFlowStore {
         let json =
             serde_json::to_string(group).map_err(|e| IrError::Serialization(e.to_string()))?;
         let mut conn = self.conn.lock();
-        let tx = conn
-            .transaction()
-            .map_err(|e| IrError::Storage(format!("开启策略组事务失败: {e}")))?;
+        let tx = conn.transaction().map_err(|e| {
+            IrError::Storage(crate::trf!(
+                "开启策略组事务失败: {e}",
+                "Failed to begin the group transaction: {e}"
+            ))
+        })?;
         let mut merged = Self::read_proxy_groups_with_conn(&tx)?;
         merged.retain(|g| g.id != group.id);
         merged.push(group.clone());
@@ -1278,9 +1438,18 @@ impl CoreFlowStore {
                 Utc::now().to_rfc3339(),
             ],
         )
-        .map_err(|e| IrError::Storage(format!("保存策略组失败: {e}")))?;
-        tx.commit()
-            .map_err(|e| IrError::Storage(format!("提交策略组事务失败: {e}")))?;
+        .map_err(|e| {
+            IrError::Storage(crate::trf!(
+                "保存策略组失败: {e}",
+                "Failed to save the group: {e}"
+            ))
+        })?;
+        tx.commit().map_err(|e| {
+            IrError::Storage(crate::trf!(
+                "提交策略组事务失败: {e}",
+                "Failed to commit the group: {e}"
+            ))
+        })?;
         Ok(())
     }
 
@@ -1299,14 +1468,17 @@ impl CoreFlowStore {
         let now = Utc::now().to_rfc3339();
         let mut prepared = Vec::with_capacity(groups.len());
         for group in groups {
-            let json = serde_json::to_string(group)
-                .map_err(|e| IrError::Serialization(e.to_string()))?;
+            let json =
+                serde_json::to_string(group).map_err(|e| IrError::Serialization(e.to_string()))?;
             prepared.push((group, json));
         }
         let mut conn = self.conn.lock();
-        let tx = conn
-            .transaction()
-            .map_err(|e| IrError::Storage(format!("开启策略组批量事务失败: {e}")))?;
+        let tx = conn.transaction().map_err(|e| {
+            IrError::Storage(crate::trf!(
+                "开启策略组批量事务失败: {e}",
+                "Failed to begin the group batch transaction: {e}"
+            ))
+        })?;
         let incoming_ids: HashSet<GroupId> = groups.iter().map(|g| g.id).collect();
         let mut merged = Self::read_proxy_groups_with_conn(&tx)?;
         merged.retain(|g| !incoming_ids.contains(&g.id));
@@ -1325,11 +1497,20 @@ impl CoreFlowStore {
                 .map_err(|e| IrError::Storage(e.to_string()))?;
             for (group, json) in prepared {
                 stmt.execute(params![group.id.to_string(), group.name, json, &now])
-                    .map_err(|e| IrError::Storage(format!("批量保存策略组失败: {e}")))?;
+                    .map_err(|e| {
+                        IrError::Storage(crate::trf!(
+                            "批量保存策略组失败: {e}",
+                            "Failed to save groups: {e}"
+                        ))
+                    })?;
             }
         }
-        tx.commit()
-            .map_err(|e| IrError::Storage(format!("提交策略组批量事务失败: {e}")))?;
+        tx.commit().map_err(|e| {
+            IrError::Storage(crate::trf!(
+                "提交策略组批量事务失败: {e}",
+                "Failed to commit the group batch: {e}"
+            ))
+        })?;
         Ok(())
     }
 
@@ -1338,9 +1519,12 @@ impl CoreFlowStore {
             return Ok(());
         }
         let mut conn = self.conn.lock();
-        let tx = conn
-            .transaction()
-            .map_err(|e| IrError::Storage(format!("开启策略组批量删除事务失败: {e}")))?;
+        let tx = conn.transaction().map_err(|e| {
+            IrError::Storage(crate::trf!(
+                "开启策略组批量删除事务失败: {e}",
+                "Failed to begin the group batch deletion: {e}"
+            ))
+        })?;
         let mut deleted_groups = HashSet::with_capacity(group_ids.len());
         {
             let mut stmt = tx
@@ -1358,8 +1542,12 @@ impl CoreFlowStore {
             &deleted_groups,
             &HashSet::new(),
         )?;
-        tx.commit()
-            .map_err(|e| IrError::Storage(format!("提交策略组批量删除事务失败: {e}")))?;
+        tx.commit().map_err(|e| {
+            IrError::Storage(crate::trf!(
+                "提交策略组批量删除事务失败: {e}",
+                "Failed to commit the group batch deletion: {e}"
+            ))
+        })?;
         Ok(())
     }
 
@@ -1402,7 +1590,12 @@ impl CoreFlowStore {
                 Utc::now().to_rfc3339(),
             ],
         )
-        .map_err(|e| IrError::Storage(format!("保存流量规则失败: {e}")))?;
+        .map_err(|e| {
+            IrError::Storage(crate::trf!(
+                "保存流量规则失败: {e}",
+                "Failed to save the traffic rule: {e}"
+            ))
+        })?;
         Ok(())
     }
 
@@ -1427,14 +1620,17 @@ impl CoreFlowStore {
         let now = Utc::now().to_rfc3339();
         let mut prepared = Vec::with_capacity(rules.len());
         for rule in rules {
-            let json = serde_json::to_string(rule)
-                .map_err(|e| IrError::Serialization(e.to_string()))?;
+            let json =
+                serde_json::to_string(rule).map_err(|e| IrError::Serialization(e.to_string()))?;
             prepared.push((rule, json));
         }
         let mut conn = self.conn.lock();
-        let tx = conn
-            .transaction()
-            .map_err(|e| IrError::Storage(format!("开启流量规则批量事务失败: {e}")))?;
+        let tx = conn.transaction().map_err(|e| {
+            IrError::Storage(crate::trf!(
+                "开启流量规则批量事务失败: {e}",
+                "Failed to begin the traffic rule batch transaction: {e}"
+            ))
+        })?;
         {
             let mut stmt = tx
                 .prepare_cached(
@@ -1455,11 +1651,20 @@ impl CoreFlowStore {
                     json,
                     &now,
                 ])
-                .map_err(|e| IrError::Storage(format!("批量保存流量规则失败: {e}")))?;
+                .map_err(|e| {
+                    IrError::Storage(crate::trf!(
+                        "批量保存流量规则失败: {e}",
+                        "Failed to save traffic rules: {e}"
+                    ))
+                })?;
             }
         }
-        tx.commit()
-            .map_err(|e| IrError::Storage(format!("提交流量规则批量事务失败: {e}")))?;
+        tx.commit().map_err(|e| {
+            IrError::Storage(crate::trf!(
+                "提交流量规则批量事务失败: {e}",
+                "Failed to commit the traffic rule batch: {e}"
+            ))
+        })?;
         Ok(())
     }
 
@@ -1468,9 +1673,12 @@ impl CoreFlowStore {
             return Ok(());
         }
         let mut conn = self.conn.lock();
-        let tx = conn
-            .transaction()
-            .map_err(|e| IrError::Storage(format!("开启流量规则批量删除事务失败: {e}")))?;
+        let tx = conn.transaction().map_err(|e| {
+            IrError::Storage(crate::trf!(
+                "开启流量规则批量删除事务失败: {e}",
+                "Failed to begin the traffic rule batch deletion: {e}"
+            ))
+        })?;
         {
             let mut stmt = tx
                 .prepare_cached("DELETE FROM traffic_rules WHERE id = ?1")
@@ -1480,8 +1688,12 @@ impl CoreFlowStore {
                     .map_err(|e| IrError::Storage(e.to_string()))?;
             }
         }
-        tx.commit()
-            .map_err(|e| IrError::Storage(format!("提交流量规则批量删除事务失败: {e}")))?;
+        tx.commit().map_err(|e| {
+            IrError::Storage(crate::trf!(
+                "提交流量规则批量删除事务失败: {e}",
+                "Failed to commit the traffic rule batch deletion: {e}"
+            ))
+        })?;
         Ok(())
     }
 
@@ -1522,7 +1734,12 @@ impl CoreFlowStore {
                 Utc::now().to_rfc3339(),
             ],
         )
-        .map_err(|e| IrError::Storage(format!("保存规则提供者失败: {e}")))?;
+        .map_err(|e| {
+            IrError::Storage(crate::trf!(
+                "保存规则提供者失败: {e}",
+                "Failed to save the rule provider: {e}"
+            ))
+        })?;
         Ok(())
     }
 
@@ -1549,9 +1766,12 @@ impl CoreFlowStore {
             prepared.push((provider, json));
         }
         let mut conn = self.conn.lock();
-        let tx = conn
-            .transaction()
-            .map_err(|e| IrError::Storage(format!("开启规则集批量事务失败: {e}")))?;
+        let tx = conn.transaction().map_err(|e| {
+            IrError::Storage(crate::trf!(
+                "开启规则集批量事务失败: {e}",
+                "Failed to begin the rule set batch transaction: {e}"
+            ))
+        })?;
         {
             let mut stmt = tx
                 .prepare_cached(
@@ -1570,11 +1790,20 @@ impl CoreFlowStore {
                     json,
                     &now,
                 ])
-                .map_err(|e| IrError::Storage(format!("批量保存规则集失败: {e}")))?;
+                .map_err(|e| {
+                    IrError::Storage(crate::trf!(
+                        "批量保存规则集失败: {e}",
+                        "Failed to save rule sets: {e}"
+                    ))
+                })?;
             }
         }
-        tx.commit()
-            .map_err(|e| IrError::Storage(format!("提交规则集批量事务失败: {e}")))?;
+        tx.commit().map_err(|e| {
+            IrError::Storage(crate::trf!(
+                "提交规则集批量事务失败: {e}",
+                "Failed to commit the rule set batch: {e}"
+            ))
+        })?;
         Ok(())
     }
 
@@ -1583,9 +1812,12 @@ impl CoreFlowStore {
             return Ok(());
         }
         let mut conn = self.conn.lock();
-        let tx = conn
-            .transaction()
-            .map_err(|e| IrError::Storage(format!("开启规则集批量删除事务失败: {e}")))?;
+        let tx = conn.transaction().map_err(|e| {
+            IrError::Storage(crate::trf!(
+                "开启规则集批量删除事务失败: {e}",
+                "Failed to begin the rule set batch deletion: {e}"
+            ))
+        })?;
         {
             let mut stmt = tx
                 .prepare_cached("DELETE FROM rule_providers WHERE name = ?1")
@@ -1595,8 +1827,12 @@ impl CoreFlowStore {
                     .map_err(|e| IrError::Storage(e.to_string()))?;
             }
         }
-        tx.commit()
-            .map_err(|e| IrError::Storage(format!("提交规则集批量删除事务失败: {e}")))?;
+        tx.commit().map_err(|e| {
+            IrError::Storage(crate::trf!(
+                "提交规则集批量删除事务失败: {e}",
+                "Failed to commit the rule set batch deletion: {e}"
+            ))
+        })?;
         Ok(())
     }
 
@@ -1639,7 +1875,12 @@ impl CoreFlowStore {
                 Utc::now().to_rfc3339(),
             ],
         )
-        .map_err(|e| IrError::Storage(format!("保存按需规则失败: {e}")))?;
+        .map_err(|e| {
+            IrError::Storage(crate::trf!(
+                "保存按需规则失败: {e}",
+                "Failed to save the on-demand rule: {e}"
+            ))
+        })?;
         Ok(())
     }
 
@@ -1666,6 +1907,19 @@ impl CoreFlowStore {
         now: &str,
     ) -> Result<()> {
         let mut scrubbed = cfg.clone();
+        let sealed_overrides = SealedOverrides::take_from(&mut scrubbed.config_override);
+        let overrides_blob = self
+            .vault
+            .encrypt_json(RUNTIME_OVERRIDES_AAD, &sealed_overrides)?;
+        conn.execute(
+            "INSERT INTO secret_kv (key, secret_blob, updated_at)
+             VALUES ('runtime_overrides', ?1, ?2)
+             ON CONFLICT(key) DO UPDATE SET
+                secret_blob = excluded.secret_blob,
+                updated_at = excluded.updated_at",
+            params![overrides_blob, now],
+        )
+        .map_err(|e| IrError::Storage(e.to_string()))?;
         let webdav_pw = std::mem::take(&mut scrubbed.webdav.password);
         let webdav_url_secret = if scrubbed.webdav.url.is_empty() {
             None
@@ -1726,12 +1980,19 @@ impl CoreFlowStore {
     pub fn save_runtime_config(&self, cfg: &RuntimeConfig) -> Result<()> {
         let now = Utc::now().to_rfc3339();
         let mut conn = self.conn.lock();
-        let tx = conn
-            .transaction()
-            .map_err(|e| IrError::Storage(format!("开启运行配置事务失败: {e}")))?;
+        let tx = conn.transaction().map_err(|e| {
+            IrError::Storage(crate::trf!(
+                "开启运行配置事务失败: {e}",
+                "Failed to begin the runtime configuration transaction: {e}"
+            ))
+        })?;
         self.write_runtime_config_with_conn(&tx, cfg, &now)?;
-        tx.commit()
-            .map_err(|e| IrError::Storage(format!("提交运行配置事务失败: {e}")))?;
+        tx.commit().map_err(|e| {
+            IrError::Storage(crate::trf!(
+                "提交运行配置事务失败: {e}",
+                "Failed to commit the runtime configuration: {e}"
+            ))
+        })?;
         Ok(())
     }
 
@@ -1750,6 +2011,21 @@ impl CoreFlowStore {
             None => RuntimeConfig::default(),
         };
 
+        // Sealed overrides always win over anything found in the plaintext row; databases written
+        // by releases before sealing keep their plaintext overrides until the next save seals them.
+        let overrides_blob: Option<Vec<u8>> = conn
+            .query_row(
+                "SELECT secret_blob FROM secret_kv WHERE key = 'runtime_overrides'",
+                [],
+                |row| row.get(0),
+            )
+            .optional()
+            .map_err(|e| IrError::Storage(e.to_string()))?;
+        if let Some(blob) = overrides_blob {
+            let sealed: SealedOverrides = self.vault.decrypt_json(RUNTIME_OVERRIDES_AAD, &blob)?;
+            sealed.apply_to(&mut cfg.config_override);
+        }
+
         let secret_blob: Option<Vec<u8>> = conn
             .query_row(
                 "SELECT secret_blob FROM secret_kv WHERE key = 'webdav_password'",
@@ -1759,7 +2035,9 @@ impl CoreFlowStore {
             .optional()
             .map_err(|e| IrError::Storage(e.to_string()))?;
         if let Some(blob) = secret_blob {
-            let pw: String = self.vault.decrypt_json("runtime:webdav_password:v1", &blob)?;
+            let pw: String = self
+                .vault
+                .decrypt_json("runtime:webdav_password:v1", &blob)?;
             cfg.webdav.password = pw;
         }
         let url_blob: Option<Vec<u8>> = conn
@@ -1810,9 +2088,12 @@ impl CoreFlowStore {
 
     pub fn load_bundle(&self) -> Result<UnifiedIrBundle> {
         self.with_read_conn(|conn| {
-            let tx = conn
-                .transaction()
-                .map_err(|e| IrError::Storage(format!("开启快照读取事务失败: {e}")))?;
+            let tx = conn.transaction().map_err(|e| {
+                IrError::Storage(crate::trf!(
+                    "开启快照读取事务失败: {e}",
+                    "Failed to begin the snapshot read transaction: {e}"
+                ))
+            })?;
 
             let nodes = self.read_nodes_with_conn(&tx)?;
             let chains = Self::read_chains_with_conn(&tx)?;
@@ -1854,15 +2135,15 @@ impl CoreFlowStore {
 
         let mut prepared_chains = Vec::with_capacity(bundle.chains.len());
         for chain in &bundle.chains {
-            let json = serde_json::to_string(chain)
-                .map_err(|e| IrError::Serialization(e.to_string()))?;
+            let json =
+                serde_json::to_string(chain).map_err(|e| IrError::Serialization(e.to_string()))?;
             prepared_chains.push((chain, json));
         }
 
         let mut prepared_app_rules = Vec::with_capacity(bundle.app_rules.len());
         for rule in &bundle.app_rules {
-            let json = serde_json::to_string(rule)
-                .map_err(|e| IrError::Serialization(e.to_string()))?;
+            let json =
+                serde_json::to_string(rule).map_err(|e| IrError::Serialization(e.to_string()))?;
             prepared_app_rules.push((rule, json));
         }
 
@@ -1883,29 +2164,29 @@ impl CoreFlowStore {
 
         let mut prepared_groups = Vec::with_capacity(bundle.proxy_groups.len());
         for group in &bundle.proxy_groups {
-            let json = serde_json::to_string(group)
-                .map_err(|e| IrError::Serialization(e.to_string()))?;
+            let json =
+                serde_json::to_string(group).map_err(|e| IrError::Serialization(e.to_string()))?;
             prepared_groups.push((group, json));
         }
 
         let mut prepared_traffic = Vec::with_capacity(bundle.traffic_rules.len());
         for rule in &bundle.traffic_rules {
-            let json = serde_json::to_string(rule)
-                .map_err(|e| IrError::Serialization(e.to_string()))?;
+            let json =
+                serde_json::to_string(rule).map_err(|e| IrError::Serialization(e.to_string()))?;
             prepared_traffic.push((rule, json));
         }
 
         let mut prepared_providers = Vec::with_capacity(bundle.rule_providers.len());
         for prov in &bundle.rule_providers {
-            let json = serde_json::to_string(prov)
-                .map_err(|e| IrError::Serialization(e.to_string()))?;
+            let json =
+                serde_json::to_string(prov).map_err(|e| IrError::Serialization(e.to_string()))?;
             prepared_providers.push((prov, json));
         }
 
         let mut prepared_od = Vec::with_capacity(bundle.on_demand_rules.len());
         for od in &bundle.on_demand_rules {
-            let json = serde_json::to_string(od)
-                .map_err(|e| IrError::Serialization(e.to_string()))?;
+            let json =
+                serde_json::to_string(od).map_err(|e| IrError::Serialization(e.to_string()))?;
             prepared_od.push((od, json));
         }
 
@@ -1934,7 +2215,12 @@ impl CoreFlowStore {
                     node.created_at.to_rfc3339(),
                     &now,
                 ])
-                .map_err(|e| IrError::Storage(format!("写入节点失败: {e}")))?;
+                .map_err(|e| {
+                    IrError::Storage(crate::trf!(
+                        "写入节点失败: {e}",
+                        "Failed to write a node: {e}"
+                    ))
+                })?;
             }
         }
 
@@ -1957,7 +2243,12 @@ impl CoreFlowStore {
                     chain.created_at.to_rfc3339(),
                     &now,
                 ])
-                .map_err(|e| IrError::Storage(format!("写入链式代理失败: {e}")))?;
+                .map_err(|e| {
+                    IrError::Storage(crate::trf!(
+                        "写入链式代理失败: {e}",
+                        "Failed to write a proxy chain: {e}"
+                    ))
+                })?;
             }
         }
 
@@ -1982,7 +2273,12 @@ impl CoreFlowStore {
                     rule.created_at.to_rfc3339(),
                     &now,
                 ])
-                .map_err(|e| IrError::Storage(format!("写入应用规则失败: {e}")))?;
+                .map_err(|e| {
+                    IrError::Storage(crate::trf!(
+                        "写入应用规则失败: {e}",
+                        "Failed to write an app rule: {e}"
+                    ))
+                })?;
             }
         }
 
@@ -2019,12 +2315,22 @@ impl CoreFlowStore {
                         json,
                         &now,
                     ])
-                    .map_err(|e| IrError::Storage(format!("写入订阅失败: {e}")))?;
+                    .map_err(|e| {
+                        IrError::Storage(crate::trf!(
+                            "写入订阅失败: {e}",
+                            "Failed to write a subscription: {e}"
+                        ))
+                    })?;
                 let secret_key = format!("sub_url:{}", sub.id);
                 if let Some(blob) = url_blob {
                     kv_stmt
                         .execute(params![secret_key, blob, &now])
-                        .map_err(|e| IrError::Storage(format!("写入订阅加密地址失败: {e}")))?;
+                        .map_err(|e| {
+                            IrError::Storage(crate::trf!(
+                                "写入订阅加密地址失败: {e}",
+                                "Failed to write an encrypted subscription URL: {e}"
+                            ))
+                        })?;
                 } else {
                     kv_del_stmt
                         .execute(params![secret_key])
@@ -2046,7 +2352,12 @@ impl CoreFlowStore {
                 .map_err(|e| IrError::Storage(e.to_string()))?;
             for (group, json) in prepared_groups {
                 stmt.execute(params![group.id.to_string(), group.name, json, &now])
-                    .map_err(|e| IrError::Storage(format!("写入策略组失败: {e}")))?;
+                    .map_err(|e| {
+                        IrError::Storage(crate::trf!(
+                            "写入策略组失败: {e}",
+                            "Failed to write a group: {e}"
+                        ))
+                    })?;
             }
         }
 
@@ -2070,7 +2381,12 @@ impl CoreFlowStore {
                     json,
                     &now,
                 ])
-                .map_err(|e| IrError::Storage(format!("写入流量规则失败: {e}")))?;
+                .map_err(|e| {
+                    IrError::Storage(crate::trf!(
+                        "写入流量规则失败: {e}",
+                        "Failed to write a traffic rule: {e}"
+                    ))
+                })?;
             }
         }
 
@@ -2087,7 +2403,12 @@ impl CoreFlowStore {
                 .map_err(|e| IrError::Storage(e.to_string()))?;
             for (prov, json) in prepared_providers {
                 stmt.execute(params![prov.name, i32::from(prov.enabled), json, &now])
-                    .map_err(|e| IrError::Storage(format!("写入规则提供者失败: {e}")))?;
+                    .map_err(|e| {
+                        IrError::Storage(crate::trf!(
+                            "写入规则提供者失败: {e}",
+                            "Failed to write a rule provider: {e}"
+                        ))
+                    })?;
             }
         }
 
@@ -2111,7 +2432,12 @@ impl CoreFlowStore {
                     json,
                     &now,
                 ])
-                .map_err(|e| IrError::Storage(format!("写入按需规则失败: {e}")))?;
+                .map_err(|e| {
+                    IrError::Storage(crate::trf!(
+                        "写入按需规则失败: {e}",
+                        "Failed to write an on-demand rule: {e}"
+                    ))
+                })?;
             }
         }
 
@@ -2131,9 +2457,12 @@ impl CoreFlowStore {
             .collect();
 
         let mut conn = self.conn.lock();
-        let tx = conn
-            .transaction()
-            .map_err(|e| IrError::Storage(format!("开启导入事务失败: {e}")))?;
+        let tx = conn.transaction().map_err(|e| {
+            IrError::Storage(crate::trf!(
+                "开启导入事务失败: {e}",
+                "Failed to begin the import transaction: {e}"
+            ))
+        })?;
 
         let mut merged_groups = Self::read_proxy_groups_with_conn(&tx)?;
         let incoming_gids: HashSet<GroupId> = bundle.proxy_groups.iter().map(|g| g.id).collect();
@@ -2148,8 +2477,12 @@ impl CoreFlowStore {
         ProxyChain::validate_all_ref(&bundle.chains, &combined_refs)?;
 
         self.write_bundle_in_tx(&tx, bundle)?;
-        tx.commit()
-            .map_err(|e| IrError::Storage(format!("提交导入事务失败: {e}")))?;
+        tx.commit().map_err(|e| {
+            IrError::Storage(crate::trf!(
+                "提交导入事务失败: {e}",
+                "Failed to commit the import: {e}"
+            ))
+        })?;
         Ok(())
     }
 
@@ -2164,7 +2497,12 @@ impl CoreFlowStore {
         let mut conn = self.conn.lock();
         let tx = conn
             .transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)
-            .map_err(|e| IrError::Storage(format!("开启全量恢复事务失败: {e}")))?;
+            .map_err(|e| {
+                IrError::Storage(crate::trf!(
+                    "开启全量恢复事务失败: {e}",
+                    "Failed to begin the full restore transaction: {e}"
+                ))
+            })?;
 
         tx.execute_batch(
             "DELETE FROM proxy_chains;
@@ -2178,11 +2516,20 @@ impl CoreFlowStore {
              DELETE FROM latency_history;
              DELETE FROM secret_kv;",
         )
-        .map_err(|e| IrError::Storage(format!("清空旧数据失败: {e}")))?;
+        .map_err(|e| {
+            IrError::Storage(crate::trf!(
+                "清空旧数据失败: {e}",
+                "Failed to clear old data: {e}"
+            ))
+        })?;
 
         self.write_bundle_in_tx(&tx, bundle)?;
-        tx.commit()
-            .map_err(|e| IrError::Storage(format!("提交全量恢复事务失败: {e}")))?;
+        tx.commit().map_err(|e| {
+            IrError::Storage(crate::trf!(
+                "提交全量恢复事务失败: {e}",
+                "Failed to commit the full restore: {e}"
+            ))
+        })?;
         Ok(())
     }
 }
@@ -2283,12 +2630,10 @@ pub fn sanitize_log_line(line: &str) -> String {
         Regex::new(r"(?i)\b[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}\b")
             .expect("valid uuid regex")
     });
-    let re_uri_creds = RE_URI_CREDS.get_or_init(|| {
-        Regex::new(r"(?i)(://)([^\s/@]+)(@)").expect("valid uri creds regex")
-    });
+    let re_uri_creds = RE_URI_CREDS
+        .get_or_init(|| Regex::new(r"(?i)(://)([^\s/@]+)(@)").expect("valid uri creds regex"));
     let re_bearer = RE_BEARER.get_or_init(|| {
-        Regex::new(r"(?i)\b(Bearer|Basic)\s+[A-Za-z0-9\-._~+/]+=*")
-            .expect("valid bearer regex")
+        Regex::new(r"(?i)\b(Bearer|Basic)\s+[A-Za-z0-9\-._~+/]+=*").expect("valid bearer regex")
     });
     let re_secret = RE_SECRET.get_or_init(|| {
         Regex::new(
@@ -2328,4 +2673,39 @@ pub fn sanitize_log_line(line: &str) -> String {
         }
     });
     step6.into_owned()
+}
+
+/// Associated data binding sealed override programs to their slot.
+const RUNTIME_OVERRIDES_AAD: &str = "runtime:config_override:v1";
+
+/// Override programs (`json_patch`, `yaml_append`, `js_script` and their toggles) stored with the
+/// vault key instead of in the plaintext `runtime_settings` row: they stay confidential, and
+/// editing the SQLite file cannot swap them for different programs.
+#[derive(Debug, Default, serde::Serialize, serde::Deserialize)]
+struct SealedOverrides {
+    enabled: bool,
+    json_patch: String,
+    yaml_append: String,
+    js_enabled: bool,
+    js_script: String,
+}
+
+impl SealedOverrides {
+    fn take_from(ov: &mut crate::ConfigOverride) -> Self {
+        Self {
+            enabled: std::mem::take(&mut ov.enabled),
+            json_patch: std::mem::take(&mut ov.json_patch),
+            yaml_append: std::mem::take(&mut ov.yaml_append),
+            js_enabled: std::mem::take(&mut ov.js_enabled),
+            js_script: std::mem::take(&mut ov.js_script),
+        }
+    }
+
+    fn apply_to(self, ov: &mut crate::ConfigOverride) {
+        ov.enabled = self.enabled;
+        ov.json_patch = self.json_patch;
+        ov.yaml_append = self.yaml_append;
+        ov.js_enabled = self.js_enabled;
+        ov.js_script = self.js_script;
+    }
 }

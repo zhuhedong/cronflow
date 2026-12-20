@@ -41,10 +41,7 @@ pub fn render_rules(app: &CoreFlowApp, cx: &mut Context<CoreFlowApp>) -> impl In
         RulesTab::RuleProviders,
         RulesTab::OnDemand,
     ];
-    let selected_tab_idx = tabs
-        .iter()
-        .position(|t| *t == store.rules_tab)
-        .unwrap_or(0);
+    let selected_tab_idx = tabs.iter().position(|t| *t == store.rules_tab).unwrap_or(0);
 
     // 1. Standard Page Header
     let header = page_header_with_icon(
@@ -107,42 +104,38 @@ pub fn render_rules(app: &CoreFlowApp, cx: &mut Context<CoreFlowApp>) -> impl In
         cx,
     );
 
-    let top_tabs = h_flex()
-        .w_full()
-        .min_w_0()
-        .items_center()
-        .child(
-            TabBar::new("rules-top-subview-tabs")
-                .segmented()
-                .small()
-                .selected_index(selected_tab_idx)
-                .on_click(cx.listener(move |this, idx: &usize, _, cx| {
-                    if let Some(&tab) = tabs.get(*idx) {
-                        this.store.rules_tab = tab;
-                        cx.notify();
-                    }
-                }))
-                .child(Tab::new().label(format!(
-                    "{} ({})",
-                    tr(lang, "应用进程", "App & Process"),
-                    store.bundle.app_rules.len()
-                )))
-                .child(Tab::new().label(format!(
-                    "{} ({})",
-                    tr(lang, "域名 / IP / Geo", "Domain / IP / Geo"),
-                    store.bundle.traffic_rules.len()
-                )))
-                .child(Tab::new().label(format!(
-                    "{} ({})",
-                    tr(lang, "规则集", "Rule-Set"),
-                    store.bundle.rule_providers.len()
-                )))
-                .child(Tab::new().label(format!(
-                    "{} ({})",
-                    tr(lang, "按需连接", "On-Demand"),
-                    store.bundle.on_demand_rules.len()
-                ))),
-        );
+    let top_tabs = h_flex().w_full().min_w_0().items_center().child(
+        TabBar::new("rules-top-subview-tabs")
+            .segmented()
+            .small()
+            .selected_index(selected_tab_idx)
+            .on_click(cx.listener(move |this, idx: &usize, _, cx| {
+                if let Some(&tab) = tabs.get(*idx) {
+                    this.store.rules_tab = tab;
+                    cx.notify();
+                }
+            }))
+            .child(Tab::new().label(format!(
+                "{} ({})",
+                tr(lang, "应用进程", "App & Process"),
+                store.bundle.app_rules.len()
+            )))
+            .child(Tab::new().label(format!(
+                "{} ({})",
+                tr(lang, "域名 / IP / Geo", "Domain / IP / Geo"),
+                store.bundle.traffic_rules.len()
+            )))
+            .child(Tab::new().label(format!(
+                "{} ({})",
+                tr(lang, "规则集", "Rule-Set"),
+                store.bundle.rule_providers.len()
+            )))
+            .child(Tab::new().label(format!(
+                "{} ({})",
+                tr(lang, "按需连接", "On-Demand"),
+                store.bundle.on_demand_rules.len()
+            ))),
+    );
 
     let mut root = v_flex()
         .gap_5()
@@ -209,11 +202,10 @@ pub fn render_rules(app: &CoreFlowApp, cx: &mut Context<CoreFlowApp>) -> impl In
                         } else {
                             AppMatcher::ProcessName(val.clone())
                         };
-                        if this.store.add_app_rule(
-                            val,
-                            matcher,
-                            OutboundTarget::DefaultOutbound,
-                        ) {
+                        if this
+                            .store
+                            .add_app_rule(val, matcher, OutboundTarget::DefaultOutbound)
+                        {
                             this.process_rule_input.update(cx, |s, cx| {
                                 s.set_value("", window, cx);
                             });
@@ -543,90 +535,97 @@ pub fn render_rules(app: &CoreFlowApp, cx: &mut Context<CoreFlowApp>) -> impl In
                     .max_h(px(440.))
                     .overflow_y_scroll()
                     .overflow_x_hidden()
-                    .children(filtered_procs.into_iter().enumerate().map(|(idx, proc_info)| {
-                        let proc_name = proc_info.name.clone();
-                        let exe = proc_info.executable_path.clone();
-                        let pid = proc_info.pid;
-                        let display = if proc_name.is_empty() {
-                            exe.clone()
-                        } else {
-                            proc_name.clone()
-                        };
-                        let candidate_matcher = if !proc_name.is_empty() {
-                            AppMatcher::ProcessName(proc_name)
-                        } else {
-                            AppMatcher::ExecutablePath(exe.clone())
-                        };
-                        let sub = if exe.is_empty() {
-                            format!("PID {pid}")
-                        } else {
-                            format!("PID {pid} · {exe}")
-                        };
-                        let already_added = store
-                            .bundle
-                            .app_rules
-                            .iter()
-                            .any(|r| r.matcher == candidate_matcher);
+                    .children(
+                        filtered_procs
+                            .into_iter()
+                            .enumerate()
+                            .map(|(idx, proc_info)| {
+                                let proc_name = proc_info.name.clone();
+                                let exe = proc_info.executable_path.clone();
+                                let pid = proc_info.pid;
+                                let display = if proc_name.is_empty() {
+                                    exe.clone()
+                                } else {
+                                    proc_name.clone()
+                                };
+                                let candidate_matcher = if !proc_name.is_empty() {
+                                    AppMatcher::ProcessName(proc_name)
+                                } else {
+                                    AppMatcher::ExecutablePath(exe.clone())
+                                };
+                                let sub = if exe.is_empty() {
+                                    format!("PID {pid}")
+                                } else {
+                                    format!("PID {pid} · {exe}")
+                                };
+                                let already_added = store
+                                    .bundle
+                                    .app_rules
+                                    .iter()
+                                    .any(|r| r.matcher == candidate_matcher);
 
-                        h_flex()
-                            .w_full()
-                            .min_w_0()
-                            .justify_between()
-                            .items_center()
-                            .gap_2()
-                            .px_3p5()
-                            .py_2p5()
-                            .when(idx > 0, |el| {
-                                el.border_t_1().border_color(theme.border.opacity(0.55))
-                            })
-                            .child(
-                                v_flex()
-                                    .flex_1()
+                                h_flex()
+                                    .w_full()
                                     .min_w_0()
-                                    .overflow_hidden()
-                                    .gap(px(1.))
+                                    .justify_between()
+                                    .items_center()
+                                    .gap_2()
+                                    .px_3p5()
+                                    .py_2p5()
+                                    .when(idx > 0, |el| {
+                                        el.border_t_1().border_color(theme.border.opacity(0.55))
+                                    })
                                     .child(
-                                        div()
-                                            .text_xs()
-                                            .font_medium()
-                                            .whitespace_nowrap()
+                                        v_flex()
+                                            .flex_1()
+                                            .min_w_0()
                                             .overflow_hidden()
-                                            .text_color(theme.foreground)
-                                            .child(display.clone()),
+                                            .gap(px(1.))
+                                            .child(
+                                                div()
+                                                    .text_xs()
+                                                    .font_medium()
+                                                    .whitespace_nowrap()
+                                                    .overflow_hidden()
+                                                    .text_color(theme.foreground)
+                                                    .child(display.clone()),
+                                            )
+                                            .child(
+                                                div()
+                                                    .font_family(MONO_FONT)
+                                                    .text_xs()
+                                                    .whitespace_nowrap()
+                                                    .overflow_hidden()
+                                                    .text_color(theme.muted_foreground)
+                                                    .child(sub),
+                                            ),
                                     )
-                                    .child(
+                                    .child(if already_added {
                                         div()
-                                            .font_family(MONO_FONT)
+                                            .px_2()
                                             .text_xs()
-                                            .whitespace_nowrap()
-                                            .overflow_hidden()
                                             .text_color(theme.muted_foreground)
-                                            .child(sub),
-                                    ),
-                            )
-                            .child(if already_added {
-                                div()
-                                    .px_2()
-                                    .text_xs()
-                                    .text_color(theme.muted_foreground)
-                                    .child(tr(lang, "已添加", "Added"))
-                                    .into_any_element()
-                            } else {
-                                Button::new(SharedString::from(format!("pick-proc-{pid}-{idx}")))
-                                    .xsmall()
-                                    .ghost()
-                                    .label(tr(lang, "+ 添加", "+ Add"))
-                                    .on_click(cx.listener(move |this, _, _, cx| {
-                                        this.store.add_app_rule(
-                                            display.clone(),
-                                            candidate_matcher.clone(),
-                                            OutboundTarget::DefaultOutbound,
-                                        );
-                                        cx.notify();
-                                    }))
-                                    .into_any_element()
-                            })
-                    }))
+                                            .child(tr(lang, "已添加", "Added"))
+                                            .into_any_element()
+                                    } else {
+                                        Button::new(SharedString::from(format!(
+                                            "pick-proc-{pid}-{idx}"
+                                        )))
+                                        .xsmall()
+                                        .ghost()
+                                        .label(tr(lang, "+ 添加", "+ Add"))
+                                        .on_click(cx.listener(move |this, _, _, cx| {
+                                            this.store.add_app_rule(
+                                                display.clone(),
+                                                candidate_matcher.clone(),
+                                                OutboundTarget::DefaultOutbound,
+                                            );
+                                            cx.notify();
+                                        }))
+                                        .into_any_element()
+                                    })
+                            }),
+                    )
                     .into_any_element()
             }
         }

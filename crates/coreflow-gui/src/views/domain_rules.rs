@@ -52,10 +52,7 @@ where
                     OutboundTarget::Direct,
                     tr(lang, "物理网卡直连 (DIRECT)", "Direct (DIRECT)"),
                 ),
-                (
-                    OutboundTarget::Block,
-                    tr(lang, "阻断联网 (Block)", "Block"),
-                ),
+                (OutboundTarget::Block, tr(lang, "阻断联网 (Block)", "Block")),
             ] {
                 let selected = cur_target == tgt;
                 let ent = app_entity.clone();
@@ -260,11 +257,7 @@ pub fn render_domain_geo_subview(
                 ))
                 .child(tr(lang, "添加规则", "Add Rule"))
                 .on_click(cx.listener(|this, _, window, cx| {
-                    let payload = this
-                        .traffic_rule_payload_input
-                        .read(cx)
-                        .value()
-                        .to_string();
+                    let payload = this.traffic_rule_payload_input.read(cx).value().to_string();
                     let kind = this.store.draft_traffic_rule_kind;
                     let target = this.store.draft_traffic_rule_target.clone();
                     if this.store.add_traffic_rule(kind, &payload, target) {
@@ -321,8 +314,12 @@ pub fn render_domain_geo_subview(
                     .text_color(theme.muted_foreground)
                     .child(if filter_q.is_empty() {
                         match lang {
-                            UiLang::ZhCn => format!("共 {total_rules} 条规则（按顺序自上而下匹配）"),
-                            UiLang::EnUs => format!("{total_rules} rules (evaluated top-to-bottom)"),
+                            UiLang::ZhCn => {
+                                format!("共 {total_rules} 条规则（按顺序自上而下匹配）")
+                            }
+                            UiLang::EnUs => {
+                                format!("{total_rules} rules (evaluated top-to-bottom)")
+                            }
                         }
                     } else {
                         match lang {
@@ -340,7 +337,11 @@ pub fn render_domain_geo_subview(
 
         if match_count == 0 {
             container = container.child(empty_state_row(
-                tr(lang, "没有匹配当前关键字的流量规则", "No matching traffic rules"),
+                tr(
+                    lang,
+                    "没有匹配当前关键字的流量规则",
+                    "No matching traffic rules",
+                ),
                 cx,
             ));
         } else {
@@ -1050,7 +1051,12 @@ pub fn render_on_demand_subview(
                                     })),
                             )
                             .child(mono_tag(rule.network_type.summary(), cx))
-                            .child(div().text_xs().text_color(theme.muted_foreground).child("→"))
+                            .child(
+                                div()
+                                    .text_xs()
+                                    .text_color(theme.muted_foreground)
+                                    .child("→"),
+                            )
                             .child(
                                 div()
                                     .text_sm()

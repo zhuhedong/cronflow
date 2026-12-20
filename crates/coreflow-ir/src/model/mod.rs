@@ -21,4 +21,3 @@ pub(crate) const fn is_false(v: &bool) -> bool {
 pub(crate) const fn is_true(v: &bool) -> bool {
     *v
 }
-

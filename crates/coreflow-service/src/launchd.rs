@@ -1,40 +1,47 @@
+#[cfg(unix)]
 use std::fs;
+#[cfg(unix)]
 use std::io::Write;
-use std::path::{Path, PathBuf};
+use std::path::Path;
+#[cfg(unix)]
+use std::path::PathBuf;
 #[cfg(target_os = "macos")]
 use std::process::Command;
 
+#[cfg(unix)]
 use coreflow_ir::CoreKind;
-use serde::{Deserialize, Serialize};
+#[cfg(unix)]
 use uuid::Uuid;
 
+#[cfg(unix)]
 use crate::core_manager::CoreBinaryManager;
 use crate::platform::TARGET_NOFILE_LIMIT;
+#[cfg(unix)]
+use crate::platform::{AuthorizedClientEntry, AuthorizedClientsManifest};
 
+#[cfg_attr(not(target_os = "macos"), allow(dead_code))]
 pub const LAUNCHD_LABEL: &str = "com.coreflow.service";
+#[cfg_attr(not(target_os = "macos"), allow(dead_code))]
 pub const LAUNCHD_PLIST_PATH: &str = "/Library/LaunchDaemons/com.coreflow.service.plist";
-pub const INSTALLED_SERVICE_BIN: &str = "/Library/Application Support/CoreFlow/bin/coreflow-service";
+#[cfg_attr(not(target_os = "macos"), allow(dead_code))]
+pub const INSTALLED_SERVICE_BIN: &str =
+    "/Library/Application Support/CoreFlow/bin/coreflow-service";
+#[cfg_attr(not(target_os = "macos"), allow(dead_code))]
 pub const INSTALLED_CORES_DIR: &str = "/Library/Application Support/CoreFlow/cores";
+#[cfg_attr(not(target_os = "macos"), allow(dead_code))]
 pub const AUTHORIZED_CLIENTS_PATH: &str =
     "/Library/Application Support/CoreFlow/authorized_clients.json";
+/// `newsyslog(8)` rotation policy for the LaunchDaemon stdout/stderr logs.
+#[cfg_attr(not(target_os = "macos"), allow(dead_code))]
+pub const NEWSYSLOG_CONF_PATH: &str = "/etc/newsyslog.d/com.coreflow.service.conf";
 
-#[derive(Debug, Clone, Serialize, Deserialize)]
-pub struct AuthorizedClientEntry {
-    pub canonical_path: String,
-    pub sha256: String,
-    /// Kernel-verified Mach-O Code Directory Hash (`kSecCodeInfoUnique` hex) on macOS,
-    /// eliminating on-disk path TOCTOU during IPC peer authentication.
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub cdhash: Option<String>,
-}
+/// Ad-hoc / Developer ID `codesign` arguments that always enable the Hardened Runtime, so a
+/// pinned client binary cannot be hijacked through `DYLD_*` injection.
+#[cfg(target_os = "macos")]
+pub(crate) const ADHOC_HARDENED_CODESIGN_ARGS: &[&str] =
+    &["--force", "--options", "runtime", "--sign", "-"];
 
-#[derive(Debug, Clone, Default, Serialize, Deserialize)]
-pub struct AuthorizedClientsManifest {
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub apple_team_id: Option<String>,
-    pub clients: Vec<AuthorizedClientEntry>,
-}
-
+#[cfg_attr(not(target_os = "macos"), allow(dead_code))]
 fn escape_plist_xml(s: &str) -> String {
     let mut out = String::with_capacity(s.len());
     for ch in s.chars() {
@@ -50,6 +57,7 @@ fn escape_plist_xml(s: &str) -> String {
     out
 }
 
+#[cfg_attr(not(target_os = "macos"), allow(dead_code))]
 pub fn render_launchd_plist(binary_path: &str) -> String {
     let escaped_bin = escape_plist_xml(binary_path);
     format!(
@@ -100,22 +108,35 @@ pub(crate) fn ensure_root_owned_dir(path: &Path, mode: u32) -> anyhow::Result<()
 
     if let Ok(meta) = fs::symlink_metadata(path) {
         if meta.file_type().is_symlink() {
-            anyhow::bail!("安全拒绝：目标路径是符号链接 {}", path.display());
+            anyhow::bail!(coreflow_ir::trf!(
+                "安全拒绝：目标路径是符号链接 {}",
+                "Refused: the target path is a symlink {}",
+                path.display()
+            ));
         }
         if !meta.is_dir() {
-            anyhow::bail!("目标路径不是目录 {}", path.display());
+            anyhow::bail!(coreflow_ir::trf!(
+                "目标路径不是目录 {}",
+                "The target path is not a directory {}",
+                path.display()
+            ));
         }
     } else {
         fs::create_dir_all(path)?;
     }
-    let c_path = CString::new(path.as_os_str().as_bytes())
-        .map_err(|_| anyhow::anyhow!("路径包含空字符"))?;
+    let c_path = CString::new(path.as_os_str().as_bytes()).map_err(|_| {
+        anyhow::anyhow!(coreflow_ir::trf!(
+            "路径包含空字符",
+            "The path contains a NUL byte"
+        ))
+    })?;
     if unsafe { libc::lchown(c_path.as_ptr(), 0, 0) } != 0 {
-        anyhow::bail!(
+        anyhow::bail!(coreflow_ir::trf!(
             "设置目录所有权 root:wheel 失败 ({}): {}",
+            "Setting directory ownership to root:wheel failed ({}): {}",
             path.display(),
             std::io::Error::last_os_error()
-        );
+        ));
     }
     fs::set_permissions(path, fs::Permissions::from_mode(mode))?;
     Ok(())
@@ -129,16 +150,25 @@ pub(crate) fn chown_root_and_chmod(path: &Path, mode: u32) -> anyhow::Result<()>
 
     let meta = fs::symlink_metadata(path)?;
     if meta.file_type().is_symlink() {
-        anyhow::bail!("安全拒绝：拒绝修改符号链接权限 {}", path.display());
+        anyhow::bail!(coreflow_ir::trf!(
+            "安全拒绝：拒绝修改符号链接权限 {}",
+            "Refused to change permissions of a symlink {}",
+            path.display()
+        ));
     }
-    let c_path = CString::new(path.as_os_str().as_bytes())
-        .map_err(|_| anyhow::anyhow!("路径包含空字符"))?;
+    let c_path = CString::new(path.as_os_str().as_bytes()).map_err(|_| {
+        anyhow::anyhow!(coreflow_ir::trf!(
+            "路径包含空字符",
+            "The path contains a NUL byte"
+        ))
+    })?;
     if unsafe { libc::lchown(c_path.as_ptr(), 0, 0) } != 0 {
-        anyhow::bail!(
+        anyhow::bail!(coreflow_ir::trf!(
             "设置文件所有权 root:wheel 失败 ({}): {}",
+            "Setting file ownership to root:wheel failed ({}): {}",
             path.display(),
             std::io::Error::last_os_error()
-        );
+        ));
     }
     fs::set_permissions(path, fs::Permissions::from_mode(mode))?;
     Ok(())
@@ -149,15 +179,22 @@ pub(crate) fn copy_binary_root_0755(canon_src: &Path, bin_dest: &Path) -> anyhow
     if let Ok(meta) = fs::symlink_metadata(bin_dest)
         && meta.file_type().is_symlink()
     {
-        anyhow::bail!("安全拒绝：安装目标存在符号链接 {}", bin_dest.display());
+        anyhow::bail!(coreflow_ir::trf!(
+            "安全拒绝：安装目标存在符号链接 {}",
+            "Refused: the install target is a symlink {}",
+            bin_dest.display()
+        ));
     }
     if canon_src == bin_dest {
         chown_root_and_chmod(bin_dest, 0o755)?;
         return Ok(());
     }
-    let bin_parent = bin_dest
-        .parent()
-        .ok_or_else(|| anyhow::anyhow!("无法解析安装父目录"))?;
+    let bin_parent = bin_dest.parent().ok_or_else(|| {
+        anyhow::anyhow!(coreflow_ir::trf!(
+            "无法解析安装父目录",
+            "Cannot resolve the install parent directory"
+        ))
+    })?;
     let tmp_bin = bin_parent.join(format!(
         ".{}.tmp.{}",
         bin_dest
@@ -179,9 +216,12 @@ pub(crate) fn copy_binary_root_0755(canon_src: &Path, bin_dest: &Path) -> anyhow
         dst.sync_all()?;
         drop(dst);
         #[cfg(target_os = "macos")]
-        if query_macos_file_cdhash(&tmp_bin).is_none() {
+        if query_macos_file_cdhash(&tmp_bin).is_none()
+            || query_macos_file_signature_flags(&tmp_bin)
+                .is_none_or(|flags| flags & MACOS_CODE_SIGNATURE_RUNTIME == 0)
+        {
             let _ = Command::new("/usr/bin/codesign")
-                .args(["--force", "--sign", "-"])
+                .args(ADHOC_HARDENED_CODESIGN_ARGS)
                 .arg(&tmp_bin)
                 .status();
         }
@@ -235,6 +275,12 @@ pub(crate) fn install_bundled_cores_to_dir(
             };
             if copy_binary_root_0755(&canon_cand, &dest_bin).is_ok() {
                 installed_count += 1;
+                if kind == CoreKind::Xray {
+                    copy_xray_geo_data_root(src_dir, dest_cores_dir);
+                }
+                if let Some(base_dir) = dest_cores_dir.parent() {
+                    let _ = crate::core_manager::record_trusted_core_digest(base_dir, &dest_bin);
+                }
                 break;
             }
         }
@@ -242,22 +288,53 @@ pub(crate) fn install_bundled_cores_to_dir(
     Ok(installed_count)
 }
 
+/// Copies Xray-core's `geoip.dat` / `geosite.dat` next to the installed binary (root:wheel 0644).
+#[cfg(unix)]
+fn copy_xray_geo_data_root(src_dir: &Path, dest_cores_dir: &Path) {
+    for name in ["geoip.dat", "geosite.dat"] {
+        let src = src_dir.join(name);
+        let Ok(meta) = fs::symlink_metadata(&src) else {
+            continue;
+        };
+        if meta.file_type().is_symlink() || !meta.is_file() {
+            continue;
+        }
+        let tmp = dest_cores_dir.join(format!(".{name}.{}.tmp", Uuid::new_v4().simple()));
+        let ok = fs::copy(&src, &tmp).is_ok()
+            && chown_root_and_chmod(&tmp, 0o644).is_ok()
+            && fs::rename(&tmp, dest_cores_dir.join(name)).is_ok();
+        if !ok {
+            let _ = fs::remove_file(&tmp);
+        }
+    }
+}
+
 pub fn install_launchd_daemon(current_exe: &Path) -> anyhow::Result<()> {
     #[cfg(not(target_os = "macos"))]
     {
         let _ = current_exe;
-        anyhow::bail!("--install-launchd 仅支持 macOS 平台（Linux 请使用 --install-systemd，Windows 请使用 --install-service）");
+        anyhow::bail!(coreflow_ir::trf!(
+            "--install-launchd 仅支持 macOS 平台（Linux 请使用 --install-systemd，Windows 请使用 --install-service）",
+            "--install-launchd is macOS only (use --install-systemd on Linux, --install-service on Windows)"
+        ));
     }
 
     #[cfg(target_os = "macos")]
     {
         if unsafe { libc::geteuid() } != 0 {
-            anyhow::bail!("安装 macOS LaunchDaemon 需要 root 权限，请使用 sudo 运行");
+            anyhow::bail!(coreflow_ir::trf!(
+                "安装 macOS LaunchDaemon 需要 root 权限，请使用 sudo 运行",
+                "Installing the macOS LaunchDaemon requires root; run it with sudo"
+            ));
         }
 
         let canon_exe = fs::canonicalize(current_exe)?;
         if !canon_exe.is_file() {
-            anyhow::bail!("当前守护服务二进制无效: {}", canon_exe.display());
+            anyhow::bail!(coreflow_ir::trf!(
+                "当前守护服务二进制无效: {}",
+                "The current service binary is invalid: {}",
+                canon_exe.display()
+            ));
         }
 
         let bin_dest = Path::new(INSTALLED_SERVICE_BIN);
@@ -267,12 +344,19 @@ pub fn install_launchd_daemon(current_exe: &Path) -> anyhow::Result<()> {
             if let Ok(meta) = fs::symlink_metadata(target)
                 && meta.file_type().is_symlink()
             {
-                anyhow::bail!("安全拒绝：安装目标存在符号链接 {}", target.display());
+                anyhow::bail!(coreflow_ir::trf!(
+                    "安全拒绝：安装目标存在符号链接 {}",
+                    "Refused: the install target is a symlink {}",
+                    target.display()
+                ));
             }
         }
 
         ensure_root_owned_dir(Path::new("/Library/Application Support/CoreFlow"), 0o755)?;
-        ensure_root_owned_dir(Path::new("/Library/Application Support/CoreFlow/bin"), 0o755)?;
+        ensure_root_owned_dir(
+            Path::new("/Library/Application Support/CoreFlow/bin"),
+            0o755,
+        )?;
         ensure_root_owned_dir(Path::new(INSTALLED_CORES_DIR), 0o755)?;
         ensure_root_owned_dir(Path::new("/Library/Logs/CoreFlow"), 0o755)?;
         ensure_root_owned_dir(Path::new("/var/run/coreflow"), 0o755)?;
@@ -285,7 +369,8 @@ pub fn install_launchd_daemon(current_exe: &Path) -> anyhow::Result<()> {
         copy_binary_root_0755(&canon_exe, bin_dest)?;
 
         // Install bundled proxy cores (`sing-box`, `mihomo`, `xray`) as `0755 root:wheel`.
-        let copied_cores = install_bundled_cores_to_dir(&canon_exe, Path::new(INSTALLED_CORES_DIR))?;
+        let copied_cores =
+            install_bundled_cores_to_dir(&canon_exe, Path::new(INSTALLED_CORES_DIR))?;
         tracing::info!(
             copied_cores,
             dest = INSTALLED_CORES_DIR,
@@ -293,9 +378,12 @@ pub fn install_launchd_daemon(current_exe: &Path) -> anyhow::Result<()> {
         );
 
         let plist = render_launchd_plist(INSTALLED_SERVICE_BIN);
-        let plist_parent = plist_dest
-            .parent()
-            .ok_or_else(|| anyhow::anyhow!("无法解析 LaunchDaemons 目录"))?;
+        let plist_parent = plist_dest.parent().ok_or_else(|| {
+            anyhow::anyhow!(coreflow_ir::trf!(
+                "无法解析 LaunchDaemons 目录",
+                "Cannot resolve the LaunchDaemons directory"
+            ))
+        })?;
         let tmp_plist = plist_parent.join(format!(
             ".{LAUNCHD_LABEL}.plist.tmp.{}",
             Uuid::new_v4().simple()
@@ -313,18 +401,23 @@ pub fn install_launchd_daemon(current_exe: &Path) -> anyhow::Result<()> {
         }
         chown_root_and_chmod(&tmp_plist, 0o644)?;
         fs::rename(&tmp_plist, plist_dest)?;
+        install_newsyslog_conf()?;
 
         write_authorized_clients_manifest_to(
             &canon_exe,
             bin_dest,
             Path::new(AUTHORIZED_CLIENTS_PATH),
+            &[],
         )?;
 
         let status = Command::new("/bin/launchctl")
             .args(["bootstrap", "system", LAUNCHD_PLIST_PATH])
             .status()?;
         if !status.success() {
-            anyhow::bail!("launchctl bootstrap system 失败: {status}");
+            anyhow::bail!(coreflow_ir::trf!(
+                "launchctl bootstrap system 失败: {status}",
+                "launchctl bootstrap system failed: {status}"
+            ));
         }
         Ok(())
     }
@@ -335,14 +428,16 @@ pub(crate) fn write_authorized_clients_manifest_to(
     source_service_exe: &Path,
     installed_service_exe: &Path,
     manifest_dest: &Path,
+    allowed_uids: &[u32],
 ) -> anyhow::Result<()> {
     if let Ok(meta) = fs::symlink_metadata(manifest_dest)
         && meta.file_type().is_symlink()
     {
-        anyhow::bail!(
+        anyhow::bail!(coreflow_ir::trf!(
             "安全拒绝：授权客户端清单存在符号链接 {}",
+            "Refused: the authorized clients manifest is a symlink {}",
             manifest_dest.display()
-        );
+        ));
     }
 
     let mut candidates: Vec<PathBuf> = vec![
@@ -378,14 +473,21 @@ pub(crate) fn write_authorized_clients_manifest_to(
         #[cfg(target_os = "macos")]
         let mut cdhash = query_macos_file_cdhash(&canon);
         #[cfg(target_os = "macos")]
-        if cdhash.is_none() {
-            // Ensure unsigned Intel x86_64 local builds receive an ad-hoc CodeDirectory so
-            // kernel `SecCodeCheckValidity` + `kSecCodeInfoUnique` CDHash pinning always holds.
-            let _ = Command::new("/usr/bin/codesign")
-                .args(["--force", "--sign", "-"])
-                .arg(&canon)
-                .status();
-            cdhash = query_macos_file_cdhash(&canon);
+        {
+            // Unsigned (Intel) or linker-signed (Apple Silicon) standalone builds get an ad-hoc
+            // signature with the Hardened Runtime so CDHash pinning holds and `DYLD_*` injection is
+            // refused. Bundle executables are left alone: re-signing them would break the bundle
+            // seal, and official bundles are already signed with the runtime by `xtask`.
+            let in_bundle = canon.to_string_lossy().contains(".app/Contents/");
+            let lacks_runtime = query_macos_file_signature_flags(&canon)
+                .is_none_or(|flags| flags & MACOS_CODE_SIGNATURE_RUNTIME == 0);
+            if !in_bundle && (cdhash.is_none() || lacks_runtime) {
+                let _ = Command::new("/usr/bin/codesign")
+                    .args(ADHOC_HARDENED_CODESIGN_ARGS)
+                    .arg(&canon)
+                    .status();
+                cdhash = query_macos_file_cdhash(&canon);
+            }
         }
         #[cfg(not(target_os = "macos"))]
         let cdhash = None;
@@ -402,10 +504,15 @@ pub(crate) fn write_authorized_clients_manifest_to(
     let payload = serde_json::to_vec_pretty(&AuthorizedClientsManifest {
         apple_team_id: option_env!("COREFLOW_APPLE_TEAM_ID").map(str::to_string),
         clients: entries,
+        allowed_uids: allowed_uids.to_vec(),
+        allowed_user_sids: Vec::new(),
     })?;
-    let parent = manifest_dest
-        .parent()
-        .ok_or_else(|| anyhow::anyhow!("无法解析授权清单父目录"))?;
+    let parent = manifest_dest.parent().ok_or_else(|| {
+        anyhow::anyhow!(coreflow_ir::trf!(
+            "无法解析授权清单父目录",
+            "Cannot resolve the manifest parent directory"
+        ))
+    })?;
     let tmp = parent.join(format!(
         ".authorized_clients.tmp.{}",
         Uuid::new_v4().simple()
@@ -473,9 +580,65 @@ pub fn extract_cdhash_from_sec_code(code_ref: *const std::ffi::c_void) -> Option
     }
 }
 
-/// Computes the Mach-O `CDHash` (`kSecCodeInfoUnique`) of an on-disk executable via `SecStaticCodeCreateWithPath`.
+/// `kSecCodeSignatureRuntime`: the code was signed with the Hardened Runtime.
 #[cfg(target_os = "macos")]
-pub fn query_macos_file_cdhash(path: &Path) -> Option<String> {
+pub const MACOS_CODE_SIGNATURE_RUNTIME: u32 = 0x0001_0000;
+
+/// Reads the static code-signature flags (`kSecCodeInfoFlags`) of a static or dynamic `SecCodeRef`.
+#[cfg(target_os = "macos")]
+pub fn extract_signature_flags_from_sec_code(code_ref: *const std::ffi::c_void) -> Option<u32> {
+    use std::ffi::c_void;
+    use std::ptr;
+
+    #[link(name = "Security", kind = "framework")]
+    unsafe extern "C" {
+        static kSecCodeInfoFlags: *const c_void;
+        fn SecCodeCopySigningInformation(
+            code: *const c_void,
+            flags: u32,
+            information: *mut *const c_void,
+        ) -> i32;
+    }
+    #[link(name = "CoreFoundation", kind = "framework")]
+    unsafe extern "C" {
+        fn CFDictionaryGetValue(dict: *const c_void, key: *const c_void) -> *const c_void;
+        fn CFNumberGetValue(number: *const c_void, the_type: isize, value_ptr: *mut c_void) -> u8;
+        fn CFRelease(cf: *const c_void);
+    }
+    const K_CF_NUMBER_SINT64_TYPE: isize = 4;
+
+    if code_ref.is_null() {
+        return None;
+    }
+    unsafe {
+        let mut info: *const c_void = ptr::null();
+        if SecCodeCopySigningInformation(code_ref, 0, &mut info) != 0 || info.is_null() {
+            return None;
+        }
+        let number = CFDictionaryGetValue(info, kSecCodeInfoFlags);
+        let mut value: i64 = 0;
+        let ok = !number.is_null()
+            && CFNumberGetValue(
+                number,
+                K_CF_NUMBER_SINT64_TYPE,
+                (&mut value as *mut i64).cast::<c_void>(),
+            ) != 0;
+        CFRelease(info);
+        ok.then_some(value as u32)
+    }
+}
+
+/// Static code-signature flags of an on-disk executable (`None` when unsigned).
+#[cfg(target_os = "macos")]
+pub fn query_macos_file_signature_flags(path: &Path) -> Option<u32> {
+    with_static_code(path, extract_signature_flags_from_sec_code)
+}
+
+#[cfg(target_os = "macos")]
+fn with_static_code<T>(
+    path: &Path,
+    f: impl FnOnce(*const std::ffi::c_void) -> Option<T>,
+) -> Option<T> {
     use std::ffi::c_void;
     use std::os::unix::ffi::OsStrExt;
     use std::ptr;
@@ -519,22 +682,34 @@ pub fn query_macos_file_cdhash(path: &Path) -> Option<String> {
         if rc != 0 || static_code.is_null() {
             return None;
         }
-        let cdhash = extract_cdhash_from_sec_code(static_code);
+        let out = f(static_code);
         CFRelease(static_code);
-        cdhash
+        out
     }
+}
+
+/// Computes the Mach-O `CDHash` (`kSecCodeInfoUnique`) of an on-disk executable via `SecStaticCodeCreateWithPath`.
+#[cfg(target_os = "macos")]
+pub fn query_macos_file_cdhash(path: &Path) -> Option<String> {
+    with_static_code(path, extract_cdhash_from_sec_code)
 }
 
 pub fn uninstall_launchd_daemon() -> anyhow::Result<()> {
     #[cfg(not(target_os = "macos"))]
     {
-        anyhow::bail!("--uninstall-launchd 仅支持 macOS 平台");
+        anyhow::bail!(coreflow_ir::trf!(
+            "--uninstall-launchd 仅支持 macOS 平台",
+            "--uninstall-launchd is macOS only"
+        ));
     }
 
     #[cfg(target_os = "macos")]
     {
         if unsafe { libc::geteuid() } != 0 {
-            anyhow::bail!("卸载 macOS LaunchDaemon 需要 root 权限，请使用 sudo 运行");
+            anyhow::bail!(coreflow_ir::trf!(
+                "卸载 macOS LaunchDaemon 需要 root 权限，请使用 sudo 运行",
+                "Uninstalling the macOS LaunchDaemon requires root; run it with sudo"
+            ));
         }
 
         let _ = Command::new("/bin/launchctl")
@@ -545,13 +720,65 @@ pub fn uninstall_launchd_daemon() -> anyhow::Result<()> {
         {
             fs::remove_file(LAUNCHD_PLIST_PATH)?;
         }
-        if let Ok(meta) = fs::symlink_metadata(AUTHORIZED_CLIENTS_PATH)
-            && !meta.file_type().is_symlink()
-        {
-            let _ = fs::remove_file(AUTHORIZED_CLIENTS_PATH);
+        for path in [AUTHORIZED_CLIENTS_PATH, NEWSYSLOG_CONF_PATH] {
+            if let Ok(meta) = fs::symlink_metadata(path)
+                && !meta.file_type().is_symlink()
+            {
+                let _ = fs::remove_file(path);
+            }
         }
         Ok(())
     }
+}
+
+/// Renders the `newsyslog(8)` policy capping the LaunchDaemon stdout/stderr capture files
+/// (5 MiB, 5 compressed generations).
+#[cfg_attr(not(target_os = "macos"), allow(dead_code))]
+pub fn render_newsyslog_conf() -> String {
+    "# CoreFlow LaunchDaemon console logs (tracing goes to /Library/Logs/CoreFlow/service.log)\n\
+# logfilename                                  [owner:group]  mode count size(KB) when flags\n\
+/Library/Logs/CoreFlow/service.stdout.log      root:wheel     640  5     5120     *    JN\n\
+/Library/Logs/CoreFlow/service.stderr.log      root:wheel     640  5     5120     *    JN\n"
+        .to_string()
+}
+
+#[cfg(target_os = "macos")]
+fn install_newsyslog_conf() -> anyhow::Result<()> {
+    use std::os::unix::fs::OpenOptionsExt;
+
+    let dest = Path::new(NEWSYSLOG_CONF_PATH);
+    let parent = dest
+        .parent()
+        .ok_or_else(|| anyhow::anyhow!("invalid newsyslog path"))?;
+    if !parent.is_dir() {
+        return Ok(());
+    }
+    if let Ok(meta) = fs::symlink_metadata(dest)
+        && meta.file_type().is_symlink()
+    {
+        anyhow::bail!(coreflow_ir::trf!(
+            "安全拒绝：newsyslog 配置路径是符号链接 {}",
+            "Refused: the newsyslog configuration path is a symlink {}",
+            dest.display()
+        ));
+    }
+    let tmp = parent.join(format!(
+        ".com.coreflow.service.conf.{}",
+        Uuid::new_v4().simple()
+    ));
+    {
+        let mut f = fs::OpenOptions::new()
+            .write(true)
+            .create_new(true)
+            .mode(0o644)
+            .custom_flags(libc::O_NOFOLLOW)
+            .open(&tmp)?;
+        f.write_all(render_newsyslog_conf().as_bytes())?;
+        f.sync_all()?;
+    }
+    chown_root_and_chmod(&tmp, 0o644)?;
+    fs::rename(&tmp, dest)?;
+    Ok(())
 }
 
 #[cfg(test)]
@@ -565,6 +792,24 @@ mod tests {
         assert!(plist.contains("<key>HardResourceLimits</key>"));
         assert!(plist.contains("<integer>65536</integer>"));
         assert!(plist.contains("CoreFlow &amp; Co"));
+    }
+
+    #[test]
+    fn test_bundled_launchd_plist_template_matches_renderer() {
+        let template = include_str!("../../../platforms/macos/com.coreflow.service.plist");
+        assert_eq!(template, render_launchd_plist(INSTALLED_SERVICE_BIN));
+    }
+
+    #[test]
+    fn test_newsyslog_conf_caps_launchd_console_logs() {
+        let conf = render_newsyslog_conf();
+        assert!(conf.contains("/Library/Logs/CoreFlow/service.stdout.log"));
+        assert!(conf.contains("/Library/Logs/CoreFlow/service.stderr.log"));
+        assert!(
+            conf.lines()
+                .filter(|l| !l.starts_with('#'))
+                .all(|l| l.contains("5120"))
+        );
     }
 
     #[cfg(target_os = "macos")]
@@ -626,11 +871,7 @@ mod tests {
         let pid = child.id() as i32;
 
         let live_cdhash = unsafe {
-            let cf_pid = CFNumberCreate(
-                ptr::null(),
-                3,
-                (&pid as *const i32) as *const c_void,
-            );
+            let cf_pid = CFNumberCreate(ptr::null(), 3, (&pid as *const i32) as *const c_void);
             let keys = [kSecGuestAttributePid];
             let vals = [cf_pid];
             let attrs = CFDictionaryCreate(
@@ -643,7 +884,10 @@ mod tests {
             );
             CFRelease(cf_pid);
             let mut guest: *const c_void = ptr::null();
-            assert_eq!(SecCodeCopyGuestWithAttributes(ptr::null(), attrs, 0, &mut guest), 0);
+            assert_eq!(
+                SecCodeCopyGuestWithAttributes(ptr::null(), attrs, 0, &mut guest),
+                0
+            );
             CFRelease(attrs);
             assert_eq!(SecCodeCheckValidity(guest, 0, ptr::null()), 0);
             let h = extract_cdhash_from_sec_code(guest);

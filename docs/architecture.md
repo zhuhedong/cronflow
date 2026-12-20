@@ -39,7 +39,7 @@ CoreFlow 是一款**全能型跨平台纯原生桌面代理客户端**。系统�
 5. **故障安全（Fail-Safe）网络守卫**  
    无论遇到应用异常崩溃、内核退出、macOS 盒盖休眠唤醒还是 Wi-Fi/热点切换，守护服务均能自动回收虚拟网卡、撤销路由表与 DNS 修改并还原宿主机原始网络快照，确保绝不导致宿主机“断网锁死”。
 6. **macOS 优先落地，跨平台抽象内建**  
-   一期工程围绕 macOS 原生能力（`launchd`、`utun`、Darwin Socket PCB 进程查表、`SystemConfiguration`、IOKit 电源事件、Keychain、`.app` Bundle 扫描与菜单栏托盘）做到体验极致；所有平台差异封装在明确的 Rust Trait 之后，预留 Windows（Wintun / WinDivert / DPAPI / Job Object）与 Linux（TUN / nftables+cgroup v2 / systemd）实现位。
+   一期工程围绕 macOS 原生能力（`launchd`、`utun`、Darwin Socket PCB 进程查表、`SystemConfiguration`、IOKit 电源事件、Keychain、`.app` Bundle 扫描与菜单栏托盘）做到体验极致；所有平台差异封装在明确的 Rust Trait 之后；Windows（Wintun 用户态分流 + WinINet 系统代理 + DPAPI + SCM 系统服务）与 Linux（`/dev/net/tun` + `/proc` 套接字归属 + GNOME/KDE 系统代理 + systemd）后端已落地，nftables/cgroup v2 与 Network Extension 仍为规划项（见第十二章实现状态）。
 
 ---
 
@@ -92,7 +92,7 @@ flowchart TB
 | :--- | :--- | :--- |
 | **`coreflow-ir`** | 领域模型、协议契约与本地加密存储层 | Unified IR 五大实体、IPC 指令/事件 Schema、7 协议分享链接双向解析器、VPS 服务端配置反推生成器、SQLite WAL 存储引擎与 `SecretVault` 加密抽象（macOS Keychain + AES-256-GCM） |
 | **`coreflow-adapter`** | 多内核适配与统一可观测层 | `CoreCompiler` 契约、`sing-box` / `Mihomo` / `Xray-core` 三内核编译器、静态兼容性校验引擎、动态本地 SOCKS5 入站分配器、Sidecar 进程生命周期控制器、并发测速引擎（TCPing / HTTP 204）与统一监控聚合客户端 |
-| **`coreflow-divert`** | 跨平台流量拦截与进程分流引擎层 | 统一 `TrafficInterceptor` 抽象、用户态 TCP/IP 协议栈（`smoltcp`）、macOS `utun` + Darwin Socket PCB 进程归属识别器、macOS System Proxy 控制器、macOS `NEAppProxy` 桥接协议（正式签名版），以及预留的 Windows WinDivert / Wintun 与 Linux nftables 后端 |
+| **`coreflow-divert`** | 跨平台流量拦截与进程分流引擎层 | 统一 `TrafficInterceptor` 抽象、用户态 TCP/IP 协议栈（`smoltcp`）、macOS `utun` + Darwin Socket PCB 进程归属识别器、macOS System Proxy 控制器、Windows Wintun 用户态分流 + WinINet 系统代理、Linux TUN + GNOME/KDE 系统代理；macOS `NEAppProxy` 桥接仅保留接口桩（规划项） |
 | **`coreflow-service`** | 提权守护服务二进制 | 整合 `coreflow-adapter` 与 `coreflow-divert`，暴露带对端身份鉴权的 UDS IPC 服务端，承担 LaunchDaemon 注册、Fail-Safe 网络快照与恢复、macOS 休眠/网络切换监听、内核二进制下载与 SHA256 校验 |
 | **`coreflow-gui`** | 原生桌面客户端二进制 | 基于 `gpui-kit` 构建六大业务页面与 macOS 菜单栏托盘，内置 Tokio/GPUI 异步状态桥接层、高频图表渲染组件、macOS `.app` 扫描与图标缓存 |
 
@@ -133,7 +133,7 @@ flowchart TB
 4. **全局运行配置 (`RuntimeConfig`)**
    - `active_core: CoreKind`（默认 `SingBox`）；
    - `default_outbound: OutboundTarget`；
-   - `engine_mode: EngineMode`（见第 5 章：`UtunSplit` / `SystemProxy` / `NeAppProxy` / 预留 Windows `WinDivert`）；
+   - `engine_mode: EngineMode`（见第 5 章：`UtunSplit` / `SystemProxy` / `NeAppProxy`（规划项，仅在守护服务报告已安装签名扩展时可选）/ `WinDivert`——历史命名，实际为 Windows **Wintun 用户态按进程分流**，序列化名保留以兼容已保存配置）；
    - `system_proxy_enabled: bool`、`system_proxy_bypass: Vec<String>`；
    - `mixed_port: u16`（本地混合 HTTP/SOCKS5 端口，默认 `7897`）、`control_api_port: u16`（仅绑定 `127.0.0.1` + 随机 Bearer Secret）；
    - `dns_config`：国内直连 DNS（DoH/UDP）、海外代理 DNS（DoH/DoT）、Fake-IP 网段（默认 `198.18.0.0/15`）及 Fake-IP 过滤域名列表（默认放行 `*.local`、`*.lan`、Apple 推送与 NTP 域名，防止 macOS 系统服务异常）；
@@ -197,7 +197,7 @@ flowchart TB
 1. **防孤儿进程机制（按平台最优原语）**
    - **macOS（一期核心）**：macOS 没有 Windows Job Object 或 Linux `PR_SET_PDEATHSIG`，因此采用四重组合防线：
      1. 启动内核子进程时调用 `setpgid(0, 0)` 放入独立进程组，停机时通过 `killpg(-pgid, SIGTERM)` → 超时 2s 升级 `SIGKILL` 彻底清理进程树；
-     2. 守护服务通过 `kqueue` (`EVFILT_PROC` + `NOTE_EXIT`) 零轮询感知子进程退出；
+     2. 守护服务通过 Tokio `Child::wait()` 异步感知子进程退出（内核运行在独立进程组中，macOS 另配 parent-death 看门进程，守护服务异常退出时连带清理内核）；
      3. 建立**匿名管道 EOF 哨兵**（守护服务持有写端、子进程启动器/轻包装器监听读端 EOF，若守护服务被 `kill -9` 强杀，内核立即回收管道写端触发 EOF 并自我终止内核进程）；
      4. 持久化运行时 PID 与启动时间戳（`/var/run/coreflow/core.pid`），守护服务重启时校验并清理上一次残留的同名内核进程。
    - **Windows（后续兼容）**：绑定启用了 `JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE` 的 Win32 Job Object。
@@ -217,17 +217,19 @@ flowchart TB
 
 ## 五、双模式应用级分流引擎与网络层设计（macOS 优先）
 
-在 Windows 上，方案 A / 方案 B 分别对应 Wintun 与 WinDivert。**在 macOS 上不存在 WinDivert 驱动**，因此 CoreFlow 在保留统一 `TrafficInterceptor` 抽象的前提下，针对 macOS Darwin 网络栈设计了真正工程可行、体验无割裂的双模式引擎（并附带免提权轻量模式）。
+在 Windows 上，方案 A 已由 Wintun 用户态分流实现（`EngineMode::WinDivert` 为历史命名，并未使用 WinDivert 驱动），方案 B 的 WFP 驱动版本仍为规划项。**在 macOS 上不存在 WinDivert 驱动**，因此 CoreFlow 在保留统一 `TrafficInterceptor` 抽象的前提下，针对 macOS Darwin 网络栈设计了真正工程可行、体验无割裂的双模式引擎（并附带免提权轻量模式）。
 
 ### 5.1 模式全景对比（macOS 优先与跨平台映射）
 
-| 运行模式 | macOS 实现（一期/二期） | Windows 映射（后续） | Linux 映射（后续） | 适用场景与特点 |
+| 运行模式 | macOS 实现 | Windows 映射 | Linux 映射 | 适用场景与特点 |
 | :--- | :--- | :--- | :--- | :--- |
-| **方案 A：全局虚拟网卡应用分流（默认主推，P0 落地）** | **`utun` 虚拟网卡 + Darwin Socket PCB 进程归属识别 + `IP_BOUND_IF` 防环路** | Wintun 虚拟网卡 + IP Helper 进程查表 | Linux TUN + `/proc` / netlink | **开源自编译即可零门槛运行**，支持所有 TCP/UDP 流量（含 CLI、游戏、Electron、不遵循系统代理的应用），支持白名单“仅选中 App 走代理，其余物理网卡直连”或黑名单全局模式 |
-| **方案 B：零虚拟网卡单进程直通（进阶无入侵，P2 签名版）** | **macOS `NETransparentProxyProvider` / `NEAppProxyProvider`（Network Extension System Extension）** | WinDivert（WFP 驱动）+ `smoltcp` 用户态协议栈 | `nftables` + `cgroup v2` + TPROXY | **完全不创建 `utun`、不修改宿主机默认路由表**，仅劫持指定 Bundle ID / 进程流量；天然兼容企业 VPN、AirDrop、iCloud Private Relay；*macOS 需 Apple Developer ID 签名与 Network Extension Entitlement* |
-| **轻量备选：系统代理模式（免 Root / 零网卡，P0 落地）** | **`SystemConfiguration` HTTP/SOCKS5 系统代理 + Bypass 列表** | WinINet / 注册表系统代理 | GNOME / KDE / 环境变量 | 无需安装 LaunchDaemon 即可使用（适合初次体验或受限环境），覆盖浏览器及大多数 GUI 应用，但不接管无视系统代理的 CLI/UDP 流量 |
+| **方案 A：全局虚拟网卡应用分流（默认主推，P0 落地）** | **`utun` 虚拟网卡 + Darwin Socket PCB 进程归属识别 + `IP_BOUND_IF` 防环路** | Wintun 虚拟网卡 + IP Helper 进程查表（已实现） | Linux TUN + `/proc` / netlink（已实现） | **开源自编译即可零门槛运行**，支持所有 TCP/UDP 流量（含 CLI、游戏、Electron、不遵循系统代理的应用），支持白名单“仅选中 App 走代理，其余物理网卡直连”或黑名单全局模式 |
+| **方案 B：零虚拟网卡单进程直通（进阶无入侵，P2 签名版）** | **macOS `NETransparentProxyProvider` / `NEAppProxyProvider`（Network Extension System Extension）** | WinDivert（WFP 驱动）+ `smoltcp` 用户态协议栈（规划中） | `nftables` + `cgroup v2` + TPROXY（规划中） | **完全不创建 `utun`、不修改宿主机默认路由表**，仅劫持指定 Bundle ID / 进程流量；天然兼容企业 VPN、AirDrop、iCloud Private Relay；*macOS 需 Apple Developer ID 签名与 Network Extension Entitlement* |
+| **轻量备选：系统代理模式（免 Root / 零网卡，P0 落地）** | **`SystemConfiguration` HTTP/SOCKS5 系统代理 + Bypass 列表** | WinINet / 注册表系统代理（已实现） | GNOME / KDE（已实现） | 无需安装 LaunchDaemon 即可使用（适合初次体验或受限环境），覆盖浏览器及大多数 GUI 应用，但不接管无视系统代理的 CLI/UDP 流量 |
 
 ### 5.2 方案 A（macOS `utun` 应用级分流）核心链路详解
+
+> **DNS 统一入隧道**：无论是用户态 `utun` 后端（Xray）还是 sing-box 原生 TUN，守护服务都会在网络快照后把所有已启用网络服务的 DNS 指向隧道内哨兵地址 `198.18.0.2`，由内核 `hijack-dns`（按协议嗅探 + 53 端口双规则）应答，避免发往局域网路由器的 DNS 走直连路由绕过隧道与 Fake-IP；停止或崩溃恢复时按快照还原。
 
 ```mermaid
 flowchart LR
@@ -258,6 +260,8 @@ flowchart LR
    - 特别针对按应用强制 DNS 劫持（`AppRule.force_dns_hijack`）：当命中规则的应用直接向硬编码 DNS（如 `8.8.8.8:53`）发包时，拦截层将其透明劫持至内核 DNS 入站，杜绝 DNS 泄漏与污染。
 
 ### 5.3 方案 B（macOS Network Extension 零入侵单进程直通）架构预留
+
+> **实现状态：未实现（规划中）。** 当前构建中 `MacNeAppProxyBackend` 只是接口桩，客户端仅在守护服务报告已安装签名扩展时才显示该模式。
 
 针对正式签名的 macOS 发布版，方案 B 通过苹果官方 **Network Extension (`NETransparentProxyProvider` / `NEAppProxyProvider`)** 实现真正的“无虚拟网卡、零路由修改、按 App 精准劫持”：
 
@@ -295,19 +299,23 @@ pub trait TrafficInterceptor: Send + Sync {
 
 - **传输介质**：
   - **macOS（一期）**：Unix Domain Socket，路径 `/var/run/coreflow/service.sock`（所在目录归属 `root:wheel`，权限 `0755`，Socket 文件权限 `0666` 但**强制应用层对端凭证鉴权**，确保普通用户桌面端可连且拒绝未授权进程）。
-  - **Windows（后续）**：Named Pipe `\\.\pipe\coreflow-service`，配合严格 SDDL ACL。
-- **帧封装**：`[4-byte Big-Endian u32 Payload Length][UTF-8 JSON Payload]`，单帧上限 `4 MiB`，基于 `tokio_util::codec::LengthDelimitedCodec` 实现，兼顾强类型 `serde` 零成本契约、低延迟与开发期可读性。
+  - **Windows**：Named Pipe `\\.\pipe\coreflow-service`。系统服务模式下管道与 `ipc.token` 的 SDDL 仅授权 SYSTEM、Administrators 与安装时授权的桌面用户 SID（`%ProgramData%\CoreFlow\authorized_clients.json`），服务端再用 `GetNamedPipeClientProcessId` 校验连接方的用户 SID；客户端用 `GetNamedPipeServerProcessId` 校验服务端是本用户的守护进程或 `%ProgramFiles%\CoreFlow` 下运行于 session 0 的系统服务，防止管道名被抢注。
+- **帧封装**：`[4-byte Big-Endian u32 Payload Length][UTF-8 JSON Payload]`，鉴权前单帧上限 `4 KiB`、鉴权后上限 `32 MiB`（`MAX_IPC_FRAME_BYTES`），并有每连接在途请求数与全局 64 MiB 在途字节预算；基于 `tokio_util::codec::LengthDelimitedCodec` 实现。
 - **双通道复用**：同一 UDS 长连接同时承载 **Request/Response（带 `request_id`）** 与 **Server-Push Event Stream（`event` 字段，如实时速率、连接增量、日志、状态变更、告警）**。
 
-### 6.2 对端身份鉴权（macOS 安全边界）
+### 6.2 对端身份鉴权与特权边界
 
-由于 `coreflow-service` 运行在 `root` 权限，IPC 必须防止本机任意恶意脚本调用提权接口篡改路由或拉起伪造二进制：
+`coreflow-service` 以 root / LocalSystem 运行时，IPC 必须阻止本机任意进程借守护服务提权：
 
-1. **内核级对端凭证校验**：连接 `accept` 后，守护服务立即调用 macOS `getsockopt(fd, SOL_LOCAL, LOCAL_PEERCRED)` 与 `LOCAL_PEERPID` 获取对端进程 UID 与 PID。
-2. **活跃控制台用户约束**：校验对端 UID 必须等于当前 macOS 控制台登录用户（`SCDynamicStoreCopyConsoleUser`）或 `root`，阻断后台隔离账户跨用户越权。
-3. **二进制签名与路径校验**：
-   - **Release 构建**：通过 Security Framework `SecCodeCopyGuestWithAttributes` 校验对端 PID 的 Apple Team ID 与 Bundle Identifier 必须匹配 `com.coreflow.gui`；
-   - **Debug 开发构建**：允许通过构建期 feature flag 切换为校验 `proc_pidpath` 指向本机签名或开发构建路径，并强制启用随会话轮换的本地共享 Token（位于仅当前登录用户可读的 `0600` 临时文件）。
+1. **内核级对端身份**：`accept` 后读取 `LOCAL_PEERCRED`（macOS）/ `SO_PEERCRED`（Linux）以及 macOS 的 `LOCAL_PEERTOKEN` 审计令牌；校验在独立任务中进行，不会阻塞 accept 循环，并发校验数有上限。
+2. **macOS**：对端 UID 必须是当前控制台用户；以审计令牌（而非可复用的 PID）通过 `SecCodeCopyGuestWithAttributes(kSecGuestAttributeAudit)` 取得代码对象，要求签名有效且启用 **Hardened Runtime**（防 `DYLD_*` 注入），再满足任一信任锚：Team ID + Bundle ID、安装时写入 root 所有的 `authorized_clients.json` 的 CDHash、或可执行文件及全部上级目录均为 root 所有。
+3. **Linux**：只允许安装时经 `pkexec` / `sudo` 授权的桌面用户 UID（`/etc/coreflow/authorized_clients.json` 的 `allowed_uids`），且 `/proc/<pid>/exe` 位于受信任目录或其 SHA-256 已登记。
+4. **Windows**：见 6.1，管道 / 令牌 ACL 与客户端 SID 双重校验。
+5. **拒绝反馈**：未授权客户端会收到 `CLIENT_NOT_AUTHORIZED` 帧；GUI 停止重连该端点，改连用户态守护进程并提示重新执行一键授权（不会 350ms 循环重连）。协议版本（`IPC_PROTOCOL_VERSION`）不一致同样提示升级守护服务。
+6. **特权守护服务不处理客户端任务**：订阅拉取与解析、WebDAV、出口 IP 检测、更新检查与任意目标 TCPing 由桌面客户端进程直接完成，特权守护服务对这些请求返回 `HANDLED_BY_CLIENT`。
+7. **内核配置安全策略**（`coreflow-adapter::config_policy`）：特权模式下编译产物最后一步强制剥离 `log.output`、`external_ui`、`v2ray_api`、`debug`、Mihomo `external-controller-*`/`tls` 等指令，写入类路径（`cache_file.path`、数据/状态目录、HTTP provider 缓存）必须位于内核工作目录内，读取类路径（本地规则集、hosts、TLS/SSH 密钥）必须位于工作目录或为所有用户本就可读的普通文件，禁止 `tor` 出站与 `services`。
+8. **JS 覆写沙箱**：特权守护服务从不在自身进程内执行 `main(config)`：macOS / Linux 以 `nobody` 身份、清空环境重新执行 `coreflow-service --js-sandbox-eval`（macOS 用 JavaScriptCore，Linux 只用无权限 Deno），Windows 只调用安装在管理员目录下、不授予任何 `--allow-*` 权限的 Deno。
+9. **本地数据完整性**：`json_patch` / `yaml_append` / `js_script` 等覆写程序以保险库密钥 AEAD 封存在 `secret_kv`，编辑 SQLite 明文行无法替换覆写程序。
 
 ### 6.3 核心指令与事件契约表
 
@@ -320,7 +328,7 @@ pub trait TrafficInterceptor: Send + Sync {
 | **应用发现** | `system.list_apps` / `system.list_processes` | GUI → Service | 扫描 macOS `/Applications`、`~/Applications` 与当前活跃网络进程，返回 `BundleId`、可执行路径与图标路径 |
 | **连接控制** | `conn.close` / `conn.close_all` | GUI → Service | 按连接 ID 强制断开指定活跃连接或清空全部存量连接 |
 | **网络急救** | `network.status` / `network.recover` | GUI → Service | 查询当前路由/DNS/快照状态，或手动触发 Fail-Safe 宿主机网络还原 |
-| **事件推送** | `event.traffic_tick` / `event.connections_diff` / `event.log_batch` / `event.state_changed` / `event.alert` | Service → GUI | 服务端按需推送实时流量（1Hz）、连接快照增量（2Hz）、脱敏日志批（100ms 合并）及崩溃熔断告警 |
+| **事件推送** | `traffic_tick` / `connections_snapshot` / `log_batch` / `state_changed` / `alert`（`IpcEvent`） | Service → GUI | 服务端按订阅推送实时流量（1Hz）、连接全量快照、脱敏日志批（100ms 合并）及崩溃熔断告警；内核生命周期事件与日志走独立广播通道，日志洪峰不会挤掉熔断事件 |
 
 ---
 
@@ -349,7 +357,7 @@ flowchart LR
 | 页面 | 左侧导航入口 | 核心交互与信息架构 |
 | :--- | :--- | :--- |
 | **1. 仪表盘（Dashboard）** | 总览 | 核心代理开关与运行状态灯；当前内核（`sing-box`/`Mihomo`/`Xray`）与分流模式（macOS `utun` / 系统代理 / NE 直通）一键速切；当前默认出口拓扑预览（单机或中转→落地链图示）；实时上下行速率折线图 + 累计流量/延迟/活跃连接指标卡；网络健康自检与“一键恢复网络”快捷按钮 |
-| **2. 节点池（Nodes）** | 节点 | 分组筛选与标签过滤；顶部**隐私掩码开关**（隐藏 IP/域名）；剪贴板分享链接自动识别导入与拖拽导入；批量并发 TCPing + 真实代理 HTTP 204 测速；单节点抽屉编辑器（按 7 大协议动态表单 + 实时内核兼容性角标）；节点操作菜单内置 **“导出 VPS 服务端配置”** 入口 |
+| **2. 节点池（Nodes）** | 节点 | 分组筛选与标签过滤；顶部**隐私掩码开关**（隐藏 IP/域名）；剪贴板分享链接自动识别导入与拖拽导入；批量并发 TCPing + 真实代理 HTTP 204 测速；单节点抽屉编辑器（按 15 种协议动态表单 + 实时内核兼容性角标）；节点操作菜单内置 **“导出 VPS 服务端配置”** 入口 |
 | **3. 链式代理（Chains）** | 链式编排 | 可视化多跳节点编排画布（按顺序拖入/添加入口中转机与海外落地机）；实时 DAG 无环校验与跨内核兼容性提示（清晰展示对应内核的 `detour`/`dialer-proxy`/`proxySettings` 编译映射）；整条链路端到端连通性与延迟测试；一键设为默认出口或绑定给特定应用 |
 | **4. 应用分流（App Rules）** | 应用分流 | **macOS 原生 App 选择器**：自动列出已安装 `.app`（含原生图标、名称与 `BundleId`）与运行中进程，也支持手动添加 Homebrew/CLI 可执行路径；规则列表支持拖拽调整优先级、启停开关、绑定出口（默认/单机/链/直连/阻断）与强制 DNS 劫持开关；顶栏明确展示当前引擎模式对规则的覆盖能力（如系统代理模式下对无代理感知 CLI 规则标注提醒） |
 | **5. 连接与日志（Monitor）** | 监控日志 | 双标签切换：**活跃连接**（展示进程图标、应用名、协议、目标域名/IP、命中规则、出口、捕获方式、实时流量，支持关键词过滤与单条/全部断开）与 **实时日志**（按级别 `ERROR/WARN/INFO/DEBUG` 过滤、暂停滚屏、搜索与一键导出已脱敏诊断压缩包） |
@@ -370,7 +378,7 @@ flowchart LR
 
 ## 八、分享链接解析与 VPS 服务端配置一键反推
 
-### 8.1 七大协议双向分享链接解析器（`coreflow-ir::uri`）
+### 8.1 15 种协议双向分享链接解析器（`coreflow-ir::uri`）
 
 | 协议 | 支持格式 | 关键解析与容错要点 |
 | :--- | :--- | :--- |
@@ -390,7 +398,7 @@ flowchart LR
 
 1. **生成输入**：节点的 `ProtocolConfig`（端口、UUID、密码、Reality `short_id`/`server_name`、传输路径、Hysteria2 混淆密码与端口跳跃范围等）+ 节点中加密保存的可选 `ServerReverseHints`（如 Reality `private_key`；若缺失则可现场通过 Rust `x25519-dalek` 生成一对新的 Reality 密钥并可一键回填公钥到节点）。
 2. **输出目标模板**：
-   - `sing-box` 服务端 `config.json`（覆盖全部 7 大协议，首推）；
+   - `sing-box` 服务端 `config.json`（覆盖其支持的服务端协议，首推）；
    - `Xray-core` 服务端 `config.json`（覆盖 VLESS Reality/Vision、SS-2022、Trojan、WireGuard）；
    - 原生 `Hysteria2` 服务端 `server.yaml`（含 ACME / 自签证书模板）；
    - 配套 **Docker Compose + `systemd` 单元文件** 以及 **VPS 防火墙放行命令**（针对 Hysteria2 端口跳跃自动生成精确的 `nftables` / `iptables` UDP DNAT 映射命令）。
@@ -467,7 +475,7 @@ CoreFlow/
 │   │       ├── traits.rs              # TrafficInterceptor 统一抽象
 │   │       ├── stack/                 # smoltcp / netstack-smoltcp TCP+UDP 流重组与 SOCKS5 转发
 │   │       ├── macos/                 # utun 驱动、Darwin sysctl PCB 进程归属、Bundle 识别、SystemProxy、NE 桥接
-│   │       ├── windows/               # (预留) Wintun + WinDivert 后端
+│   │       ├── windows/               # Wintun 用户态分流 + WinINet 系统代理
 │   │       └── linux/                 # (预留) TUN + nftables/cgroup v2 后端
 │   ├── coreflow-service/              # 提权守护服务二进制 (macOS LaunchDaemon)
 │   │   └── src/
@@ -487,8 +495,8 @@ CoreFlow/
 │   └── macos/
 │       ├── Info.plist                 # CoreFlow.app 元数据
 │       ├── com.coreflow.service.plist # LaunchDaemon 模板
-│       └── netext/                    # (P2 预留) NEAppProxyProvider Swift 极薄桥接工程
-└── xtask/                             # 构建打包任务：Universal Binary 合并、DMG 打包、LaunchDaemon 安装脚本
+│       └── (netext/ 规划中)           # NEAppProxyProvider Swift 桥接工程尚未加入仓库
+└── xtask/                             # 打包：分架构 .app/.dmg（Hardened Runtime 签名）、Linux 目录 + .deb、Windows 目录、许可证清单 (`cargo xtask licenses`)
 ```
 
 ### 10.2 核心 Rust 依赖选型（macOS 优先基准）
@@ -500,7 +508,7 @@ CoreFlow/
 | **持久化与加密** | `rusqlite`（bundled WAL）+ `aes-gcm` + `argon2` + `security-framework`（macOS Keychain） | 零外部数据库依赖，结合信封加密与系统钥匙串，安全且免频繁授权弹窗 |
 | **网络协议栈与 TUN** | `tun-rs`（macOS `utun` 支持）+ `smoltcp` / `netstack-smoltcp` + `socket2` | 纯 Rust 用户态协议栈与跨平台 TUN 封装，`socket2` 支持 `IP_BOUND_IF` 物理网卡防环路绑定 |
 | **macOS 系统集成** | `system-configuration` + `core-foundation` + `objc2` / `tray-icon` + Darwin `libproc`/`sysctl` | 原生读取主网卡、管理 DNS/系统代理、监听网络/电源事件、查询 Socket 所属 PID 与 `.app` 图标 |
-| **HTTP / WS / gRPC** | `reqwest`（rustls）+ `tokio-tungstenite` + `tonic` | 分别服务于真实代理 204 测速与内核下载、sing-box/Mihomo WS 监控、Xray gRPC 统计采集 |
+| **HTTP / WS / gRPC** | `reqwest`（rustls）+ `tokio-tungstenite` + `h2`（手写最小 gRPC 帧） | 分别服务于真实代理 204 测速与内核下载、sing-box/Mihomo WS 监控、Xray StatsService 统计采集 |
 | **密钥与校验** | `x25519-dalek` + `sha2` + `uuid` (v7) + `serde` | 本地生成 Reality 密钥对、强制校验内核二进制 SHA256 摘要、强类型序列化 |
 
 ### 10.3 分阶段实施路线（macOS 优先，渐进交付）
@@ -521,3 +529,21 @@ CoreFlow/
 2. **macOS 无 `PR_SET_PDEATHSIG` 导致的孤儿内核风险**：仅靠 `Child::drop` 无法防御 `SIGKILL`。**应对**：采用独立进程组 + 匿名管道 EOF 哨兵 + PID 启动清理三重保障，确保任何崩溃路径均不残留端口占用。
 3. **Fake-IP 与 macOS 系统服务冲突**：若将 `.local`、Bonjour、Apple Push 或企业内网域名解析为 Fake-IP，会导致 AirDrop、iMessage 或局域网设备失联。**应对**：内置 macOS 专属 `fake_ip_filter` 默认白名单与局域网直连路由例外。
 4. **`gpui-kit` 版本迭代速度**：GPUI 生态处于高速演进期，API 变动频繁。**应对**：在根 `Cargo.toml` 严格锁定 `gpui-kit` 版本并通过 `Cargo.lock` 固定依赖，同时将业务状态逻辑全部收口于 `store.rs` / `bridge.rs`，视图层保持薄组件化，降低后续升级适配成本。
+
+---
+
+## 十二、实现状态与发布说明（v0.1.x）
+
+| 能力 | macOS | Windows | Linux |
+| :--- | :--- | :--- | :--- |
+| 系统代理模式（免提权） | 已实现 | 已实现（WinINet） | 已实现（GNOME / KDE） |
+| TUN 模式 | 已实现（LaunchDaemon，sing-box/Mihomo 原生 TUN 或 Xray + 用户态 utun） | 已实现（SCM 系统服务 + Wintun） | 已实现（systemd 服务 + `/dev/net/tun`） |
+| 系统服务安装 | 一键授权（osascript） | 一键授权（UAC，按用户 SID 授权） | 一键授权（pkexec，按用户 UID 授权） |
+| Network Extension（方案 B） | 规划中 | — | — |
+| HTTPS 抓包 | 仅记录明文 HTTP 请求与 HTTPS `CONNECT` 目标，**不解密 HTTPS，不需要也不会自动生成根证书** | 同左 | 同左 |
+| 安装包 | 分架构 `.dmg`（Hardened Runtime；配置 secrets 时 Developer ID 签名 + 公证） | 便携 `.zip` + Inno Setup 安装器 | `.tar.gz` + `.deb` |
+
+- **发布流水线**：`.github/workflows/ci.yml` 先执行 `cargo fmt --check` 与许可证清单校验，再并行调用三个平台的可复用工作流（clippy `-D warnings`、使用真实 sing-box / Mihomo / Xray-core 二进制的测试、打包）；只有三平台全部成功才会发布标签版本。Actions 均以提交 SHA 固定，工作流默认只读权限，仅发布作业拥有 `contents: write`。
+- **工具链**：`rust-toolchain.toml` 固定 1.100.1；MSRV（`rust-version`）为 1.92。
+- **更新检查**：发布仓库由构建期环境变量 `COREFLOW_RELEASE_REPO`（CI 自动设为当前仓库）决定，默认 `zhuhedong/cronflow`；仓库为私有或不存在时提示错误而不是“已是最新”。
+- **许可证**：CoreFlow 采用 Apache-2.0；随包分发的 sing-box、Mihomo（GPL-3.0）、Xray-core（MPL-2.0）与 Wintun 的许可证文本和源码说明位于安装包 `licenses/` 目录（`THIRD_PARTY_NOTICES.md`）。

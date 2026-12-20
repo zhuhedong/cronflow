@@ -33,8 +33,7 @@ pub fn contains_ascii_case_insensitive(haystack: &str, needle: &str) -> bool {
     if nb.len() > hb.len() {
         return false;
     }
-    hb.windows(nb.len())
-        .any(|win| win.eq_ignore_ascii_case(nb))
+    hb.windows(nb.len()).any(|win| win.eq_ignore_ascii_case(nb))
 }
 
 /// Compact animated Kubai Duotone icon styled for outline/ghost buttons.
@@ -138,13 +137,7 @@ pub fn page_header_with_icon(
                 )
                 .with_kubai_hover(),
         )
-        .child(
-            h_flex()
-                .flex_wrap()
-                .items_center()
-                .gap_2()
-                .child(actions),
-        )
+        .child(h_flex().flex_wrap().items_center().gap_2().child(actions))
 }
 
 /// Quiet section title bar placed directly above a `list_container` or `surface_card`,
@@ -267,11 +260,7 @@ pub fn section_heading(
 
 /// CoreFlow signature status indicator dot (7px solid circle).
 pub fn live_dot(color: Hsla) -> Div {
-    div()
-        .size(px(7.))
-        .flex_shrink_0()
-        .rounded_full()
-        .bg(color)
+    div().size(px(7.)).flex_shrink_0().rounded_full().bg(color)
 }
 
 /// Quiet neutral monospace micro-tag for protocols, ports, hop counts, and metrics (no neon fill).

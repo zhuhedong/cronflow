@@ -9,11 +9,18 @@ use crate::{
     UnifiedIrBundle, WebDavConfig,
 };
 
-pub const IPC_PROTOCOL_VERSION: u32 = 1;
+/// Version 2: privileged daemons refuse client-side tasks, apply the core config policy and
+/// carry the client message language.
+pub const IPC_PROTOCOL_VERSION: u32 = 2;
 pub const DEFAULT_MACOS_SOCKET_PATH: &str = "/var/run/coreflow/service.sock";
 pub const DEFAULT_WINDOWS_PIPE_NAME: &str = r"\\.\pipe\coreflow-service";
 /// Shared maximum IPC frame size across `coreflow-gui` and `coreflow-service` (32 MiB).
 pub const MAX_IPC_FRAME_BYTES: usize = 32 * 1024 * 1024;
+/// GitHub `owner/repo` publishing CoreFlow releases; CI overrides it with `COREFLOW_RELEASE_REPO`.
+pub const COREFLOW_RELEASE_REPO: &str = match option_env!("COREFLOW_RELEASE_REPO") {
+    Some(repo) => repo,
+    None => "zhuhedong/cronflow",
+};
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(tag = "frame", rename_all = "snake_case")]
@@ -40,6 +47,13 @@ pub enum IpcRequest {
         client_version: String,
         #[serde(default, skip_serializing_if = "Option::is_none")]
         dev_token: Option<String>,
+        /// BCP-47 UI language (`zh-CN` / `en-US`) for daemon-produced messages.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        ui_language: Option<String>,
+    },
+    /// Switches the language of daemon-produced messages at runtime.
+    SetMessageLanguage {
+        code: String,
     },
     ProxyStart {
         bundle: UnifiedIrBundle,
@@ -127,9 +141,12 @@ pub enum IpcRequest {
         target_core: CoreKind,
     },
     RequestAuditSnapshot,
+    /// Explicitly generates (or rotates) the legacy local root CA and returns capture status.
     MitmStatusOrGenerateCa {
         regenerate: bool,
     },
+    /// Returns capture status and any existing legacy CA without generating key material.
+    MitmCaptureStatus,
     MitmCaptureToggle {
         enabled: bool,
     },
@@ -145,6 +162,21 @@ pub enum IpcRequest {
     },
 }
 
+impl IpcRequest {
+    /// Requests that only touch the network or parse remote content; the desktop client runs them
+    /// in its own unprivileged process and a privileged daemon refuses them.
+    pub fn runs_in_client_process(&self) -> bool {
+        matches!(
+            self,
+            Self::SubscriptionFetch { .. }
+                | Self::WebDavSync { .. }
+                | Self::IpIntelCheck { .. }
+                | Self::CheckAppUpdate { .. }
+                | Self::ProbeTcping { .. }
+        )
+    }
+}
+
 impl std::fmt::Debug for IpcRequest {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         match self {
@@ -152,11 +184,17 @@ impl std::fmt::Debug for IpcRequest {
                 protocol_version,
                 client_version,
                 dev_token,
+                ui_language,
             } => f
                 .debug_struct("AuthHello")
                 .field("protocol_version", protocol_version)
                 .field("client_version", client_version)
                 .field("dev_token", &dev_token.as_ref().map(|_| "[REDACTED]"))
+                .field("ui_language", ui_language)
+                .finish(),
+            Self::SetMessageLanguage { code } => f
+                .debug_struct("SetMessageLanguage")
+                .field("code", code)
                 .finish(),
             Self::ProxyStart {
                 bundle,
@@ -262,14 +300,7 @@ impl std::fmt::Debug for IpcRequest {
                 pipeline,
             } => f
                 .debug_struct("SubscriptionFetch")
-                .field(
-                    "url",
-                    &if url.is_empty() {
-                        ""
-                    } else {
-                        "[REDACTED_URL]"
-                    },
-                )
+                .field("url", &if url.is_empty() { "" } else { "[REDACTED_URL]" })
                 .field("user_agent", user_agent)
                 .field("group_name", group_name)
                 .field("import_mode", import_mode)
@@ -285,7 +316,9 @@ impl std::fmt::Debug for IpcRequest {
                 .field("config", config)
                 .field(
                     "payload_json",
-                    &payload_json.as_ref().map(|p| format!("<{} bytes>", p.len())),
+                    &payload_json
+                        .as_ref()
+                        .map(|p| format!("<{} bytes>", p.len())),
                 )
                 .finish(),
             Self::PreviewCompiledConfig {
@@ -301,6 +334,7 @@ impl std::fmt::Debug for IpcRequest {
                 .debug_struct("MitmStatusOrGenerateCa")
                 .field("regenerate", regenerate)
                 .finish(),
+            Self::MitmCaptureStatus => f.write_str("MitmCaptureStatus"),
             Self::MitmCaptureToggle { enabled } => f
                 .debug_struct("MitmCaptureToggle")
                 .field("enabled", enabled)
@@ -440,6 +474,44 @@ pub struct ProbeResult {
     pub checked_at: DateTime<Utc>,
 }
 
+impl ProbeResult {
+    /// HTTP-204 (real connection) latency outcome for a node or chain target.
+    pub fn http204(
+        node_id: Option<NodeId>,
+        chain_id: Option<ChainId>,
+        outcome: std::result::Result<u32, String>,
+    ) -> Self {
+        let (http204_ms, error) = match outcome {
+            Ok(ms) => (Some(ms), None),
+            Err(e) => (None, Some(e)),
+        };
+        Self {
+            node_id,
+            chain_id,
+            tcping_ms: None,
+            http204_ms,
+            error,
+            checked_at: Utc::now(),
+        }
+    }
+
+    /// A probe that could not run or failed before measuring latency.
+    pub fn failure(
+        node_id: Option<NodeId>,
+        chain_id: Option<ChainId>,
+        error: impl Into<String>,
+    ) -> Self {
+        Self {
+            node_id,
+            chain_id,
+            tcping_ms: None,
+            http204_ms: None,
+            error: Some(error.into()),
+            checked_at: Utc::now(),
+        }
+    }
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct InstalledAppInfo {
     pub display_name: String,
@@ -524,9 +596,9 @@ pub enum ServiceUnlockStatus {
 impl ServiceUnlockStatus {
     pub fn display_name(self) -> &'static str {
         match self {
-            Self::Unlocked => "已解锁",
-            Self::Restricted => "受限",
-            Self::Failed => "失败",
+            Self::Unlocked => crate::i18n::tr("已解锁", "Unlocked"),
+            Self::Restricted => crate::i18n::tr("受限", "Restricted"),
+            Self::Failed => crate::i18n::tr("失败", "Failed"),
         }
     }
 }
@@ -579,6 +651,9 @@ pub struct FetchedSubscription {
     pub rule_providers: Vec<RuleProvider>,
     #[serde(default)]
     pub default_target: Option<OutboundTarget>,
+    /// Clash `relay` groups imported as multi-hop chains.
+    #[serde(default)]
+    pub chains: Vec<crate::ProxyChain>,
     #[serde(default)]
     pub upload_bytes: u64,
     #[serde(default)]

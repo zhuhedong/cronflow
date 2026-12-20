@@ -155,7 +155,10 @@ impl TelemetryClient {
                                 if down_tot > 0 {
                                     down_conn.fetch_max(down_tot, Ordering::Relaxed);
                                 }
-                                if tx_conn.send(TelemetryUpdate::Connections(snaps)).await.is_err()
+                                if tx_conn
+                                    .send(TelemetryUpdate::Connections(snaps))
+                                    .await
+                                    .is_err()
                                 {
                                     break;
                                 }
@@ -294,15 +297,20 @@ impl TelemetryClient {
                     .await
                     .map_err(|e| AdapterError::Telemetry(e.to_string()))?;
                 if !resp.status().is_success() {
-                    return Err(AdapterError::Telemetry(format!(
+                    return Err(AdapterError::Telemetry(coreflow_ir::trf!(
                         "断开连接 {connection_id} 失败: HTTP {}",
+                        "Closing connection {connection_id} failed: HTTP {}",
                         resp.status()
                     )));
                 }
                 Ok(())
             }
             CoreKind::Xray => Err(AdapterError::Unsupported(
-                "Xray-core 不支持按连接主动断开 API，请切换至 sing-box 或 Mihomo".to_string(),
+                coreflow_ir::i18n::tr(
+                    "Xray-core 不支持按连接主动断开 API，请切换至 sing-box 或 Mihomo",
+                    "Xray-core cannot close individual connections; switch to sing-box or Mihomo",
+                )
+                .to_string(),
             )),
         }
     }
@@ -320,15 +328,20 @@ impl TelemetryClient {
                     .await
                     .map_err(|e| AdapterError::Telemetry(e.to_string()))?;
                 if !resp.status().is_success() {
-                    return Err(AdapterError::Telemetry(format!(
+                    return Err(AdapterError::Telemetry(coreflow_ir::trf!(
                         "断开全部连接失败: HTTP {}",
+                        "Closing all connections failed: HTTP {}",
                         resp.status()
                     )));
                 }
                 Ok(())
             }
             CoreKind::Xray => Err(AdapterError::Unsupported(
-                "Xray-core 不支持批量断开活跃连接 API，请切换至 sing-box 或 Mihomo".to_string(),
+                coreflow_ir::i18n::tr(
+                    "Xray-core 不支持批量断开活跃连接 API，请切换至 sing-box 或 Mihomo",
+                    "Xray-core cannot close all connections; switch to sing-box or Mihomo",
+                )
+                .to_string(),
             )),
         }
     }
@@ -352,15 +365,20 @@ impl TelemetryClient {
                     .await
                     .map_err(|e| AdapterError::Telemetry(e.to_string()))?;
                 if !resp.status().is_success() {
-                    return Err(AdapterError::Telemetry(format!(
+                    return Err(AdapterError::Telemetry(coreflow_ir::trf!(
                         "热切换策略组 {selector_tag} -> {target_tag} 返回 HTTP {}",
+                        "Switching group {selector_tag} -> {target_tag} returned HTTP {}",
                         resp.status()
                     )));
                 }
                 Ok(())
             }
             CoreKind::Xray => Err(AdapterError::Unsupported(
-                "Xray-core 不支持 Clash selector 热切换 API".to_string(),
+                coreflow_ir::i18n::tr(
+                    "Xray-core 不支持 Clash selector 热切换 API",
+                    "Xray-core does not support the Clash selector switch API",
+                )
+                .to_string(),
             )),
         }
     }
@@ -382,15 +400,20 @@ impl TelemetryClient {
                     .await
                     .map_err(|e| AdapterError::Telemetry(e.to_string()))?;
                 if !resp.status().is_success() {
-                    return Err(AdapterError::Telemetry(format!(
+                    return Err(AdapterError::Telemetry(coreflow_ir::trf!(
                         "热切换路由模式 {mode} 返回 HTTP {}",
+                        "Switching routing mode {mode} returned HTTP {}",
                         resp.status()
                     )));
                 }
                 Ok(())
             }
             CoreKind::Xray => Err(AdapterError::Unsupported(
-                "Xray-core 不支持 Clash 模式热切换 API".to_string(),
+                coreflow_ir::i18n::tr(
+                    "Xray-core 不支持 Clash 模式热切换 API",
+                    "Xray-core does not support the Clash mode switch API",
+                )
+                .to_string(),
             )),
         }
     }
@@ -470,15 +493,20 @@ impl TelemetryClient {
                     .await
                     .map_err(|e| AdapterError::Telemetry(e.to_string()))?;
                 if !resp.status().is_success() {
-                    return Err(AdapterError::Telemetry(format!(
+                    return Err(AdapterError::Telemetry(coreflow_ir::trf!(
                         "Mihomo 配置热重载返回 HTTP {}",
+                        "Mihomo configuration reload returned HTTP {}",
                         resp.status()
                     )));
                 }
                 Ok(())
             }
             _ => Err(AdapterError::Unsupported(
-                "当前内核不支持 PUT /configs 原地热重载".to_string(),
+                coreflow_ir::i18n::tr(
+                    "当前内核不支持 PUT /configs 原地热重载",
+                    "This core does not support in-place reload via PUT /configs",
+                )
+                .to_string(),
             )),
         }
     }
@@ -526,10 +554,22 @@ impl TelemetryClient {
                     .and_then(|v| v.as_u64())
                     .filter(|&d| d > 0)
                     .map(|d| d.min(u32::MAX as u64) as u32)
-                    .ok_or_else(|| AdapterError::Telemetry("测速返回无有效延迟".to_string()))
+                    .ok_or_else(|| {
+                        AdapterError::Telemetry(
+                            coreflow_ir::i18n::tr(
+                                "测速返回无有效延迟",
+                                "The latency test returned no valid delay",
+                            )
+                            .to_string(),
+                        )
+                    })
             }
             CoreKind::Xray => Err(AdapterError::Unsupported(
-                "Xray-core 不支持 Clash /delay 接口".to_string(),
+                coreflow_ir::i18n::tr(
+                    "Xray-core 不支持 Clash /delay 接口",
+                    "Xray-core does not support the Clash /delay API",
+                )
+                .to_string(),
             )),
         }
     }
@@ -550,14 +590,16 @@ fn is_permanent_selection_error(err: &AdapterError) -> bool {
 
 async fn read_http_body_capped(mut resp: reqwest::Response, max_bytes: usize) -> Result<Vec<u8>> {
     let mut out = Vec::new();
-    while let Some(chunk) = resp
-        .chunk()
-        .await
-        .map_err(|e| AdapterError::Telemetry(format!("读取控制器响应失败: {e}")))?
-    {
+    while let Some(chunk) = resp.chunk().await.map_err(|e| {
+        AdapterError::Telemetry(coreflow_ir::trf!(
+            "读取控制器响应失败: {e}",
+            "Failed to read the controller response: {e}"
+        ))
+    })? {
         if out.len().saturating_add(chunk.len()) > max_bytes {
-            return Err(AdapterError::Telemetry(format!(
-                "控制器响应体超过安全上限 ({max_bytes} bytes)"
+            return Err(AdapterError::Telemetry(coreflow_ir::trf!(
+                "控制器响应体超过安全上限 ({max_bytes} bytes)",
+                "The controller response exceeds the safety limit ({max_bytes} bytes)"
             )));
         }
         out.extend_from_slice(&chunk);
@@ -570,16 +612,38 @@ async fn read_http_body_capped(mut resp: reqwest::Response, max_bytes: usize) ->
 async fn connect_xray_h2(api_addr: &str) -> Result<h2::client::SendRequest<Bytes>> {
     let stream = tokio::time::timeout(Duration::from_secs(2), TcpStream::connect(api_addr))
         .await
-        .map_err(|_| AdapterError::Telemetry(format!("连接 Xray StatsService 超时 ({api_addr})")))?
+        .map_err(|_| {
+            AdapterError::Telemetry(coreflow_ir::trf!(
+                "连接 Xray StatsService 超时 ({api_addr})",
+                "Connecting to Xray StatsService timed out ({api_addr})"
+            ))
+        })?
         .map_err(|e| {
-            AdapterError::Telemetry(format!("连接 Xray StatsService 失败 ({api_addr}): {e}"))
+            AdapterError::Telemetry(coreflow_ir::trf!(
+                "连接 Xray StatsService 失败 ({api_addr}): {e}",
+                "Connecting to Xray StatsService failed ({api_addr}): {e}"
+            ))
         })?;
     let _ = stream.set_nodelay(true);
 
-    let (sender, conn) = tokio::time::timeout(Duration::from_secs(2), h2::client::handshake(stream))
-        .await
-        .map_err(|_| AdapterError::Telemetry("Xray HTTP/2 握手超时".to_string()))?
-        .map_err(|e| AdapterError::Telemetry(format!("Xray HTTP/2 握手失败: {e}")))?;
+    let (sender, conn) =
+        tokio::time::timeout(Duration::from_secs(2), h2::client::handshake(stream))
+            .await
+            .map_err(|_| {
+                AdapterError::Telemetry(
+                    coreflow_ir::i18n::tr(
+                        "Xray HTTP/2 握手超时",
+                        "Xray HTTP/2 handshake timed out",
+                    )
+                    .to_string(),
+                )
+            })?
+            .map_err(|e| {
+                AdapterError::Telemetry(coreflow_ir::trf!(
+                    "Xray HTTP/2 握手失败: {e}",
+                    "Xray HTTP/2 handshake failed: {e}"
+                ))
+            })?;
 
     tokio::spawn(async move {
         let _ = conn.await;
@@ -594,8 +658,21 @@ async fn query_xray_stats_once(
 ) -> Result<(u64, u64)> {
     let mut ready = tokio::time::timeout(Duration::from_secs(2), sender.clone().ready())
         .await
-        .map_err(|_| AdapterError::Telemetry("Xray HTTP/2 流就绪等待超时".to_string()))?
-        .map_err(|e| AdapterError::Telemetry(format!("Xray HTTP/2 连接已断开: {e}")))?;
+        .map_err(|_| {
+            AdapterError::Telemetry(
+                coreflow_ir::i18n::tr(
+                    "Xray HTTP/2 流就绪等待超时",
+                    "Timed out waiting for the Xray HTTP/2 stream",
+                )
+                .to_string(),
+            )
+        })?
+        .map_err(|e| {
+            AdapterError::Telemetry(coreflow_ir::trf!(
+                "Xray HTTP/2 连接已断开: {e}",
+                "Xray HTTP/2 connection closed: {e}"
+            ))
+        })?;
 
     let uri = format!("http://{api_addr}/xray.app.stats.command.StatsService/QueryStats");
     let req = http::Request::builder()
@@ -605,33 +682,64 @@ async fn query_xray_stats_once(
         .header(http::header::TE, "trailers")
         .header("grpc-accept-encoding", "identity")
         .body(())
-        .map_err(|e| AdapterError::Telemetry(format!("构造 gRPC 请求失败: {e}")))?;
+        .map_err(|e| {
+            AdapterError::Telemetry(coreflow_ir::trf!(
+                "构造 gRPC 请求失败: {e}",
+                "Failed to build the gRPC request: {e}"
+            ))
+        })?;
 
-    let (resp_fut, mut send_stream) = ready
-        .send_request(req, false)
-        .map_err(|e| AdapterError::Telemetry(format!("发送 Xray gRPC 请求头失败: {e}")))?;
+    let (resp_fut, mut send_stream) = ready.send_request(req, false).map_err(|e| {
+        AdapterError::Telemetry(coreflow_ir::trf!(
+            "发送 Xray gRPC 请求头失败: {e}",
+            "Failed to send Xray gRPC headers: {e}"
+        ))
+    })?;
 
     // Empty proto3 `QueryStatsRequest { pattern: "", reset: false }` -> 5-byte gRPC frame `[0, 0, 0, 0, 0]`.
     send_stream
         .send_data(Bytes::from_static(&[0u8, 0, 0, 0, 0]), true)
-        .map_err(|e| AdapterError::Telemetry(format!("发送 Xray gRPC 请求体失败: {e}")))?;
+        .map_err(|e| {
+            AdapterError::Telemetry(coreflow_ir::trf!(
+                "发送 Xray gRPC 请求体失败: {e}",
+                "Failed to send the Xray gRPC body: {e}"
+            ))
+        })?;
 
     let resp = tokio::time::timeout(Duration::from_secs(3), resp_fut)
         .await
-        .map_err(|_| AdapterError::Telemetry("等待 Xray StatsService 响应超时".to_string()))?
-        .map_err(|e| AdapterError::Telemetry(format!("Xray StatsService 响应错误: {e}")))?;
+        .map_err(|_| {
+            AdapterError::Telemetry(
+                coreflow_ir::i18n::tr(
+                    "等待 Xray StatsService 响应超时",
+                    "Timed out waiting for Xray StatsService",
+                )
+                .to_string(),
+            )
+        })?
+        .map_err(|e| {
+            AdapterError::Telemetry(coreflow_ir::trf!(
+                "Xray StatsService 响应错误: {e}",
+                "Xray StatsService response error: {e}"
+            ))
+        })?;
 
     if !resp.status().is_success() {
-        return Err(AdapterError::Telemetry(format!(
+        return Err(AdapterError::Telemetry(coreflow_ir::trf!(
             "Xray StatsService 返回 HTTP {}",
+            "Xray StatsService returned HTTP {}",
             resp.status()
         )));
     }
-    if let Some(gs) = resp.headers().get("grpc-status").and_then(|v| v.to_str().ok())
+    if let Some(gs) = resp
+        .headers()
+        .get("grpc-status")
+        .and_then(|v| v.to_str().ok())
         && gs.trim() != "0"
     {
-        return Err(AdapterError::Telemetry(format!(
-            "Xray StatsService 返回 gRPC 状态码 {gs}"
+        return Err(AdapterError::Telemetry(coreflow_ir::trf!(
+            "Xray StatsService 返回 gRPC 状态码 {gs}",
+            "Xray StatsService returned gRPC status {gs}"
         )));
     }
 
@@ -639,14 +747,30 @@ async fn query_xray_stats_once(
     let mut raw_buf = Vec::new();
     while let Some(chunk_res) = tokio::time::timeout(Duration::from_secs(3), body.data())
         .await
-        .map_err(|_| AdapterError::Telemetry("读取 Xray StatsService 数据超时".to_string()))?
+        .map_err(|_| {
+            AdapterError::Telemetry(
+                coreflow_ir::i18n::tr(
+                    "读取 Xray StatsService 数据超时",
+                    "Reading Xray StatsService data timed out",
+                )
+                .to_string(),
+            )
+        })?
     {
-        let chunk = chunk_res
-            .map_err(|e| AdapterError::Telemetry(format!("读取 Xray gRPC 数据帧失败: {e}")))?;
+        let chunk = chunk_res.map_err(|e| {
+            AdapterError::Telemetry(coreflow_ir::trf!(
+                "读取 Xray gRPC 数据帧失败: {e}",
+                "Failed to read an Xray gRPC data frame: {e}"
+            ))
+        })?;
         let _ = body.flow_control().release_capacity(chunk.len());
         if raw_buf.len().saturating_add(chunk.len()) > MAX_XRAY_STATS_BODY_BYTES {
             return Err(AdapterError::Telemetry(
-                "Xray StatsService 响应超过 4 MiB 安全上限".to_string(),
+                coreflow_ir::i18n::tr(
+                    "Xray StatsService 响应超过 4 MiB 安全上限",
+                    "The Xray StatsService response exceeds the 4 MiB safety limit",
+                )
+                .to_string(),
             ));
         }
         raw_buf.extend_from_slice(&chunk);
@@ -656,8 +780,9 @@ async fn query_xray_stats_once(
         && let Some(gs) = trailers.get("grpc-status").and_then(|v| v.to_str().ok())
         && gs.trim() != "0"
     {
-        return Err(AdapterError::Telemetry(format!(
-            "Xray StatsService trailers 返回 gRPC 状态码 {gs}"
+        return Err(AdapterError::Telemetry(coreflow_ir::trf!(
+            "Xray StatsService trailers 返回 gRPC 状态码 {gs}",
+            "Xray StatsService trailers returned gRPC status {gs}"
         )));
     }
 
@@ -673,20 +798,32 @@ fn parse_xray_grpc_stats_frames(mut buf: &[u8]) -> Result<(u64, u64)> {
     while !buf.is_empty() {
         if buf.len() < 5 {
             return Err(AdapterError::Telemetry(
-                "Xray gRPC 响应帧头截断 (<5 bytes)".to_string(),
+                coreflow_ir::i18n::tr(
+                    "Xray gRPC 响应帧头截断 (<5 bytes)",
+                    "Truncated Xray gRPC frame header (<5 bytes)",
+                )
+                .to_string(),
             ));
         }
         let compressed = buf[0];
         if compressed != 0 {
             return Err(AdapterError::Telemetry(
-                "Xray gRPC 响应使用了未协商的压缩编码".to_string(),
+                coreflow_ir::i18n::tr(
+                    "Xray gRPC 响应使用了未协商的压缩编码",
+                    "The Xray gRPC response uses unnegotiated compression",
+                )
+                .to_string(),
             ));
         }
         let msg_len = u32::from_be_bytes([buf[1], buf[2], buf[3], buf[4]]) as usize;
         buf = &buf[5..];
         if buf.len() < msg_len {
             return Err(AdapterError::Telemetry(
-                "Xray gRPC 响应消息长度与帧头不匹配".to_string(),
+                coreflow_ir::i18n::tr(
+                    "Xray gRPC 响应消息长度与帧头不匹配",
+                    "Xray gRPC message length does not match the frame header",
+                )
+                .to_string(),
             ));
         }
         let msg = &buf[..msg_len];
@@ -726,7 +863,8 @@ fn parse_query_stats_response_proto(
             let sub_len = sub_len as usize;
             if rest2.len() < sub_len {
                 return Err(AdapterError::Telemetry(
-                    "Xray Stat 子消息截断".to_string(),
+                    coreflow_ir::i18n::tr("Xray Stat 子消息截断", "Truncated Xray Stat message")
+                        .to_string(),
                 ));
             }
             let (name, val) = parse_stat_entry_proto(&rest2[..sub_len])?;
@@ -777,7 +915,10 @@ fn parse_stat_entry_proto(mut sub: &[u8]) -> Result<(&str, i64)> {
                 let (slen, rest2) = decode_varint(sub)?;
                 let slen = slen as usize;
                 if rest2.len() < slen {
-                    return Err(AdapterError::Telemetry("Xray Stat.name 截断".to_string()));
+                    return Err(AdapterError::Telemetry(
+                        coreflow_ir::i18n::tr("Xray Stat.name 截断", "Truncated Xray Stat.name")
+                            .to_string(),
+                    ));
                 }
                 name = std::str::from_utf8(&rest2[..slen]).unwrap_or("");
                 sub = &rest2[slen..];
@@ -800,7 +941,10 @@ fn decode_varint(buf: &[u8]) -> Result<(u64, &[u8])> {
     let mut shift = 0u32;
     for (idx, &byte) in buf.iter().enumerate() {
         if shift >= 64 {
-            return Err(AdapterError::Telemetry("Protobuf varint 溢出".to_string()));
+            return Err(AdapterError::Telemetry(
+                coreflow_ir::i18n::tr("Protobuf varint 溢出", "Protobuf varint overflow")
+                    .to_string(),
+            ));
         }
         result |= u64::from(byte & 0x7f) << shift;
         if (byte & 0x80) == 0 {
@@ -808,25 +952,38 @@ fn decode_varint(buf: &[u8]) -> Result<(u64, &[u8])> {
         }
         shift += 7;
     }
-    Err(AdapterError::Telemetry("Protobuf varint 截断".to_string()))
+    Err(AdapterError::Telemetry(
+        coreflow_ir::i18n::tr("Protobuf varint 截断", "Truncated protobuf varint").to_string(),
+    ))
 }
 
 fn skip_proto_field(buf: &[u8], wire_type: u64) -> Result<&[u8]> {
     match wire_type {
         0 => Ok(decode_varint(buf)?.1),
-        1 => buf
-            .get(8..)
-            .ok_or_else(|| AdapterError::Telemetry("Protobuf fixed64 截断".to_string())),
+        1 => buf.get(8..).ok_or_else(|| {
+            AdapterError::Telemetry(
+                coreflow_ir::i18n::tr("Protobuf fixed64 截断", "Truncated protobuf fixed64")
+                    .to_string(),
+            )
+        }),
         2 => {
             let (len, rest) = decode_varint(buf)?;
-            rest.get(len as usize..)
-                .ok_or_else(|| AdapterError::Telemetry("Protobuf bytes 截断".to_string()))
+            rest.get(len as usize..).ok_or_else(|| {
+                AdapterError::Telemetry(
+                    coreflow_ir::i18n::tr("Protobuf bytes 截断", "Truncated protobuf bytes")
+                        .to_string(),
+                )
+            })
         }
-        5 => buf
-            .get(4..)
-            .ok_or_else(|| AdapterError::Telemetry("Protobuf fixed32 截断".to_string())),
-        other => Err(AdapterError::Telemetry(format!(
-            "未知 Protobuf wire_type: {other}"
+        5 => buf.get(4..).ok_or_else(|| {
+            AdapterError::Telemetry(
+                coreflow_ir::i18n::tr("Protobuf fixed32 截断", "Truncated protobuf fixed32")
+                    .to_string(),
+            )
+        }),
+        other => Err(AdapterError::Telemetry(coreflow_ir::trf!(
+            "未知 Protobuf wire_type: {other}",
+            "Unknown protobuf wire_type: {other}"
         ))),
     }
 }
@@ -900,8 +1057,9 @@ async fn fetch_clash_connections(
         .await
         .map_err(|e| AdapterError::Telemetry(e.to_string()))?;
     if !resp.status().is_success() {
-        return Err(AdapterError::Telemetry(format!(
+        return Err(AdapterError::Telemetry(coreflow_ir::trf!(
             "拉取连接列表返回 HTTP {}",
+            "Fetching the connection list returned HTTP {}",
             resp.status()
         )));
     }

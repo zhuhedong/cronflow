@@ -1,7 +1,7 @@
 use std::collections::BTreeSet;
-use std::net::{IpAddr, Ipv4Addr, Ipv6Addr};
 #[cfg(not(unix))]
 use std::net::UdpSocket;
+use std::net::{IpAddr, Ipv4Addr, Ipv6Addr};
 use std::time::{Duration, Instant};
 
 use chrono::{DateTime, Utc};
@@ -61,7 +61,10 @@ pub struct RawIpIntelReport {
 
 /// Builds a `reqwest::Client` routed via `socks5h://127.0.0.1:{mixed_port}` when `mixed_port > 0`,
 /// or direct when `mixed_port == 0`.
-pub fn build_intel_client(mixed_port: u16, follow_redirects: bool) -> Result<reqwest::Client, String> {
+pub fn build_intel_client(
+    mixed_port: u16,
+    follow_redirects: bool,
+) -> Result<reqwest::Client, String> {
     let redirect_policy = if follow_redirects {
         reqwest::redirect::Policy::limited(6)
     } else {
@@ -76,16 +79,23 @@ pub fn build_intel_client(mixed_port: u16, follow_redirects: bool) -> Result<req
 
     if mixed_port > 0 {
         let proxy_url = format!("socks5h://127.0.0.1:{mixed_port}");
-        let proxy = reqwest::Proxy::all(&proxy_url)
-            .map_err(|e| format!("构造 SOCKS5h 代理客户端失败 ({proxy_url}): {e}"))?;
+        let proxy = reqwest::Proxy::all(&proxy_url).map_err(|e| {
+            coreflow_ir::trf!(
+                "构造 SOCKS5h 代理客户端失败 ({proxy_url}): {e}",
+                "Failed to build the SOCKS5h proxy client ({proxy_url}): {e}"
+            )
+        })?;
         builder = builder.proxy(proxy);
     } else {
         builder = builder.no_proxy();
     }
 
-    builder
-        .build()
-        .map_err(|e| format!("初始化 IP 探测 HTTP 客户端失败: {e}"))
+    builder.build().map_err(|e| {
+        coreflow_ir::trf!(
+            "初始化 IP 探测 HTTP 客户端失败: {e}",
+            "Failed to initialize the IP probe HTTP client: {e}"
+        )
+    })
 }
 
 /// Runs outbound IP Geo/ASN/Risk lookup, IPv6 reachability probe, local intranet IP discovery,
@@ -93,7 +103,7 @@ pub fn build_intel_client(mixed_port: u16, follow_redirects: bool) -> Result<req
 pub async fn probe_ip_intel(mixed_port: u16) -> Result<RawIpIntelReport, String> {
     if mixed_port == 0 {
         return Err(
-            "安全拦截：代理 mixed_port 不能为 0（拒绝无代理直连探测，防止泄露真实出口 IP）"
+            coreflow_ir::i18n::tr("安全拦截：代理 mixed_port 不能为 0（拒绝无代理直连探测，防止泄露真实出口 IP）", "Blocked: the proxy mixed_port cannot be 0 (refusing a direct probe that would reveal the real exit IP)")
                 .to_string(),
         );
     }
@@ -390,13 +400,16 @@ pub fn classify_risk_hint(
     is_proxy: Option<bool>,
 ) -> String {
     if !has_exit_ip {
-        return "未知 / 探测超时".to_string();
+        return coreflow_ir::i18n::tr("未知 / 探测超时", "Unknown / probe timed out").to_string();
     }
     match (is_hosting, is_proxy) {
-        (Some(true), Some(true)) => "机房托管 / 代理特征提示".to_string(),
-        (_, Some(true)) => "代理特征提示".to_string(),
-        (Some(true), _) => "机房托管 / Hosting".to_string(),
-        _ => "原生住宅 / 低风险".to_string(),
+        (Some(true), Some(true)) => {
+            coreflow_ir::i18n::tr("机房托管 / 代理特征提示", "Hosting / proxy indicators")
+                .to_string()
+        }
+        (_, Some(true)) => coreflow_ir::i18n::tr("代理特征提示", "Proxy indicators").to_string(),
+        (Some(true), _) => coreflow_ir::i18n::tr("机房托管 / Hosting", "Hosting").to_string(),
+        _ => coreflow_ir::i18n::tr("原生住宅 / 低风险", "Residential / low risk").to_string(),
     }
 }
 
@@ -442,9 +455,7 @@ fn infer_hosting_from_org(asn: &str, isp: &str) -> Option<bool> {
 
 // ─── 7 Concurrent AI & Streaming Service Probes ─────────────────────────────
 
-const AI_BLOCKED_LOCS: &[&str] = &[
-    "CN", "HK", "MO", "RU", "BY", "IR", "KP", "CU", "SY", "VE",
-];
+const AI_BLOCKED_LOCS: &[&str] = &["CN", "HK", "MO", "RU", "BY", "IR", "KP", "CU", "SY", "VE"];
 
 async fn probe_openai(client: &reqwest::Client) -> RawServiceCheck {
     let name = "OpenAI / ChatGPT".to_string();
@@ -471,7 +482,10 @@ async fn probe_openai(client: &reqwest::Client) -> RawServiceCheck {
             if let Some(ref region) = loc
                 && AI_BLOCKED_LOCS.contains(&region.as_str())
             {
-                let detail = Some(format!("地区受限 ({region})"));
+                let detail = Some(coreflow_ir::trf!(
+                    "地区受限 ({region})",
+                    "Region restricted ({region})"
+                ));
                 return RawServiceCheck {
                     name,
                     status: RawUnlockStatus::Restricted,
@@ -498,7 +512,9 @@ async fn probe_openai(client: &reqwest::Client) -> RawServiceCheck {
                         status: RawUnlockStatus::Restricted,
                         region: loc,
                         latency_ms,
-                        detail: Some("App API 受限".to_string()),
+                        detail: Some(
+                            coreflow_ir::i18n::tr("App API 受限", "App API restricted").to_string(),
+                        ),
                     };
                 }
             }
@@ -547,13 +563,22 @@ async fn probe_claude(client: &reqwest::Client) -> RawServiceCheck {
                     status: RawUnlockStatus::Restricted,
                     region: loc,
                     latency_ms,
-                    detail: Some("HTTP 403 / 区域受限".to_string()),
+                    detail: Some(
+                        coreflow_ir::i18n::tr(
+                            "HTTP 403 / 区域受限",
+                            "HTTP 403 / region restricted",
+                        )
+                        .to_string(),
+                    ),
                 };
             }
             if let Some(ref region) = loc
                 && AI_BLOCKED_LOCS.contains(&region.as_str())
             {
-                let detail = Some(format!("不支持地区 ({region})"));
+                let detail = Some(coreflow_ir::trf!(
+                    "不支持地区 ({region})",
+                    "Unsupported region ({region})"
+                ));
                 return RawServiceCheck {
                     name,
                     status: RawUnlockStatus::Restricted,
@@ -617,7 +642,13 @@ async fn probe_gemini(client: &reqwest::Client) -> RawServiceCheck {
                     status: RawUnlockStatus::Restricted,
                     region,
                     latency_ms,
-                    detail: Some("当前国家/地区不支持".to_string()),
+                    detail: Some(
+                        coreflow_ir::i18n::tr(
+                            "当前国家/地区不支持",
+                            "Not available in this country/region",
+                        )
+                        .to_string(),
+                    ),
                 };
             }
 
@@ -674,8 +705,8 @@ async fn probe_netflix(
                 .unwrap_or("")
                 .to_string();
 
-            let region = extract_netflix_region(&location)
-                .or_else(|| extract_netflix_region(&orig_url));
+            let region =
+                extract_netflix_region(&location).or_else(|| extract_netflix_region(&orig_url));
 
             if code == 200 {
                 return RawServiceCheck {
@@ -683,7 +714,7 @@ async fn probe_netflix(
                     status: RawUnlockStatus::Unlocked,
                     region: region.or_else(|| Some("US".to_string())),
                     latency_ms,
-                    detail: Some("完整解锁".to_string()),
+                    detail: Some(coreflow_ir::i18n::tr("完整解锁", "Fully unlocked").to_string()),
                 };
             }
 
@@ -694,7 +725,7 @@ async fn probe_netflix(
                         status: RawUnlockStatus::Restricted,
                         region,
                         latency_ms,
-                        detail: Some("不可用".to_string()),
+                        detail: Some(coreflow_ir::i18n::tr("不可用", "Unavailable").to_string()),
                     };
                 }
                 // Follow redirect once to see if regional title page returns 200 or 404
@@ -708,7 +739,9 @@ async fn probe_netflix(
                             status: RawUnlockStatus::Unlocked,
                             region: final_reg,
                             latency_ms,
-                            detail: Some("完整解锁".to_string()),
+                            detail: Some(
+                                coreflow_ir::i18n::tr("完整解锁", "Fully unlocked").to_string(),
+                            ),
                         };
                     } else if c2 == 404 {
                         return RawServiceCheck {
@@ -716,7 +749,13 @@ async fn probe_netflix(
                             status: RawUnlockStatus::Restricted,
                             region: final_reg,
                             latency_ms,
-                            detail: Some("仅自制剧 (Originals Only)".to_string()),
+                            detail: Some(
+                                coreflow_ir::i18n::tr(
+                                    "仅自制剧 (Originals Only)",
+                                    "Originals only",
+                                )
+                                .to_string(),
+                            ),
                         };
                     }
                 }
@@ -735,7 +774,10 @@ async fn probe_netflix(
                     status: RawUnlockStatus::Restricted,
                     region,
                     latency_ms,
-                    detail: Some("仅自制剧 (Originals Only)".to_string()),
+                    detail: Some(
+                        coreflow_ir::i18n::tr("仅自制剧 (Originals Only)", "Originals only")
+                            .to_string(),
+                    ),
                 };
             }
 
@@ -744,7 +786,10 @@ async fn probe_netflix(
                 status: RawUnlockStatus::Restricted,
                 region,
                 latency_ms,
-                detail: Some(format!("受限 (HTTP {code})")),
+                detail: Some(coreflow_ir::trf!(
+                    "受限 (HTTP {code})",
+                    "Restricted (HTTP {code})"
+                )),
             }
         }
         Err(err) => RawServiceCheck {
@@ -763,7 +808,10 @@ async fn probe_youtube_premium(client: &reqwest::Client) -> RawServiceCheck {
     match client
         .get("https://www.youtube.com/red")
         .header("Accept-Language", "en-US,en;q=0.9")
-        .header(reqwest::header::COOKIE, "CONSENT=YES+cb.20240101-01-p0.en+FX+999")
+        .header(
+            reqwest::header::COOKIE,
+            "CONSENT=YES+cb.20240101-01-p0.en+FX+999",
+        )
         .send()
         .await
     {
@@ -778,14 +826,23 @@ async fn probe_youtube_premium(client: &reqwest::Client) -> RawServiceCheck {
 
             if final_url.contains("www.google.cn")
                 || body.contains("Premium is not available in your country")
-                || body.contains("YouTube Premium 在您所在的国家/地区尚未推出")
+                || body.contains(coreflow_ir::i18n::tr(
+                    "YouTube Premium 在您所在的国家/地区尚未推出",
+                    "YouTube Premium is not available in your country/region",
+                ))
             {
                 return RawServiceCheck {
                     name,
                     status: RawUnlockStatus::Restricted,
                     region,
                     latency_ms,
-                    detail: Some("当前地区未开通 Premium".to_string()),
+                    detail: Some(
+                        coreflow_ir::i18n::tr(
+                            "当前地区未开通 Premium",
+                            "Premium not available in this region",
+                        )
+                        .to_string(),
+                    ),
                 };
             }
 
@@ -820,7 +877,11 @@ async fn probe_youtube_premium(client: &reqwest::Client) -> RawServiceCheck {
 async fn probe_disney_plus(no_redirect_client: &reqwest::Client) -> RawServiceCheck {
     let name = "Disney+".to_string();
     let started = Instant::now();
-    match no_redirect_client.get("https://www.disneyplus.com").send().await {
+    match no_redirect_client
+        .get("https://www.disneyplus.com")
+        .send()
+        .await
+    {
         Ok(resp) => {
             let code = resp.status().as_u16();
             let latency_ms = Some(elapsed_ms(started));
@@ -841,7 +902,10 @@ async fn probe_disney_plus(no_redirect_client: &reqwest::Client) -> RawServiceCh
                     status: RawUnlockStatus::Restricted,
                     region,
                     latency_ms,
-                    detail: Some("区域或 IP 受限".to_string()),
+                    detail: Some(
+                        coreflow_ir::i18n::tr("区域或 IP 受限", "Region or IP restricted")
+                            .to_string(),
+                    ),
                 };
             }
 
@@ -878,7 +942,11 @@ async fn probe_tiktok(client: &reqwest::Client) -> RawServiceCheck {
     let started = Instant::now();
     const TIKTOK_BLOCKED: &[&str] = &["CN", "HK", "IN", "RU"];
 
-    match client.get("https://www.tiktok.com/cdn-cgi/trace").send().await {
+    match client
+        .get("https://www.tiktok.com/cdn-cgi/trace")
+        .send()
+        .await
+    {
         Ok(resp) => {
             let code = resp.status().as_u16();
             let latency_ms = Some(elapsed_ms(started));
@@ -997,16 +1065,15 @@ pub fn discover_intranet_ips() -> Vec<String> {
     }
 
     #[cfg(not(unix))]
-    if found.is_empty() {
-        if let Ok(sock) = UdpSocket::bind("0.0.0.0:0")
-            && sock.connect("8.8.8.8:80").is_ok()
-            && let Ok(local) = sock.local_addr()
-            && is_usable_intranet_ip(&local.ip())
-        {
-            let s = local.ip().to_string();
-            if seen.insert(s.clone()) {
-                found.push(s);
-            }
+    if found.is_empty()
+        && let Ok(sock) = UdpSocket::bind("0.0.0.0:0")
+        && sock.connect("8.8.8.8:80").is_ok()
+        && let Ok(local) = sock.local_addr()
+        && is_usable_intranet_ip(&local.ip())
+    {
+        let s = local.ip().to_string();
+        if seen.insert(s.clone()) {
+            found.push(s);
         }
     }
 
@@ -1081,18 +1148,16 @@ fn enumerate_unix_ifaddrs() -> Vec<IpAddr> {
         let sa_len = usize::MAX;
 
         if sa_family == libc::AF_INET && sa_len >= std::mem::size_of::<libc::sockaddr_in>() {
-            let sin = unsafe {
-                std::ptr::read_unaligned(ifa.ifa_addr as *const libc::sockaddr_in)
-            };
+            let sin = unsafe { std::ptr::read_unaligned(ifa.ifa_addr as *const libc::sockaddr_in) };
             let octets = u32::from_be(sin.sin_addr.s_addr).to_be_bytes();
             let ip = IpAddr::V4(Ipv4Addr::from(octets));
             if is_usable_intranet_ip(&ip) {
                 out.push(ip);
             }
-        } else if sa_family == libc::AF_INET6 && sa_len >= std::mem::size_of::<libc::sockaddr_in6>() {
-            let sin6 = unsafe {
-                std::ptr::read_unaligned(ifa.ifa_addr as *const libc::sockaddr_in6)
-            };
+        } else if sa_family == libc::AF_INET6 && sa_len >= std::mem::size_of::<libc::sockaddr_in6>()
+        {
+            let sin6 =
+                unsafe { std::ptr::read_unaligned(ifa.ifa_addr as *const libc::sockaddr_in6) };
             let ip = IpAddr::V6(Ipv6Addr::from(sin6.sin6_addr.s6_addr));
             if is_usable_intranet_ip(&ip) {
                 out.push(ip);
@@ -1435,9 +1500,9 @@ fn elapsed_ms(started: Instant) -> u32 {
 
 fn compact_err(err: &reqwest::Error) -> String {
     if err.is_timeout() {
-        "请求超时".to_string()
+        coreflow_ir::i18n::tr("请求超时", "Request timed out").to_string()
     } else if err.is_connect() {
-        "代理连接失败".to_string()
+        coreflow_ir::i18n::tr("代理连接失败", "Proxy connection failed").to_string()
     } else {
         err.to_string()
     }
@@ -1449,7 +1514,8 @@ mod tests {
 
     #[test]
     fn test_cloudflare_trace_parsing() {
-        let sample = "fl=29f18\nh=chatgpt.com\nip=203.0.113.8\nts=1700000000.123\nloc=sg\ntls=TLSv1.3\n";
+        let sample =
+            "fl=29f18\nh=chatgpt.com\nip=203.0.113.8\nts=1700000000.123\nloc=sg\ntls=TLSv1.3\n";
         assert_eq!(parse_cloudflare_trace_loc(sample), Some("SG".to_string()));
         assert_eq!(parse_cloudflare_trace_loc("loc=XX\n"), None);
     }

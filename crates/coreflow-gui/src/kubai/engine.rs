@@ -271,13 +271,7 @@ pub fn eval_track(from: f32, keyframes: &[f32], q: f32, ease: fn(f32) -> f32) ->
     if m == 1 {
         return from + (keyframes[0] - from) * ease(q);
     }
-    let pt = |idx: usize| -> f32 {
-        if idx == 0 {
-            from
-        } else {
-            keyframes[idx - 1]
-        }
-    };
+    let pt = |idx: usize| -> f32 { if idx == 0 { from } else { keyframes[idx - 1] } };
     let way = |j: usize| -> i8 {
         let diff = pt(j + 1) - pt(j);
         if diff > 1e-6 {
@@ -302,7 +296,11 @@ pub fn eval_track(from: f32, keyframes: &[f32], q: f32, ease: fn(f32) -> f32) ->
     }
     let span = (b - a).max(1) as f32;
     let t = ((k - a as f32) / span).clamp(0.0, 1.0);
-    let factor = if b == m { ease(t) } else { ease_in_out_cubic(t) };
+    let factor = if b == m {
+        ease(t)
+    } else {
+        ease_in_out_cubic(t)
+    };
     pt(a) + (pt(b) - pt(a)) * factor
 }
 
@@ -381,7 +379,10 @@ pub fn pose_to_matrix(
         .translate(pivot + translate_delta)
         .rotate(Radians(pose.r.to_radians()))
         .scale(size(eff_sx, eff_sy))
-        .translate(Point::new(ScaledPixels(-pivot.x.0), ScaledPixels(-pivot.y.0)))
+        .translate(Point::new(
+            ScaledPixels(-pivot.x.0),
+            ScaledPixels(-pivot.y.0),
+        ))
 }
 
 /// Synthesizes a `stroke-dasharray` SVG for a quantized stroke-draw step (`1..STROKE_DRAW_STEPS`).

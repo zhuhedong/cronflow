@@ -1,0 +1,30 @@
+[Unit]
+Description=CoreFlow Privileged Proxy Daemon
+After=network-online.target
+Wants=network-online.target
+
+[Service]
+Type=simple
+ExecStart=@BINARY_PATH@ --data-dir @DATA_DIR@
+Restart=on-failure
+RestartSec=2s
+LimitNOFILE=@NOFILE_LIMIT@
+UMask=0077
+NoNewPrivileges=yes
+# TUN / routes / nftables, privileged DNS ports, dropping the JS sandbox to `nobody` (and killing
+# it on timeout), and reading other users' /proc entries for peer and process attribution.
+CapabilityBoundingSet=CAP_NET_ADMIN CAP_NET_RAW CAP_NET_BIND_SERVICE CAP_SETUID CAP_SETGID CAP_KILL CAP_SYS_PTRACE CAP_DAC_OVERRIDE CAP_DAC_READ_SEARCH CAP_CHOWN CAP_FOWNER
+PrivateTmp=yes
+ProtectSystem=full
+ProtectKernelModules=yes
+ProtectControlGroups=yes
+ProtectClock=yes
+ProtectHostname=yes
+RestrictSUIDSGID=yes
+RestrictRealtime=yes
+RestrictNamespaces=yes
+LockPersonality=yes
+SystemCallArchitectures=native
+
+[Install]
+WantedBy=multi-user.target

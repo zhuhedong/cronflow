@@ -402,7 +402,15 @@ impl NetworkGuard {
                 let family = if r.is_ipv6 { "-inet6" } else { "-inet" };
                 if let Some(iface) = &r.via_interface {
                     let _ = Command::new("/sbin/route")
-                        .args(["-n", "delete", family, "-net", &r.dest_cidr, "-interface", iface])
+                        .args([
+                            "-n",
+                            "delete",
+                            family,
+                            "-net",
+                            &r.dest_cidr,
+                            "-interface",
+                            iface,
+                        ])
                         .status();
                 } else if let Some(gw) = &r.via_gateway {
                     let _ = Command::new("/sbin/route")
@@ -431,8 +439,13 @@ impl NetworkGuard {
             for r in snapshot.installed_routes.iter().rev() {
                 let fam = if r.is_ipv6 { "ipv6" } else { "ipv4" };
                 let mut cmd = Command::new("netsh");
-                cmd.creation_flags(CREATE_NO_WINDOW)
-                    .args(["interface", fam, "delete", "route", &r.dest_cidr]);
+                cmd.creation_flags(CREATE_NO_WINDOW).args([
+                    "interface",
+                    fam,
+                    "delete",
+                    "route",
+                    &r.dest_cidr,
+                ]);
                 if let Some(iface) = &r.via_interface {
                     cmd.arg(iface);
                 }
@@ -551,9 +564,12 @@ impl NetworkGuard {
 }
 
 fn write_snapshot_atomically(dest: &Path, snapshot: &NetworkSnapshot) -> anyhow::Result<()> {
-    let parent = dest
-        .parent()
-        .ok_or_else(|| anyhow::anyhow!("快照路径缺少父目录"))?;
+    let parent = dest.parent().ok_or_else(|| {
+        anyhow::anyhow!(coreflow_ir::trf!(
+            "快照路径缺少父目录",
+            "The snapshot path has no parent directory"
+        ))
+    })?;
     let tmp_path = parent.join(format!(".network_snapshot.{}.tmp", Uuid::new_v4().simple()));
     let payload = serde_json::to_vec_pretty(snapshot)?;
     {
@@ -725,13 +741,33 @@ fn restore_windows_proxy_snapshots(snaps: &[WindowsHiveProxySnapshot]) {
         if let Some(srv) = &snap.proxy_server {
             let _ = Command::new("reg")
                 .creation_flags(CREATE_NO_WINDOW)
-                .args(["add", &key, "/v", "ProxyServer", "/t", "REG_SZ", "/d", srv, "/f"])
+                .args([
+                    "add",
+                    &key,
+                    "/v",
+                    "ProxyServer",
+                    "/t",
+                    "REG_SZ",
+                    "/d",
+                    srv,
+                    "/f",
+                ])
                 .status();
         }
         if let Some(ov) = &snap.proxy_override {
             let _ = Command::new("reg")
                 .creation_flags(CREATE_NO_WINDOW)
-                .args(["add", &key, "/v", "ProxyOverride", "/t", "REG_SZ", "/d", ov, "/f"])
+                .args([
+                    "add",
+                    &key,
+                    "/v",
+                    "ProxyOverride",
+                    "/t",
+                    "REG_SZ",
+                    "/d",
+                    ov,
+                    "/f",
+                ])
                 .status();
         }
     }
@@ -745,9 +781,11 @@ fn disable_windows_proxies_fallback() {
     for root in list_windows_target_hives() {
         let _ = Command::new("reg")
             .creation_flags(CREATE_NO_WINDOW)
-            .args(coreflow_divert::windows::WinSystemProxyBackend::build_disable_reg_command_for_root(
-                &root,
-            ))
+            .args(
+                coreflow_divert::windows::WinSystemProxyBackend::build_disable_reg_command_for_root(
+                    &root,
+                ),
+            )
             .status();
     }
     coreflow_divert::windows::notify_wininet_proxy_changed();
@@ -761,7 +799,10 @@ fn linux_desktop_cmd(program: &str) -> Command {
         && let Ok(entries) = fs::read_dir("/run/user")
     {
         for entry in entries.flatten() {
-            if let Some(uid) = entry.file_name().to_str().and_then(|s| s.parse::<u32>().ok())
+            if let Some(uid) = entry
+                .file_name()
+                .to_str()
+                .and_then(|s| s.parse::<u32>().ok())
                 && uid >= 1000
                 && entry.path().join("bus").exists()
             {
@@ -769,7 +810,10 @@ fn linux_desktop_cmd(program: &str) -> Command {
                 cmd.uid(uid);
                 cmd.gid(uid);
                 cmd.env("XDG_RUNTIME_DIR", &runtime_dir);
-                cmd.env("DBUS_SESSION_BUS_ADDRESS", format!("unix:path={runtime_dir}/bus"));
+                cmd.env(
+                    "DBUS_SESSION_BUS_ADDRESS",
+                    format!("unix:path={runtime_dir}/bus"),
+                );
                 break;
             }
         }
@@ -891,7 +935,11 @@ fn restore_dns_servers(service: &str, servers: &[String]) {
         .args(["-getdnsservers", service])
         .output()
         .ok()
-        .is_some_and(|o| String::from_utf8_lossy(&o.stdout).lines().any(|l| l.trim() == "198.18.0.2"));
+        .is_some_and(|o| {
+            String::from_utf8_lossy(&o.stdout)
+                .lines()
+                .any(|l| l.trim() == "198.18.0.2")
+        });
     if !raw_has_sentinel && read_dns_servers(service) == valid {
         return;
     }

@@ -274,10 +274,25 @@ impl NodeEditorState {
             wg_mtu_input: make_input("1280", "MTU (默认 1280)", window, cx),
             wg_reserved_input: make_input("", "Reserved 三字节，如 1,2,3（可选）", window, cx),
             ssh_user_input: make_input("root", "SSH 登录用户名", window, cx),
-            ssh_private_key_input: make_masked_input("", "OpenSSH 私钥 PEM 内容（可选）", window, cx),
-            ssh_key_passphrase_input: make_masked_input("", "SSH 私钥口令 Passphrase（可选）", window, cx),
+            ssh_private_key_input: make_masked_input(
+                "",
+                "OpenSSH 私钥 PEM 内容（可选）",
+                window,
+                cx,
+            ),
+            ssh_key_passphrase_input: make_masked_input(
+                "",
+                "SSH 私钥口令 Passphrase（可选）",
+                window,
+                cx,
+            ),
             ssh_host_key_input: make_input("", "服务端 HostKey 指纹（可选）", window, cx),
-            ssr_protocol_input: make_input("origin", "SSR 协议插件，如 auth_aes128_md5", window, cx),
+            ssr_protocol_input: make_input(
+                "origin",
+                "SSR 协议插件，如 auth_aes128_md5",
+                window,
+                cx,
+            ),
             ssr_protocol_param_input: make_input("", "协议参数 protocol-param（可选）", window, cx),
             ssr_obfs_input: make_input("plain", "SSR 混淆插件，如 tls1.2_ticket_auth", window, cx),
             ssr_obfs_param_input: make_input("", "混淆参数 obfs-param（可选）", window, cx),
@@ -293,13 +308,28 @@ impl NodeEditorState {
                 window,
                 cx,
             ),
-            mieru_port_range_input: make_input("", "端口段，如 2012-2022（留空用单端口）", window, cx),
+            mieru_port_range_input: make_input(
+                "",
+                "端口段，如 2012-2022（留空用单端口）",
+                window,
+                cx,
+            ),
             dial_mux_enabled: false,
             dial_tfo: false,
             dial_udp_over_tcp: false,
             show_reverse_hints: false,
-            rev_reality_priv_key_input: make_masked_input("", "VPS 服务端 Reality 私钥", window, cx),
-            rev_wg_server_priv_key_input: make_masked_input("", "VPS WireGuard 服务端私钥", window, cx),
+            rev_reality_priv_key_input: make_masked_input(
+                "",
+                "VPS 服务端 Reality 私钥",
+                window,
+                cx,
+            ),
+            rev_wg_server_priv_key_input: make_masked_input(
+                "",
+                "VPS WireGuard 服务端私钥",
+                window,
+                cx,
+            ),
             rev_listen_port_input: make_input("", "服务端监听端口（默认同客户端端口）", window, cx),
             rev_acme_domain_input: make_input("", "ACME 自动签发域名（可选）", window, cx),
             rev_tls_cert_input: make_input(
@@ -466,7 +496,8 @@ impl NodeEditorState {
                 );
             }
             ProtocolConfig::WireGuard(cfg) => {
-                st.wg_priv_key_input = make_masked_input(&cfg.private_key, "客户端私钥", window, cx);
+                st.wg_priv_key_input =
+                    make_masked_input(&cfg.private_key, "客户端私钥", window, cx);
                 st.wg_peer_pub_key_input =
                     make_input(&cfg.peer_public_key, "服务端公钥", window, cx);
                 st.wg_psk_input = make_masked_input(
@@ -616,8 +647,7 @@ impl NodeEditorState {
         } else {
             TlsModeChoice::None
         };
-        self.sni_input =
-            make_input(tls.server_name.as_deref().unwrap_or(""), "SNI", window, cx);
+        self.sni_input = make_input(tls.server_name.as_deref().unwrap_or(""), "SNI", window, cx);
         self.alpn_input = make_input(tls.alpn.join(","), "ALPN", window, cx);
         self.fp_input = make_input(
             tls.fingerprint.as_deref().unwrap_or(""),
@@ -633,8 +663,7 @@ impl NodeEditorState {
         );
         self.tls_insecure = tls.insecure;
         if let Some(r) = &tls.reality {
-            self.reality_pbk_input =
-                make_input(&r.public_key, "Reality PublicKey", window, cx);
+            self.reality_pbk_input = make_input(&r.public_key, "Reality PublicKey", window, cx);
             self.reality_sid_input = make_input(&r.short_id, "Reality ShortID", window, cx);
             self.reality_spx_input =
                 make_input(r.spider_x.as_deref().unwrap_or(""), "SpiderX", window, cx);
@@ -848,12 +877,9 @@ impl NodeEditorState {
                 let mut tls = self.read_tls_settings(false, cx)?;
                 tls.enabled = true;
                 tls.reality = None;
-                let idle_check =
-                    parse_opt_u32(&self.anytls_idle_check_input, "空闲检测间隔", cx)?;
-                let idle_timeout =
-                    parse_opt_u32(&self.anytls_idle_timeout_input, "空闲超时", cx)?;
-                let min_idle =
-                    parse_opt_u32(&self.anytls_min_idle_input, "最小空闲会话数", cx)?;
+                let idle_check = parse_opt_u32(&self.anytls_idle_check_input, "空闲检测间隔", cx)?;
+                let idle_timeout = parse_opt_u32(&self.anytls_idle_timeout_input, "空闲超时", cx)?;
+                let min_idle = parse_opt_u32(&self.anytls_min_idle_input, "最小空闲会话数", cx)?;
                 ProtocolConfig::AnyTls(AnyTlsConfig {
                     password,
                     tls,
@@ -908,10 +934,8 @@ impl NodeEditorState {
                 let reserved = if res_raw.is_empty() {
                     None
                 } else {
-                    let nums: Result<Vec<u8>, _> = res_raw
-                        .split(',')
-                        .map(|s| s.trim().parse::<u8>())
-                        .collect();
+                    let nums: Result<Vec<u8>, _> =
+                        res_raw.split(',').map(|s| s.trim().parse::<u8>()).collect();
                     let bytes = nums.map_err(|_| {
                         "WireGuard Reserved 需为 3 个 0-255 逗号分隔整数".to_string()
                     })?;
@@ -967,11 +991,7 @@ impl NodeEditorState {
             ProtocolKind::Ssh => {
                 let user = {
                     let u = read_trimmed(&self.ssh_user_input, cx);
-                    if u.is_empty() {
-                        "root".to_string()
-                    } else {
-                        u
-                    }
+                    if u.is_empty() { "root".to_string() } else { u }
                 };
                 let password = opt_non_empty(&read_trimmed(&self.password_input, cx));
                 let private_key = opt_non_empty(&read_trimmed(&self.ssh_private_key_input, cx));
@@ -1004,7 +1024,11 @@ impl NodeEditorState {
                 }
                 let protocol = {
                     let p = read_trimmed(&self.ssr_protocol_input, cx);
-                    if p.is_empty() { "origin".to_string() } else { p }
+                    if p.is_empty() {
+                        "origin".to_string()
+                    } else {
+                        p
+                    }
                 };
                 let obfs = {
                     let o = read_trimmed(&self.ssr_obfs_input, cx);
@@ -1014,7 +1038,10 @@ impl NodeEditorState {
                     method,
                     password,
                     protocol,
-                    protocol_param: opt_non_empty(&read_trimmed(&self.ssr_protocol_param_input, cx)),
+                    protocol_param: opt_non_empty(&read_trimmed(
+                        &self.ssr_protocol_param_input,
+                        cx,
+                    )),
                     obfs,
                     obfs_param: opt_non_empty(&read_trimmed(&self.ssr_obfs_param_input, cx)),
                 })
@@ -1103,9 +1130,7 @@ impl NodeEditorState {
             reality_handshake_dest,
         };
 
-        let mut dial_opts = existing
-            .map(|o| o.dial_opts.clone())
-            .unwrap_or_default();
+        let mut dial_opts = existing.map(|o| o.dial_opts.clone()).unwrap_or_default();
         dial_opts.mux_enabled = self.dial_mux_enabled;
         dial_opts.tfo = self.dial_tfo;
         dial_opts.udp_over_tcp = self.dial_udp_over_tcp;
@@ -1156,7 +1181,7 @@ impl NodeEditorState {
             let pbk = read_trimmed(&self.reality_pbk_input, cx);
             if pbk.is_empty() {
                 return Err(
-                    "Reality 模式必须填写公钥 PublicKey（或点击下方一键生成密钥对）".to_string()
+                    "Reality 模式必须填写公钥 PublicKey（或点击下方一键生成密钥对）".to_string(),
                 );
             }
             let short_id = read_trimmed(&self.reality_sid_input, cx);
@@ -1190,11 +1215,7 @@ impl NodeEditorState {
     fn read_transport(&self, existing: Option<&StandaloneNode>, cx: &App) -> TransportSettings {
         let path = {
             let p = read_trimmed(&self.transport_path_input, cx);
-            if p.is_empty() {
-                "/".to_string()
-            } else {
-                p
-            }
+            if p.is_empty() { "/".to_string() } else { p }
         };
         let host = opt_non_empty(&read_trimmed(&self.transport_host_input, cx));
         let preserved_xhttp_mode = existing.and_then(|old| match &old.protocol {
@@ -1253,11 +1274,16 @@ pub fn render_node_editor_drawer(
                 | ProtocolKind::Mieru
         );
     let singbox_incompatible = active_core == CoreKind::SingBox
-        && matches!(proto, ProtocolKind::Ssr | ProtocolKind::Snell | ProtocolKind::Mieru);
+        && matches!(
+            proto,
+            ProtocolKind::Ssr | ProtocolKind::Snell | ProtocolKind::Mieru
+        );
 
     let viewport_w = window.viewport_size().width;
     let max_drawer_w = (viewport_w - px(48.)).max(px(320.));
-    let drawer_w = (viewport_w * 0.56).clamp(px(360.), px(560.)).min(max_drawer_w);
+    let drawer_w = (viewport_w * 0.56)
+        .clamp(px(360.), px(560.))
+        .min(max_drawer_w);
 
     let all_protocols = ProtocolKind::all();
 
@@ -1266,31 +1292,28 @@ pub fn render_node_editor_drawer(
         ProtocolKind::Vless => v_flex()
             .gap_3()
             .child(
-                v_flex()
-                    .gap_1()
-                    .child(field_label("UUID", &theme))
-                    .child(
-                        h_flex()
-                            .gap_2()
-                            .child(div().flex_1().child(Input::new(&editor.uuid_input)))
-                            .child(
-                                Button::new("ed-gen-uuid")
-                                    .small()
-                                    .outline()
-                                    .child(btn_icon("ico-ed-gen-uuid", KubaiIconName::Shuffle, cx))
-                                    .child("随机生成")
-                                    .on_click(cx.listener(|this, _, window, cx| {
-                                        if let Some(ed) = &this.node_editor {
-                                            let fresh = Uuid::new_v4().to_string();
-                                            ed.uuid_input.update(cx, |s, cx| {
-                                                s.set_value(fresh, window, cx);
-                                            });
-                                            cx.notify();
-                                        }
-                                    }))
-                                    .with_kubai_hover(),
-                            ),
-                    ),
+                v_flex().gap_1().child(field_label("UUID", &theme)).child(
+                    h_flex()
+                        .gap_2()
+                        .child(div().flex_1().child(Input::new(&editor.uuid_input)))
+                        .child(
+                            Button::new("ed-gen-uuid")
+                                .small()
+                                .outline()
+                                .child(btn_icon("ico-ed-gen-uuid", KubaiIconName::Shuffle, cx))
+                                .child("随机生成")
+                                .on_click(cx.listener(|this, _, window, cx| {
+                                    if let Some(ed) = &this.node_editor {
+                                        let fresh = Uuid::new_v4().to_string();
+                                        ed.uuid_input.update(cx, |s, cx| {
+                                            s.set_value(fresh, window, cx);
+                                        });
+                                        cx.notify();
+                                    }
+                                }))
+                                .with_kubai_hover(),
+                        ),
+                ),
             )
             .child(
                 v_flex()
@@ -1302,17 +1325,16 @@ pub fn render_node_editor_drawer(
                                 .into_iter()
                                 .map(|(val, label)| {
                                     let active = editor.vless_flow == val;
-                                    let btn = Button::new(SharedString::from(format!(
-                                        "ed-flow-{label}"
-                                    )))
-                                    .xsmall()
-                                    .label(label)
-                                    .on_click(cx.listener(move |this, _, _, cx| {
-                                        if let Some(ed) = &mut this.node_editor {
-                                            ed.vless_flow = val.to_string();
-                                            cx.notify();
-                                        }
-                                    }));
+                                    let btn =
+                                        Button::new(SharedString::from(format!("ed-flow-{label}")))
+                                            .xsmall()
+                                            .label(label)
+                                            .on_click(cx.listener(move |this, _, _, cx| {
+                                                if let Some(ed) = &mut this.node_editor {
+                                                    ed.vless_flow = val.to_string();
+                                                    cx.notify();
+                                                }
+                                            }));
                                     if active { btn.primary() } else { btn.outline() }
                                 }),
                         ),
@@ -1327,11 +1349,11 @@ pub fn render_node_editor_drawer(
             .child(
                 h_flex()
                     .gap_2()
-                    .child(
-                        div()
-                            .flex_1()
-                            .child(labeled_input("UUID *", &editor.uuid_input, &theme)),
-                    )
+                    .child(div().flex_1().child(labeled_input(
+                        "UUID *",
+                        &editor.uuid_input,
+                        &theme,
+                    )))
                     .child(div().w(px(110.)).child(labeled_input(
                         "AlterID",
                         &editor.vmess_alter_id_input,
@@ -1344,29 +1366,23 @@ pub fn render_node_editor_drawer(
                     .child(field_label("加密套件 (Security)", &theme))
                     .child(
                         h_flex().gap_1p5().flex_wrap().children(
-                            [
-                                "auto",
-                                "aes-128-gcm",
-                                "chacha20-poly1305",
-                                "none",
-                                "zero",
-                            ]
-                            .into_iter()
-                            .map(|sec| {
-                                let active = editor.vmess_security == sec;
-                                let btn = Button::new(SharedString::from(format!(
-                                    "ed-vmess-sec-{sec}"
-                                )))
-                                .xsmall()
-                                .label(sec)
-                                .on_click(cx.listener(move |this, _, _, cx| {
-                                    if let Some(ed) = &mut this.node_editor {
-                                        ed.vmess_security = sec.to_string();
-                                        cx.notify();
-                                    }
-                                }));
-                                if active { btn.primary() } else { btn.outline() }
-                            }),
+                            ["auto", "aes-128-gcm", "chacha20-poly1305", "none", "zero"]
+                                .into_iter()
+                                .map(|sec| {
+                                    let active = editor.vmess_security == sec;
+                                    let btn = Button::new(SharedString::from(format!(
+                                        "ed-vmess-sec-{sec}"
+                                    )))
+                                    .xsmall()
+                                    .label(sec)
+                                    .on_click(cx.listener(move |this, _, _, cx| {
+                                        if let Some(ed) = &mut this.node_editor {
+                                            ed.vmess_security = sec.to_string();
+                                            cx.notify();
+                                        }
+                                    }));
+                                    if active { btn.primary() } else { btn.outline() }
+                                }),
                         ),
                     ),
             )
@@ -1407,8 +1423,17 @@ pub fn render_node_editor_drawer(
                     .child(
                         h_flex()
                             .gap_2()
-                            .child(div().flex_1().child(Input::new(&editor.hy2_hop_start_input)))
-                            .child(div().text_xs().text_color(theme.muted_foreground).child("–"))
+                            .child(
+                                div()
+                                    .flex_1()
+                                    .child(Input::new(&editor.hy2_hop_start_input)),
+                            )
+                            .child(
+                                div()
+                                    .text_xs()
+                                    .text_color(theme.muted_foreground)
+                                    .child("–"),
+                            )
                             .child(div().flex_1().child(Input::new(&editor.hy2_hop_end_input)))
                             .child(
                                 div()
@@ -1420,89 +1445,92 @@ pub fn render_node_editor_drawer(
             .child(render_tls_fields(editor, false, false, &theme, cx))
             .into_any_element(),
 
-        ProtocolKind::TuicV5 => v_flex()
-            .gap_3()
-            .child(labeled_input("UUID", &editor.uuid_input, &theme))
-            .child(labeled_masked_input(
-                "密码 (Password)",
-                &editor.password_input,
-                &theme,
-            ))
-            .child(
-                h_flex()
-                    .gap_4()
-                    .child(
-                        v_flex()
-                            .gap_1()
-                            .child(field_label("拥塞控制", &theme))
-                            .child(h_flex().gap_1().children(
-                                ["bbr", "cubic", "new_reno"].into_iter().map(|cc| {
-                                    let active = editor.tuic_cc == cc;
-                                    let btn =
-                                        Button::new(SharedString::from(format!("ed-cc-{cc}")))
-                                            .xsmall()
-                                            .label(cc)
-                                            .on_click(cx.listener(move |this, _, _, cx| {
-                                                if let Some(ed) = &mut this.node_editor {
-                                                    ed.tuic_cc = cc.to_string();
-                                                    cx.notify();
-                                                }
-                                            }));
-                                    if active { btn.primary() } else { btn.outline() }
-                                }),
-                            )),
-                    )
-                    .child(
-                        v_flex()
-                            .gap_1()
-                            .child(field_label("UDP 转发模式", &theme))
-                            .child(h_flex().gap_1().children(
-                                ["native", "quic"].into_iter().map(|mode| {
-                                    let active = editor.tuic_udp_mode == mode;
-                                    let btn =
-                                        Button::new(SharedString::from(format!("ed-udp-{mode}")))
-                                            .xsmall()
-                                            .label(mode)
-                                            .on_click(cx.listener(move |this, _, _, cx| {
-                                                if let Some(ed) = &mut this.node_editor {
-                                                    ed.tuic_udp_mode = mode.to_string();
-                                                    cx.notify();
-                                                }
-                                            }));
-                                    if active { btn.primary() } else { btn.outline() }
-                                }),
-                            )),
-                    ),
-            )
-            .child(
-                h_flex()
-                    .gap_4()
-                    .flex_wrap()
-                    .child(
-                        Switch::new("ed-tuic-0rtt")
-                            .checked(editor.tuic_zero_rtt)
-                            .label(tr(lang, "启用 0-RTT 握手", "Enable 0-RTT Handshake"))
-                            .on_click(cx.listener(|this, _, _, cx| {
-                                if let Some(ed) = &mut this.node_editor {
-                                    ed.tuic_zero_rtt = !ed.tuic_zero_rtt;
-                                    cx.notify();
-                                }
-                            })),
-                    )
-                    .child(
-                        Switch::new("ed-tuic-disable-sni")
-                            .checked(editor.tuic_disable_sni)
-                            .label(tr(lang, "禁用 SNI 发送 (disable_sni)", "Disable SNI"))
-                            .on_click(cx.listener(|this, _, _, cx| {
-                                if let Some(ed) = &mut this.node_editor {
-                                    ed.tuic_disable_sni = !ed.tuic_disable_sni;
-                                    cx.notify();
-                                }
-                            })),
-                    ),
-            )
-            .child(render_tls_fields(editor, false, false, &theme, cx))
-            .into_any_element(),
+        ProtocolKind::TuicV5 => {
+            v_flex()
+                .gap_3()
+                .child(labeled_input("UUID", &editor.uuid_input, &theme))
+                .child(labeled_masked_input(
+                    "密码 (Password)",
+                    &editor.password_input,
+                    &theme,
+                ))
+                .child(
+                    h_flex()
+                        .gap_4()
+                        .child(
+                            v_flex()
+                                .gap_1()
+                                .child(field_label("拥塞控制", &theme))
+                                .child(h_flex().gap_1().children(
+                                    ["bbr", "cubic", "new_reno"].into_iter().map(|cc| {
+                                        let active = editor.tuic_cc == cc;
+                                        let btn =
+                                            Button::new(SharedString::from(format!("ed-cc-{cc}")))
+                                                .xsmall()
+                                                .label(cc)
+                                                .on_click(cx.listener(move |this, _, _, cx| {
+                                                    if let Some(ed) = &mut this.node_editor {
+                                                        ed.tuic_cc = cc.to_string();
+                                                        cx.notify();
+                                                    }
+                                                }));
+                                        if active { btn.primary() } else { btn.outline() }
+                                    }),
+                                )),
+                        )
+                        .child(
+                            v_flex()
+                                .gap_1()
+                                .child(field_label("UDP 转发模式", &theme))
+                                .child(h_flex().gap_1().children(
+                                    ["native", "quic"].into_iter().map(|mode| {
+                                        let active = editor.tuic_udp_mode == mode;
+                                        let btn = Button::new(SharedString::from(format!(
+                                            "ed-udp-{mode}"
+                                        )))
+                                        .xsmall()
+                                        .label(mode)
+                                        .on_click(cx.listener(move |this, _, _, cx| {
+                                            if let Some(ed) = &mut this.node_editor {
+                                                ed.tuic_udp_mode = mode.to_string();
+                                                cx.notify();
+                                            }
+                                        }));
+                                        if active { btn.primary() } else { btn.outline() }
+                                    }),
+                                )),
+                        ),
+                )
+                .child(
+                    h_flex()
+                        .gap_4()
+                        .flex_wrap()
+                        .child(
+                            Switch::new("ed-tuic-0rtt")
+                                .checked(editor.tuic_zero_rtt)
+                                .label(tr(lang, "启用 0-RTT 握手", "Enable 0-RTT Handshake"))
+                                .on_click(cx.listener(|this, _, _, cx| {
+                                    if let Some(ed) = &mut this.node_editor {
+                                        ed.tuic_zero_rtt = !ed.tuic_zero_rtt;
+                                        cx.notify();
+                                    }
+                                })),
+                        )
+                        .child(
+                            Switch::new("ed-tuic-disable-sni")
+                                .checked(editor.tuic_disable_sni)
+                                .label(tr(lang, "禁用 SNI 发送 (disable_sni)", "Disable SNI"))
+                                .on_click(cx.listener(|this, _, _, cx| {
+                                    if let Some(ed) = &mut this.node_editor {
+                                        ed.tuic_disable_sni = !ed.tuic_disable_sni;
+                                        cx.notify();
+                                    }
+                                })),
+                        ),
+                )
+                .child(render_tls_fields(editor, false, false, &theme, cx))
+                .into_any_element()
+        }
 
         ProtocolKind::AnyTls => v_flex()
             .gap_3()
@@ -1615,11 +1643,11 @@ pub fn render_node_editor_drawer(
                         &editor.wg_local_addrs_input,
                         &theme,
                     )))
-                    .child(
-                        div()
-                            .w(px(110.))
-                            .child(labeled_input("MTU", &editor.wg_mtu_input, &theme)),
-                    ),
+                    .child(div().w(px(110.)).child(labeled_input(
+                        "MTU",
+                        &editor.wg_mtu_input,
+                        &theme,
+                    ))),
             )
             .child(labeled_input(
                 "Reserved 三字节（可选，如 1,2,3）",
@@ -1630,15 +1658,27 @@ pub fn render_node_editor_drawer(
 
         ProtocolKind::Trojan => v_flex()
             .gap_3()
-            .child(labeled_masked_input("Trojan 密码", &editor.password_input, &theme))
+            .child(labeled_masked_input(
+                "Trojan 密码",
+                &editor.password_input,
+                &theme,
+            ))
             .child(render_transport_fields(editor, &theme, cx))
             .child(render_tls_fields(editor, false, false, &theme, cx))
             .into_any_element(),
 
         ProtocolKind::Socks5 => v_flex()
             .gap_3()
-            .child(labeled_input("用户名（可选）", &editor.username_input, &theme))
-            .child(labeled_masked_input("密码（可选）", &editor.password_input, &theme))
+            .child(labeled_input(
+                "用户名（可选）",
+                &editor.username_input,
+                &theme,
+            ))
+            .child(labeled_masked_input(
+                "密码（可选）",
+                &editor.password_input,
+                &theme,
+            ))
             .into_any_element(),
 
         ProtocolKind::HttpProxy => v_flex()
@@ -1677,12 +1717,20 @@ pub fn render_node_editor_drawer(
                     ))),
             )
             .child(labeled_masked_input(
-                tr(lang, "OpenSSH 私钥 PEM（可选）", "OpenSSH Private Key PEM (Optional)"),
+                tr(
+                    lang,
+                    "OpenSSH 私钥 PEM（可选）",
+                    "OpenSSH Private Key PEM (Optional)",
+                ),
                 &editor.ssh_private_key_input,
                 &theme,
             ))
             .child(labeled_masked_input(
-                tr(lang, "SSH 私钥口令 Passphrase（可选）", "Private Key Passphrase (Optional)"),
+                tr(
+                    lang,
+                    "SSH 私钥口令 Passphrase（可选）",
+                    "Private Key Passphrase (Optional)",
+                ),
                 &editor.ssh_key_passphrase_input,
                 &theme,
             ))
@@ -1741,24 +1789,33 @@ pub fn render_node_editor_drawer(
 
         ProtocolKind::Snell => v_flex()
             .gap_3()
-            .child(labeled_masked_input("Snell PSK 密钥 *", &editor.password_input, &theme))
+            .child(labeled_masked_input(
+                "Snell PSK 密钥 *",
+                &editor.password_input,
+                &theme,
+            ))
             .child(
                 v_flex()
                     .gap_1()
                     .child(field_label("Snell 协议版本", &theme))
-                    .child(h_flex().gap_1p5().children([3u8, 4, 5].into_iter().map(|ver| {
-                        let active = editor.snell_version == ver;
-                        let btn = Button::new(SharedString::from(format!("ed-snell-v{ver}")))
-                            .xsmall()
-                            .label(format!("v{ver}"))
-                            .on_click(cx.listener(move |this, _, _, cx| {
-                                if let Some(ed) = &mut this.node_editor {
-                                    ed.snell_version = ver;
-                                    cx.notify();
-                                }
-                            }));
-                        if active { btn.primary() } else { btn.outline() }
-                    }))),
+                    .child(
+                        h_flex()
+                            .gap_1p5()
+                            .children([3u8, 4, 5].into_iter().map(|ver| {
+                                let active = editor.snell_version == ver;
+                                let btn =
+                                    Button::new(SharedString::from(format!("ed-snell-v{ver}")))
+                                        .xsmall()
+                                        .label(format!("v{ver}"))
+                                        .on_click(cx.listener(move |this, _, _, cx| {
+                                            if let Some(ed) = &mut this.node_editor {
+                                                ed.snell_version = ver;
+                                                cx.notify();
+                                            }
+                                        }));
+                                if active { btn.primary() } else { btn.outline() }
+                            })),
+                    ),
             )
             .child(
                 h_flex()
@@ -1847,22 +1904,23 @@ pub fn render_node_editor_drawer(
                     ))),
             )
             .child(
-                v_flex()
-                    .gap_1()
-                    .child(field_label("传输层", &theme))
-                    .child(h_flex().gap_1p5().children(["TCP", "UDP"].into_iter().map(|tr_p| {
-                        let active = editor.mieru_transport.eq_ignore_ascii_case(tr_p);
-                        let btn = Button::new(SharedString::from(format!("ed-mieru-{tr_p}")))
-                            .xsmall()
-                            .label(tr_p)
-                            .on_click(cx.listener(move |this, _, _, cx| {
-                                if let Some(ed) = &mut this.node_editor {
-                                    ed.mieru_transport = tr_p.to_string();
-                                    cx.notify();
-                                }
-                            }));
-                        if active { btn.primary() } else { btn.outline() }
-                    }))),
+                v_flex().gap_1().child(field_label("传输层", &theme)).child(
+                    h_flex()
+                        .gap_1p5()
+                        .children(["TCP", "UDP"].into_iter().map(|tr_p| {
+                            let active = editor.mieru_transport.eq_ignore_ascii_case(tr_p);
+                            let btn = Button::new(SharedString::from(format!("ed-mieru-{tr_p}")))
+                                .xsmall()
+                                .label(tr_p)
+                                .on_click(cx.listener(move |this, _, _, cx| {
+                                    if let Some(ed) = &mut this.node_editor {
+                                        ed.mieru_transport = tr_p.to_string();
+                                        cx.notify();
+                                    }
+                                }));
+                            if active { btn.primary() } else { btn.outline() }
+                        })),
+                ),
             )
             .child(
                 h_flex()
@@ -2416,10 +2474,11 @@ fn render_transport_fields(
                 .selected_index(selected_idx)
                 .on_click(cx.listener(move |this, idx: &usize, _, cx| {
                     if let Some(&tk) = all_kinds.get(*idx)
-                        && let Some(ed) = &mut this.node_editor {
-                            ed.transport_kind = tk;
-                            cx.notify();
-                        }
+                        && let Some(ed) = &mut this.node_editor
+                    {
+                        ed.transport_kind = tk;
+                        cx.notify();
+                    }
                 }))
                 .children(all_kinds.into_iter().map(|tk| Tab::new().label(tk.label()))),
         )
@@ -2494,10 +2553,11 @@ fn render_tls_fields(
                     .selected_index(selected_tls_idx)
                     .on_click(cx.listener(move |this, idx: &usize, _, cx| {
                         if let Some(&m) = modes_for_click.get(*idx)
-                            && let Some(ed) = &mut this.node_editor {
-                                ed.tls_mode = m;
-                                cx.notify();
-                            }
+                            && let Some(ed) = &mut this.node_editor
+                        {
+                            ed.tls_mode = m;
+                            cx.notify();
+                        }
                     }))
                     .children(modes.into_iter().map(|m| Tab::new().label(m.label()))),
             )
@@ -2609,11 +2669,7 @@ fn opt_non_empty(s: &str) -> Option<String> {
     }
 }
 
-fn parse_opt_u32(
-    state: &Entity<InputState>,
-    field: &str,
-    cx: &App,
-) -> Result<Option<u32>, String> {
+fn parse_opt_u32(state: &Entity<InputState>, field: &str, cx: &App) -> Result<Option<u32>, String> {
     let raw = read_trimmed(state, cx);
     if raw.is_empty() {
         Ok(None)

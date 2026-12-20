@@ -720,36 +720,28 @@ pub fn render_subscriptions_subview(
                 ),
         );
 
-    v_flex()
-        .w_full()
-        .min_w_0()
-        .gap_5()
-        .child(container)
-        .child(
-            v_flex()
-                .w_full()
-                .min_w_0()
-                .gap_2p5()
-                .child(section_bar_with_icon(
-                    "sec-ico-substore",
-                    KubaiIconName::Filter,
-                    tr(
-                        lang,
-                        "Sub-Store 节点清洗与重命名流水线（按订阅独立保存）",
-                        "Sub-Store Node Transform Pipeline (Per-Subscription)",
-                    ),
-                    Some(SharedString::from(target_sub_name)),
-                    None,
-                    cx,
-                ))
-                .child(substore_panel),
-        )
+    v_flex().w_full().min_w_0().gap_5().child(container).child(
+        v_flex()
+            .w_full()
+            .min_w_0()
+            .gap_2p5()
+            .child(section_bar_with_icon(
+                "sec-ico-substore",
+                KubaiIconName::Filter,
+                tr(
+                    lang,
+                    "Sub-Store 节点清洗与重命名流水线（按订阅独立保存）",
+                    "Sub-Store Node Transform Pipeline (Per-Subscription)",
+                ),
+                Some(SharedString::from(target_sub_name)),
+                None,
+                cx,
+            ))
+            .child(substore_panel),
+    )
 }
 
-pub fn render_groups_subview(
-    app: &CoreFlowApp,
-    cx: &mut Context<CoreFlowApp>,
-) -> impl IntoElement {
+pub fn render_groups_subview(app: &CoreFlowApp, cx: &mut Context<CoreFlowApp>) -> impl IntoElement {
     let theme = cx.theme().clone();
     let store = &app.store;
     let lang = store.ui_lang;
@@ -920,16 +912,10 @@ pub fn render_groups_subview(
                                 })
                                 .on_click(cx.listener(|this, _, window, cx| {
                                     let name = this.group_name_input.read(cx).value().to_string();
-                                    let filter_re = this
-                                        .group_filter_regex_input
-                                        .read(cx)
-                                        .value()
-                                        .to_string();
-                                    let exclude_re = this
-                                        .group_exclude_regex_input
-                                        .read(cx)
-                                        .value()
-                                        .to_string();
+                                    let filter_re =
+                                        this.group_filter_regex_input.read(cx).value().to_string();
+                                    let exclude_re =
+                                        this.group_exclude_regex_input.read(cx).value().to_string();
                                     let test_url =
                                         this.group_test_url_input.read(cx).value().to_string();
                                     let interval =
@@ -1035,12 +1021,11 @@ pub fn render_groups_subview(
                             .flex_wrap()
                             .items_center()
                             .gap_1p5()
-                            .child(
-                                div()
-                                    .text_xs()
-                                    .text_color(theme.muted_foreground)
-                                    .child(tr(lang, "嵌套子策略组:", "Sub-Groups:")),
-                            )
+                            .child(div().text_xs().text_color(theme.muted_foreground).child(tr(
+                                lang,
+                                "嵌套子策略组:",
+                                "Sub-Groups:",
+                            )))
                             .children(
                                 store
                                     .bundle
@@ -1083,12 +1068,11 @@ pub fn render_groups_subview(
                     .bg(theme.background.opacity(0.15))
                     .border_b_1()
                     .border_color(theme.border.opacity(0.45))
-                    .child(
-                        div()
-                            .text_xs()
-                            .text_color(theme.muted_foreground)
-                            .child(tr(lang, "探测 URL:", "Probe URL:")),
-                    )
+                    .child(div().text_xs().text_color(theme.muted_foreground).child(tr(
+                        lang,
+                        "探测 URL:",
+                        "Probe URL:",
+                    )))
                     .child(
                         div()
                             .flex_1()
@@ -1096,21 +1080,27 @@ pub fn render_groups_subview(
                             .max_w(px(360.))
                             .child(Input::new(&app.group_test_url_input)),
                     )
+                    .child(div().text_xs().text_color(theme.muted_foreground).child(tr(
+                        lang,
+                        "间隔(秒):",
+                        "Interval(s):",
+                    )))
                     .child(
                         div()
-                            .text_xs()
-                            .text_color(theme.muted_foreground)
-                            .child(tr(lang, "间隔(秒):", "Interval(s):")),
+                            .w(px(86.))
+                            .child(Input::new(&app.group_interval_input)),
                     )
-                    .child(div().w(px(86.)).child(Input::new(&app.group_interval_input)))
                     .when(needs_tolerance, |row| {
-                        row.child(
+                        row.child(div().text_xs().text_color(theme.muted_foreground).child(tr(
+                            lang,
+                            "切换容差(ms):",
+                            "Tolerance(ms):",
+                        )))
+                        .child(
                             div()
-                                .text_xs()
-                                .text_color(theme.muted_foreground)
-                                .child(tr(lang, "切换容差(ms):", "Tolerance(ms):")),
+                                .w(px(82.))
+                                .child(Input::new(&app.group_tolerance_input)),
                         )
-                        .child(div().w(px(82.)).child(Input::new(&app.group_tolerance_input)))
                     })
                     .when(is_load_balance, |row| {
                         let lb_btn = Button::new("group-lb-strategy-btn")
@@ -1225,8 +1215,8 @@ pub fn render_groups_subview(
                                 let mut rows = Vec::with_capacity(range.end - range.start);
                                 for row_ix in range {
                                     let start = row_ix * GROUP_PICKER_COLS;
-                                    let end = (start + GROUP_PICKER_COLS)
-                                        .min(indices_for_picker.len());
+                                    let end =
+                                        (start + GROUP_PICKER_COLS).min(indices_for_picker.len());
                                     let mut row_el = h_flex()
                                         .w_full()
                                         .h(px(GROUP_PICKER_ROW_HEIGHT))
@@ -1269,11 +1259,7 @@ pub fn render_groups_subview(
                                         }));
                                         row_el = row_el.child(
                                             div().flex_1().min_w_0().overflow_hidden().child(
-                                                if picked {
-                                                    btn.primary()
-                                                } else {
-                                                    btn.outline()
-                                                },
+                                                if picked { btn.primary() } else { btn.outline() },
                                             ),
                                         );
                                     }
@@ -1873,26 +1859,21 @@ pub fn render_groups_subview(
         );
     }
 
-    v_flex()
-        .w_full()
-        .min_w_0()
-        .gap_5()
-        .child(composer)
-        .child(
-            v_flex()
-                .w_full()
-                .min_w_0()
-                .gap_2p5()
-                .child(section_bar_with_icon(
-                    "sec-ico-saved-groups",
-                    KubaiIconName::Layers,
-                    tr(lang, "已保存策略组", "Saved Policy Groups"),
-                    Some(SharedString::from(
-                        store.bundle.proxy_groups.len().to_string(),
-                    )),
-                    None,
-                    cx,
-                ))
-                .child(groups_list),
-        )
+    v_flex().w_full().min_w_0().gap_5().child(composer).child(
+        v_flex()
+            .w_full()
+            .min_w_0()
+            .gap_2p5()
+            .child(section_bar_with_icon(
+                "sec-ico-saved-groups",
+                KubaiIconName::Layers,
+                tr(lang, "已保存策略组", "Saved Policy Groups"),
+                Some(SharedString::from(
+                    store.bundle.proxy_groups.len().to_string(),
+                )),
+                None,
+                cx,
+            ))
+            .child(groups_list),
+    )
 }

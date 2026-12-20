@@ -13,6 +13,9 @@ members = [
 version = "0.1.3"
 edition = "2024"
 license = "Apache-2.0"
+# Minimum supported Rust: let-chains need 1.88; tray-icon / muda / oo7 require 1.92.
+rust-version = "1.92"
+repository = "https://github.com/zhuhedong/cronflow"
 
 [workspace.dependencies]
 coreflow-ir = { path = "crates/coreflow-ir" }
@@ -29,7 +32,8 @@ flume = "0.12"
 # Serialization & formats
 serde = { version = "1.0", features = ["derive"] }
 serde_json = "1.0"
-serde_yaml = "0.9"
+# Maintained fork of the archived serde_yaml 0.9 (same API, renamed so `serde_yaml::` paths stay).
+serde_yaml = { package = "serde_norway", version = "0.9.42" }
 plist = "1.10"
 url = "2.5"
 percent-encoding = "2.3"

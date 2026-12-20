@@ -15,10 +15,14 @@ mod tray;
 mod views;
 
 use std::fs;
-use std::io::{BufRead, BufReader, Write};
+use std::io::Write;
+#[cfg(unix)]
+use std::io::{BufRead, BufReader};
 use std::time::{Duration, Instant};
 
-use coreflow_ir::{CoreFlowStore, IpcEvent, ProxyRunState};
+#[cfg(unix)]
+use coreflow_ir::CoreFlowStore;
+use coreflow_ir::{IpcEvent, ProxyRunState};
 use gpui_kit::component::TitleBar;
 use gpui_kit::*;
 use serde::{Deserialize, Serialize};
@@ -125,11 +129,22 @@ fn windows_gui_pipe_name() -> String {
 }
 
 #[cfg(windows)]
+fn pipe_served_by_current_user(client: &fs::File) -> bool {
+    use std::os::windows::io::AsRawHandle;
+    let server_sid = coreflow_ir::winsec::named_pipe_server_pid(client.as_raw_handle())
+        .and_then(coreflow_ir::winsec::process_user_sid);
+    server_sid.is_some() && server_sid == coreflow_ir::winsec::current_process_user_sid()
+}
+
+#[cfg(windows)]
 fn acquire_or_forward_single_instance(cli_urls: &[String]) -> SingleInstanceGuard {
     let pipe_name = windows_gui_pipe_name();
 
-    // If a primary GUI instance already created the Named Pipe server, forward args and exit cleanly.
-    if let Ok(mut client) = fs::OpenOptions::new().write(true).open(&pipe_name) {
+    // If a primary GUI instance of this same user already serves the pipe, forward args and exit.
+    // Pipe names are machine-global, so a pipe served by another user's process is ignored.
+    if let Ok(mut client) = fs::OpenOptions::new().write(true).open(&pipe_name)
+        && pipe_served_by_current_user(&client)
+    {
         let payload = SingleInstancePayload {
             show: true,
             urls: cli_urls.to_vec(),
@@ -159,6 +174,7 @@ fn acquire_or_forward_single_instance(cli_urls: &[String]) -> SingleInstanceGuar
                 let mut first = true;
                 loop {
                     let mut opts = ServerOptions::new();
+                    opts.reject_remote_clients(true);
                     if first {
                         opts.first_pipe_instance(true);
                         first = false;
@@ -474,10 +490,8 @@ fn main() {
                         })
                     } else {
                         shell.parked_store.as_ref().map(|store| {
-                            let is_priv = store
-                                .capabilities
-                                .as_ref()
-                                .is_some_and(|c| c.is_privileged);
+                            let is_priv =
+                                store.capabilities.as_ref().is_some_and(|c| c.is_privileged);
                             let stop_proxy = store.service_status.state != ProxyRunState::Stopped;
                             let shutdown_user_daemon = store.service_connected
                                 && !is_priv
@@ -608,8 +622,7 @@ fn main() {
                 }
 
                 let audit_due = timer_due
-                    || next_audit_interval
-                        .is_some_and(|period| last_audit_at.elapsed() >= period);
+                    || next_audit_interval.is_some_and(|period| last_audit_at.elapsed() >= period);
                 if audit_due {
                     last_audit_at = Instant::now();
                 }

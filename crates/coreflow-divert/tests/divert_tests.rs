@@ -68,7 +68,11 @@ fn test_process_flow_router_bundle_and_whitelist_semantics() {
     }
 
     // Zed -> Chain port 24002
-    match router.decide(Some("dev.zed.Zed"), "zed", "/Applications/Zed.app/Contents/MacOS/zed") {
+    match router.decide(
+        Some("dev.zed.Zed"),
+        "zed",
+        "/Applications/Zed.app/Contents/MacOS/zed",
+    ) {
         FlowAction::ForwardSocks5 { port, .. } => assert_eq!(port, 24002),
         other => panic!("expected ForwardSocks5(24002), got {other:?}"),
     }
@@ -81,7 +85,11 @@ fn test_process_flow_router_bundle_and_whitelist_semantics() {
 
     // Unmatched app in whitelist_only mode -> Direct
     assert_eq!(
-        router.decide(Some("com.apple.finder"), "Finder", "/System/Library/CoreServices/Finder.app/Contents/MacOS/Finder"),
+        router.decide(
+            Some("com.apple.finder"),
+            "Finder",
+            "/System/Library/CoreServices/Finder.app/Contents/MacOS/Finder"
+        ),
         FlowAction::Direct
     );
 }
@@ -168,7 +176,10 @@ fn test_macos_app_and_process_discovery() {
     let apps = coreflow_divert::macos::scan_installed_apps();
     assert!(!apps.is_empty(), "macOS should find installed .app bundles");
     let procs = coreflow_divert::macos::list_running_processes();
-    assert!(!procs.is_empty(), "libproc should enumerate running processes");
+    assert!(
+        !procs.is_empty(),
+        "libproc should enumerate running processes"
+    );
 
     // Verify zero-fork Darwin `sysctl` `pcblist_n` attributes both TCP & UDP ephemeral ports to current PID
     let my_pid = std::process::id();
@@ -465,7 +476,8 @@ async fn test_extract_stream_hostname_and_ne_bridge_fails_closed() {
     );
 
     // 2. HTTP/1.1 Host header extraction (stripping port, lowercasing, rejecting bare IPs)
-    let http_req = b"GET /v1/health HTTP/1.1\r\nUser-Agent: test\r\nHost: Api.GitHub.com:8443\r\n\r\n";
+    let http_req =
+        b"GET /v1/health HTTP/1.1\r\nUser-Agent: test\r\nHost: Api.GitHub.com:8443\r\n\r\n";
     assert_eq!(
         extract_stream_hostname(http_req).as_deref(),
         Some("api.github.com")

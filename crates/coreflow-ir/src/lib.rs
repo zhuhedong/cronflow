@@ -1,3 +1,4 @@
+pub mod i18n;
 pub mod ipc;
 pub mod model;
 pub mod reverse;
@@ -5,6 +6,8 @@ pub mod storage;
 pub mod subscription;
 pub mod uri;
 pub mod vault;
+#[cfg(windows)]
+pub mod winsec;
 
 pub use ipc::*;
 pub use model::*;

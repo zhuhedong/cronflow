@@ -27,33 +27,6 @@ const CONN_ROW_HEIGHT: f32 = 44.0;
 const HIST_ROW_HEIGHT: f32 = 44.0;
 const LOG_ROW_HEIGHT: f32 = 26.0;
 
-fn os_trust_copied_notice(lang: crate::i18n::UiLang) -> &'static str {
-    #[cfg(target_os = "macos")]
-    {
-        tr(
-            lang,
-            "已复制 macOS Keychain 系统信任命令",
-            "Copied macOS Keychain trust command",
-        )
-    }
-    #[cfg(target_os = "windows")]
-    {
-        tr(
-            lang,
-            "已复制 Windows 根证书存储信任命令（请以管理员终端执行）",
-            "Copied Windows Root CA trust command (run in Administrator terminal)",
-        )
-    }
-    #[cfg(not(any(target_os = "macos", target_os = "windows")))]
-    {
-        tr(
-            lang,
-            "已复制 Linux 系统根证书信任命令",
-            "Copied Linux system CA trust command",
-        )
-    }
-}
-
 pub fn render_monitor(app: &CoreFlowApp, cx: &mut Context<CoreFlowApp>) -> impl IntoElement {
     let theme = cx.theme().clone();
     let store = &app.store;
@@ -67,12 +40,7 @@ pub fn render_monitor(app: &CoreFlowApp, cx: &mut Context<CoreFlowApp>) -> impl 
             raw.to_string()
         }
     };
-    let filter_q = app
-        .monitor_filter_input
-        .read(cx)
-        .value()
-        .trim()
-        .to_string();
+    let filter_q = app.monitor_filter_input.read(cx).value().trim().to_string();
 
     let capture_active = store
         .mitm_ca
@@ -150,7 +118,11 @@ pub fn render_monitor(app: &CoreFlowApp, cx: &mut Context<CoreFlowApp>) -> impl 
                 Button::new("mon-clear-logs")
                     .small()
                     .ghost()
-                    .child(btn_icon_muted("ico-mon-clear-logs", KubaiIconName::Trash, cx))
+                    .child(btn_icon_muted(
+                        "ico-mon-clear-logs",
+                        KubaiIconName::Trash,
+                        cx,
+                    ))
                     .child(tr(lang, "清空", "Clear"))
                     .on_click(cx.listener(|this, _, _, cx| {
                         this.store.logs.clear();
@@ -179,7 +151,11 @@ pub fn render_monitor(app: &CoreFlowApp, cx: &mut Context<CoreFlowApp>) -> impl 
             el.child(
                 Switch::new("mon-mitm-capture-switch")
                     .checked(capture_active)
-                    .label(tr(lang, "开启 HTTP/HTTPS 抓包", "Enable Capture"))
+                    .label(tr(
+                        lang,
+                        "开启 HTTP 抓包与 HTTPS 连接审计",
+                        "Enable HTTP Capture & HTTPS Connection Audit",
+                    ))
                     .on_click(cx.listener(|this, _, _, cx| {
                         this.store.toggle_mitm_capture();
                         cx.notify();
@@ -189,12 +165,14 @@ pub fn render_monitor(app: &CoreFlowApp, cx: &mut Context<CoreFlowApp>) -> impl 
                 Button::new("mon-refresh-mitm")
                     .small()
                     .outline()
-                    .child(btn_icon("ico-mon-refresh-mitm", KubaiIconName::RotateCw, cx))
-                    .child(tr(lang, "刷新抓包状态", "Refresh CA"))
+                    .child(btn_icon(
+                        "ico-mon-refresh-mitm",
+                        KubaiIconName::RotateCw,
+                        cx,
+                    ))
+                    .child(tr(lang, "刷新抓包状态", "Refresh Capture"))
                     .on_click(cx.listener(|this, _, _, cx| {
-                        this.store
-                            .bridge
-                            .send(GuiCommand::MitmStatusOrGenerateCa { regenerate: false });
+                        this.store.bridge.send(GuiCommand::MitmCaptureStatus);
                         cx.notify();
                     }))
                     .with_kubai_hover(),
@@ -264,13 +242,12 @@ pub fn render_monitor(app: &CoreFlowApp, cx: &mut Context<CoreFlowApp>) -> impl 
                         .on_click(cx.listener(move |this, idx: &usize, _, cx| {
                             if let Some(&next_tab) = all_tabs.get(*idx) {
                                 this.store.monitor_tab = next_tab;
-                                if next_tab == MonitorTab::HistoryDns && this.store.service_connected
+                                if next_tab == MonitorTab::HistoryDns
+                                    && this.store.service_connected
                                 {
                                     this.store.bridge.send(GuiCommand::RequestAuditSnapshot);
                                 } else if next_tab == MonitorTab::Mitm {
-                                    this.store.bridge.send(
-                                        GuiCommand::MitmStatusOrGenerateCa { regenerate: false },
-                                    );
+                                    this.store.bridge.send(GuiCommand::MitmCaptureStatus);
                                 }
                                 cx.notify();
                             }
@@ -292,7 +269,7 @@ pub fn render_monitor(app: &CoreFlowApp, cx: &mut Context<CoreFlowApp>) -> impl 
                         )))
                         .child(Tab::new().label(format!(
                             "{} ({})",
-                            tr(lang, "HTTPS 抓包与证书", "HTTPS & CA"),
+                            tr(lang, "HTTP 抓包与连接审计", "HTTP Capture & Audit"),
                             captured_len
                         ))),
                 )
@@ -1027,8 +1004,9 @@ pub fn render_monitor(app: &CoreFlowApp, cx: &mut Context<CoreFlowApp>) -> impl 
                                             .to_string();
                                         let src_str = entry.source.clone();
                                         let msg_str = entry.message.clone();
-                                        let copy_line =
-                                            format!("[{ts_str}] [{lvl_text}] [{src_str}] {msg_str}");
+                                        let copy_line = format!(
+                                            "[{ts_str}] [{lvl_text}] [{src_str}] {msg_str}"
+                                        );
 
                                         rows.push(
                                             h_flex()
@@ -1046,7 +1024,9 @@ pub fn render_monitor(app: &CoreFlowApp, cx: &mut Context<CoreFlowApp>) -> impl 
                                                 .hover(|s| s.bg(theme.secondary.opacity(0.32)))
                                                 .on_click(cx.listener(move |this, _, _, cx| {
                                                     cx.write_to_clipboard(
-                                                        ClipboardItem::new_string(copy_line.clone()),
+                                                        ClipboardItem::new_string(
+                                                            copy_line.clone(),
+                                                        ),
                                                     );
                                                     this.store.set_notice(
                                                         tr(
@@ -1104,110 +1084,132 @@ pub fn render_monitor(app: &CoreFlowApp, cx: &mut Context<CoreFlowApp>) -> impl 
 
         MonitorTab::Mitm => {
             let ca = store.mitm_ca.clone().unwrap_or_default();
-            let has_ca = !ca.cert_pem_path.is_empty();
-            let is_trusted = has_ca && ca.system_trusted;
-            let trust_cmd = ca.trust_command.clone();
+            let has_legacy_ca = !ca.cert_pem_path.is_empty();
+            let legacy_trusted = has_legacy_ca && ca.system_trusted;
             let untrust_cmd = ca.untrust_command.clone();
             let cert_path_copy = ca.cert_pem_path.clone();
 
-            let (trust_badge_lbl, trust_badge_col) = if is_trusted {
-                (tr(lang, "系统已信任", "OS Trusted"), theme.success)
-            } else if has_ca {
-                (
-                    tr(lang, "证书未受系统信任", "CA Not Trusted by OS"),
-                    theme.warning,
-                )
-            } else {
-                (
-                    tr(lang, "未签发", "Not Initialized"),
-                    theme.muted_foreground,
-                )
-            };
-
             panel = panel.child(
-                list_row(0, cx)
-                    .child(
-                        h_flex()
-                            .min_w(px(240.))
-                            .flex_1()
-                            .items_center()
-                            .gap_3()
-                            .child(
-                                KubaiIcon::new(
-                                    "ico-mitm-ca",
-                                    if is_trusted {
-                                        KubaiIconName::LockKeyhole
-                                    } else {
-                                        KubaiIconName::ShieldAlert
-                                    },
-                                )
+                list_row(0, cx).child(
+                    h_flex()
+                        .min_w(px(240.))
+                        .flex_1()
+                        .items_center()
+                        .gap_3()
+                        .child(
+                            KubaiIcon::new("ico-mitm-audit", KubaiIconName::ShieldAlert)
                                 .size(px(16.))
-                                .color(if is_trusted {
-                                    theme.success
-                                } else {
-                                    theme.warning
-                                })
+                                .color(theme.primary)
                                 .surface(theme.background),
-                            )
-                            .child(
-                                v_flex()
-                                    .flex_1()
-                                    .min_w_0()
-                                    .gap(px(2.))
-                                    .child(
-                                        h_flex()
-                                            .flex_wrap()
-                                            .items_center()
-                                            .gap_2()
-                                            .child(
-                                                div()
-                                                    .text_sm()
-                                                    .font_medium()
-                                                    .text_color(theme.foreground)
-                                                    .child(tr(
-                                                        lang,
-                                                        "本地 MITM 根证书 (CoreFlow Local Root CA)",
-                                                        "CoreFlow Local Root CA",
-                                                    )),
-                                            )
-                                            .child(status_pill(trust_badge_lbl, trust_badge_col))
-                                            .when(ca.capture_enabled, |el| {
-                                                el.child(status_pill(
-                                                    tr(lang, "抓包监听中", "Capturing"),
-                                                    theme.primary,
-                                                ))
-                                            }),
-                                    )
-                                    .child(
-                                        div()
-                                            .font_family(MONO_FONT)
-                                            .text_xs()
-                                            .text_color(theme.muted_foreground)
-                                            .child(if has_ca {
-                                                format!(
-                                                    "{}: {}  ·  SHA-256: {}",
-                                                    tr(lang, "路径", "Path"),
-                                                    ca.cert_pem_path,
-                                                    ca.cert_fingerprint
-                                                )
-                                            } else {
-                                                tr(
+                        )
+                        .child(
+                            v_flex()
+                                .flex_1()
+                                .min_w_0()
+                                .gap(px(2.))
+                                .child(
+                                    h_flex()
+                                        .flex_wrap()
+                                        .items_center()
+                                        .gap_2()
+                                        .child(
+                                            div()
+                                                .text_sm()
+                                                .font_medium()
+                                                .text_color(theme.foreground)
+                                                .child(tr(
                                                     lang,
-                                                    "尚未初始化本地 CA 根证书，点击右侧「生成/刷新根证书」即可在本机签发",
-                                                    "Local Root CA not generated yet. Click 'Generate / Rotate CA' to issue one locally.",
+                                                    "HTTP 抓包与 HTTPS 连接审计",
+                                                    "HTTP capture & HTTPS connection audit",
+                                                )),
+                                        )
+                                        .when(ca.capture_enabled, |el| {
+                                            el.child(status_pill(
+                                                tr(lang, "抓包监听中", "Capturing"),
+                                                theme.primary,
+                                            ))
+                                        }),
+                                )
+                                .child(
+                                    div()
+                                        .text_xs()
+                                        .text_color(theme.muted_foreground)
+                                        .child(tr(
+                                            lang,
+                                            "明文 HTTP 请求会记录方法、URL、状态码与耗时；HTTPS 流量不会被解密，只记录 CONNECT 目标主机与端口。无需安装任何根证书。",
+                                            "Plaintext HTTP requests are logged with method, URL, status and latency. HTTPS traffic is never decrypted: only the CONNECT target host and port are recorded. No root certificate is required.",
+                                        )),
+                                ),
+                        ),
+                ),
+            );
+
+            if has_legacy_ca {
+                panel = panel.child(
+                    list_row(1, cx)
+                        .child(
+                            h_flex()
+                                .min_w(px(240.))
+                                .flex_1()
+                                .items_center()
+                                .gap_3()
+                                .child(
+                                    KubaiIcon::new("ico-mitm-legacy-ca", KubaiIconName::ShieldAlert)
+                                        .size(px(16.))
+                                        .color(theme.warning)
+                                        .surface(theme.background),
+                                )
+                                .child(
+                                    v_flex()
+                                        .flex_1()
+                                        .min_w_0()
+                                        .gap(px(2.))
+                                        .child(
+                                            h_flex()
+                                                .flex_wrap()
+                                                .items_center()
+                                                .gap_2()
+                                                .child(
+                                                    div()
+                                                        .text_sm()
+                                                        .font_medium()
+                                                        .text_color(theme.foreground)
+                                                        .child(tr(
+                                                            lang,
+                                                            "检测到旧版本生成的本地根证书",
+                                                            "Root CA left by an older release",
+                                                        )),
                                                 )
-                                                .to_string()
-                                            }),
-                                    ),
-                            ),
-                    )
-                    .child(
-                        h_flex()
-                            .flex_wrap()
-                            .items_center()
-                            .gap_2()
-                            .when(has_ca, |el| {
-                                el.child(
+                                                .when(legacy_trusted, |el| {
+                                                    el.child(status_pill(
+                                                        tr(lang, "仍受系统信任", "Still trusted by the OS"),
+                                                        theme.warning,
+                                                    ))
+                                                }),
+                                        )
+                                        .child(
+                                            div()
+                                                .text_xs()
+                                                .text_color(theme.muted_foreground)
+                                                .child(format!(
+                                                    "{}  ·  {}: {}",
+                                                    tr(
+                                                        lang,
+                                                        "CoreFlow 不使用该证书；若曾加入系统信任，建议移除",
+                                                        "CoreFlow does not use it; remove it from the OS trust store if you added it",
+                                                    ),
+                                                    tr(lang, "路径", "Path"),
+                                                    ca.cert_pem_path
+                                                )),
+                                        ),
+                                ),
+                        )
+                        .child(
+                            h_flex()
+                                .flex_wrap()
+                                .items_center()
+                                .gap_2()
+                                .child(
                                     Button::new("mitm-copy-cert-path")
                                         .xsmall()
                                         .ghost()
@@ -1233,37 +1235,17 @@ pub fn render_monitor(app: &CoreFlowApp, cx: &mut Context<CoreFlowApp>) -> impl 
                                         }))
                                         .with_kubai_hover(),
                                 )
-                                .child(
-                                    Button::new("mitm-copy-trust-cmd")
-                                        .xsmall()
-                                        .outline()
-                                        .child(btn_icon(
-                                            "ico-mitm-copy-trust",
-                                            KubaiIconName::Terminal,
-                                            cx,
-                                        ))
-                                        .child(tr(lang, "复制安装信任命令", "Copy Trust Cmd"))
-                                        .on_click(cx.listener(move |this, _, _, cx| {
-                                            cx.write_to_clipboard(ClipboardItem::new_string(
-                                                trust_cmd.clone(),
-                                            ));
-                                            let msg = os_trust_copied_notice(this.store.ui_lang);
-                                            this.store.set_notice(msg, false);
-                                            cx.notify();
-                                        }))
-                                        .with_kubai_hover(),
-                                )
                                 .when(!untrust_cmd.is_empty(), |row| {
                                     row.child(
                                         Button::new("mitm-copy-untrust-cmd")
                                             .xsmall()
-                                            .ghost()
-                                            .child(btn_icon_muted(
+                                            .outline()
+                                            .child(btn_icon(
                                                 "ico-mitm-copy-untrust",
                                                 KubaiIconName::Trash,
                                                 cx,
                                             ))
-                                            .child(tr(lang, "复制移除命令", "Copy Untrust Cmd"))
+                                            .child(tr(lang, "复制移除信任命令", "Copy Removal Command"))
                                             .on_click(cx.listener(move |this, _, _, cx| {
                                                 cx.write_to_clipboard(ClipboardItem::new_string(
                                                     untrust_cmd.clone(),
@@ -1280,30 +1262,10 @@ pub fn render_monitor(app: &CoreFlowApp, cx: &mut Context<CoreFlowApp>) -> impl 
                                             }))
                                             .with_kubai_hover(),
                                     )
-                                })
-                            })
-                            .child(
-                                Button::new("mitm-regen-ca-btn")
-                                    .xsmall()
-                                    .primary()
-                                    .child(btn_icon_primary(
-                                        "ico-mitm-regen-ca",
-                                        KubaiIconName::Key,
-                                        cx,
-                                    ))
-                                    .child(tr(lang, "生成/刷新根证书", "Generate / Rotate CA"))
-                                    .on_click(cx.listener(|this, _, _, cx| {
-                                        this.store.bridge.send(
-                                            GuiCommand::MitmStatusOrGenerateCa {
-                                                regenerate: true,
-                                            },
-                                        );
-                                        cx.notify();
-                                    }))
-                                    .with_kubai_hover(),
-                            ),
-                    ),
-            );
+                                }),
+                        ),
+                );
+            }
 
             let filtered_reqs: Vec<_> = ca
                 .captured_requests
@@ -1406,7 +1368,11 @@ pub fn render_monitor(app: &CoreFlowApp, cx: &mut Context<CoreFlowApp>) -> impl 
                                             .text_xs()
                                             .font_medium()
                                             .text_color(theme.foreground)
-                                            .child(tr(lang, "请求头 (Request Headers)", "Request Headers")),
+                                            .child(tr(
+                                                lang,
+                                                "请求头 (Request Headers)",
+                                                "Request Headers",
+                                            )),
                                     )
                                     .child(
                                         div()
@@ -1431,7 +1397,11 @@ pub fn render_monitor(app: &CoreFlowApp, cx: &mut Context<CoreFlowApp>) -> impl 
                                             .text_xs()
                                             .font_medium()
                                             .text_color(theme.foreground)
-                                            .child(tr(lang, "请求体预览 (Request Body)", "Request Body")),
+                                            .child(tr(
+                                                lang,
+                                                "请求体预览 (Request Body)",
+                                                "Request Body",
+                                            )),
                                     )
                                     .child(
                                         div()
@@ -1511,8 +1481,8 @@ pub fn render_monitor(app: &CoreFlowApp, cx: &mut Context<CoreFlowApp>) -> impl 
                 cap_container = cap_container.child(empty_state_row(
                     tr(
                         lang,
-                        "暂无已捕获的 HTTP / HTTPS 调试报文（信任根证书并开启右上角「开启 HTTP/HTTPS 抓包」后将在此实时显示）",
-                        "No captured HTTP/HTTPS requests yet. Trust the Root CA and enable 'Enable Capture' above to inspect traffic.",
+                        "暂无记录：开启右上角的抓包开关后，明文 HTTP 请求与 HTTPS 连接目标（CONNECT 主机与端口）会在此实时显示",
+                        "Nothing captured yet. Turn on capture above to list plaintext HTTP requests and HTTPS connection targets (CONNECT host and port).",
                     ),
                     cx,
                 ));
@@ -1526,78 +1496,77 @@ pub fn render_monitor(app: &CoreFlowApp, cx: &mut Context<CoreFlowApp>) -> impl 
                     cx,
                 ));
             } else {
-                cap_container =
-                    cap_container.children(filtered_reqs.into_iter().enumerate().map(
-                        |(idx, item)| {
-                            let item_id = item.id.clone();
-                            let code_str = item
-                                .status_code
-                                .map(|c| c.to_string())
-                                .unwrap_or_else(|| "—".to_string());
-                            let code_col = match item.status_code {
-                                Some(200..=299) => theme.success,
-                                Some(300..=399) => theme.primary,
-                                Some(400..=599) => theme.danger,
-                                _ => theme.muted_foreground,
-                            };
-                            let dur_str = item
-                                .duration_ms
-                                .map(|d| format!("{d} ms"))
-                                .unwrap_or_else(|| "—".to_string());
+                cap_container = cap_container.children(filtered_reqs.into_iter().enumerate().map(
+                    |(idx, item)| {
+                        let item_id = item.id.clone();
+                        let code_str = item
+                            .status_code
+                            .map(|c| c.to_string())
+                            .unwrap_or_else(|| "—".to_string());
+                        let code_col = match item.status_code {
+                            Some(200..=299) => theme.success,
+                            Some(300..=399) => theme.primary,
+                            Some(400..=599) => theme.danger,
+                            _ => theme.muted_foreground,
+                        };
+                        let dur_str = item
+                            .duration_ms
+                            .map(|d| format!("{d} ms"))
+                            .unwrap_or_else(|| "—".to_string());
 
-                            list_row(idx, cx)
-                                .id(SharedString::from(format!("mitm-cap-row-{idx}")))
-                                .py_2p5()
-                                .cursor_pointer()
-                                .hover(|s| s.bg(theme.secondary.opacity(0.35)))
-                                .on_click(cx.listener(move |this, _, _, cx| {
-                                    if this.store.selected_mitm_req_id.as_deref()
-                                        == Some(item_id.as_str())
-                                    {
-                                        this.store.selected_mitm_req_id = None;
-                                    } else {
-                                        this.store.selected_mitm_req_id = Some(item_id.clone());
-                                    }
-                                    cx.notify();
-                                }))
-                                .child(
-                                    h_flex()
-                                        .min_w(px(240.))
-                                        .flex_1()
-                                        .items_center()
-                                        .gap_2()
-                                        .child(mono_tag(item.method.clone(), cx))
-                                        .child(status_pill(code_str, code_col))
-                                        .child(
-                                            div()
-                                                .flex_1()
-                                                .min_w_0()
-                                                .truncate()
-                                                .font_family(MONO_FONT)
-                                                .text_xs()
-                                                .text_color(theme.foreground)
-                                                .child(display_host(&item.url)),
-                                        ),
-                                )
-                                .child(
-                                    h_flex()
-                                        .items_center()
-                                        .gap_2()
-                                        .when_some(item.content_type.clone(), |el, ct| {
-                                            el.child(mono_tag(ct, cx))
-                                        })
-                                        .child(
-                                            div()
-                                                .w(px(64.))
-                                                .text_right()
-                                                .font_family(MONO_FONT)
-                                                .text_xs()
-                                                .text_color(theme.muted_foreground)
-                                                .child(dur_str),
-                                        ),
-                                )
-                        },
-                    ));
+                        list_row(idx, cx)
+                            .id(SharedString::from(format!("mitm-cap-row-{idx}")))
+                            .py_2p5()
+                            .cursor_pointer()
+                            .hover(|s| s.bg(theme.secondary.opacity(0.35)))
+                            .on_click(cx.listener(move |this, _, _, cx| {
+                                if this.store.selected_mitm_req_id.as_deref()
+                                    == Some(item_id.as_str())
+                                {
+                                    this.store.selected_mitm_req_id = None;
+                                } else {
+                                    this.store.selected_mitm_req_id = Some(item_id.clone());
+                                }
+                                cx.notify();
+                            }))
+                            .child(
+                                h_flex()
+                                    .min_w(px(240.))
+                                    .flex_1()
+                                    .items_center()
+                                    .gap_2()
+                                    .child(mono_tag(item.method.clone(), cx))
+                                    .child(status_pill(code_str, code_col))
+                                    .child(
+                                        div()
+                                            .flex_1()
+                                            .min_w_0()
+                                            .truncate()
+                                            .font_family(MONO_FONT)
+                                            .text_xs()
+                                            .text_color(theme.foreground)
+                                            .child(display_host(&item.url)),
+                                    ),
+                            )
+                            .child(
+                                h_flex()
+                                    .items_center()
+                                    .gap_2()
+                                    .when_some(item.content_type.clone(), |el, ct| {
+                                        el.child(mono_tag(ct, cx))
+                                    })
+                                    .child(
+                                        div()
+                                            .w(px(64.))
+                                            .text_right()
+                                            .font_family(MONO_FONT)
+                                            .text_xs()
+                                            .text_color(theme.muted_foreground)
+                                            .child(dur_str),
+                                    ),
+                            )
+                    },
+                ));
             }
 
             extra_below = Some(

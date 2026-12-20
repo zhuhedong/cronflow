@@ -111,7 +111,7 @@ pub async fn fetch_remote_subscription(
             Ok(res) => return Ok(res),
             Err(proxy_err) => {
                 tracing::warn!(
-                    "通过本地代理端口 {port} 拉取订阅失败 ({proxy_err})，自动回退直连重试"
+                    "Fetching the subscription through local proxy port {port} failed ({proxy_err}); retrying directly"
                 );
             }
         }
@@ -134,11 +134,20 @@ async fn fetch_subscription_once(
         .header(reqwest::header::ACCEPT, "*/*")
         .send()
         .await
-        .map_err(|e| format!("请求订阅地址失败 ({safe_url}): {}", redact_err(&e)))?;
+        .map_err(|e| {
+            coreflow_ir::trf!(
+                "请求订阅地址失败 ({safe_url}): {}",
+                "Request to the subscription URL failed ({safe_url}): {}",
+                redact_err(&e)
+            )
+        })?;
 
     let status = resp.status();
     if !status.is_success() {
-        return Err(format!("订阅服务器返回异常状态码: HTTP {status}"));
+        return Err(coreflow_ir::trf!(
+            "订阅服务器返回异常状态码: HTTP {status}",
+            "The subscription server returned HTTP {status}"
+        ));
     }
 
     let headers = resp.headers().clone();
@@ -159,7 +168,11 @@ async fn fetch_subscription_once(
     let raw_text = String::from_utf8_lossy(&bytes);
     let body = raw_text.trim_start_matches('\u{feff}').to_string();
     if body.trim().is_empty() {
-        return Err("订阅响应内容为空".to_string());
+        return Err(coreflow_ir::i18n::tr(
+            "订阅响应内容为空",
+            "The subscription response is empty",
+        )
+        .to_string());
     }
 
     Ok(RawFetchedSub {
@@ -207,8 +220,9 @@ pub async fn webdav_upload(
                     let safe_col = Url::parse(col_url)
                         .map(|u| redact_url_for_log(&u))
                         .unwrap_or_else(|_| col_url.clone());
-                    return Err(format!(
+                    return Err(coreflow_ir::trf!(
                         "WebDAV 认证或权限被拒绝 (MKCOL {safe_col} -> HTTP {})",
+                        "WebDAV authentication or permission denied (MKCOL {safe_col} -> HTTP {})",
                         resp.status()
                     ));
                 }
@@ -224,15 +238,19 @@ pub async fn webdav_upload(
         put_req = put_req.basic_auth(username, Some(password));
     }
 
-    let resp = put_req
-        .send()
-        .await
-        .map_err(|e| format!("WebDAV PUT 上传失败 ({safe_target}): {}", redact_err(&e)))?;
+    let resp = put_req.send().await.map_err(|e| {
+        coreflow_ir::trf!(
+            "WebDAV PUT 上传失败 ({safe_target}): {}",
+            "WebDAV PUT upload failed ({safe_target}): {}",
+            redact_err(&e)
+        )
+    })?;
 
     let status = resp.status();
     if status.is_success() || status.as_u16() == 201 || status.as_u16() == 204 {
-        Ok(format!(
+        Ok(coreflow_ir::trf!(
             "WebDAV 备份上传成功（{} 字节 -> {}）",
+            "WebDAV backup uploaded ({} bytes -> {})",
             content.len(),
             safe_target
         ))
@@ -246,9 +264,16 @@ pub async fn webdav_upload(
             .take(160)
             .collect();
         if snippet.trim().is_empty() {
-            Err(format!("WebDAV 上传失败: HTTP {status}"))
+            Err(coreflow_ir::trf!(
+                "WebDAV 上传失败: HTTP {status}",
+                "WebDAV upload failed: HTTP {status}"
+            ))
         } else {
-            Err(format!("WebDAV 上传失败: HTTP {status} ({})", snippet.trim()))
+            Err(coreflow_ir::trf!(
+                "WebDAV 上传失败: HTTP {status} ({})",
+                "WebDAV upload failed: HTTP {status} ({})",
+                snippet.trim()
+            ))
         }
     }
 }
@@ -273,14 +298,20 @@ pub async fn webdav_download(
         get_req = get_req.basic_auth(username, Some(password));
     }
 
-    let resp = get_req
-        .send()
-        .await
-        .map_err(|e| format!("WebDAV GET 下载失败 ({safe_target}): {}", redact_err(&e)))?;
+    let resp = get_req.send().await.map_err(|e| {
+        coreflow_ir::trf!(
+            "WebDAV GET 下载失败 ({safe_target}): {}",
+            "WebDAV GET download failed ({safe_target}): {}",
+            redact_err(&e)
+        )
+    })?;
 
     let status = resp.status();
     if !status.is_success() {
-        return Err(format!("WebDAV 下载失败 ({safe_target}): HTTP {status}"));
+        return Err(coreflow_ir::trf!(
+            "WebDAV 下载失败 ({safe_target}): HTTP {status}",
+            "WebDAV download failed ({safe_target}): HTTP {status}"
+        ));
     }
 
     read_response_capped(resp, MAX_SUB_BODY_BYTES).await
@@ -296,13 +327,20 @@ fn enforce_webdav_transport_security(
         || !url.username().is_empty()
         || url.password().is_some();
     if has_creds && url.scheme() != "https" && !is_loopback_url(url) {
-        return Err("安全拦截：携带凭证的 WebDAV 同步仅允许使用 HTTPS 加密通道".to_string());
+        return Err(coreflow_ir::i18n::tr(
+            "安全拦截：携带凭证的 WebDAV 同步仅允许使用 HTTPS 加密通道",
+            "Blocked: WebDAV sync with credentials requires HTTPS",
+        )
+        .to_string());
     }
     Ok(())
 }
 
 /// Resolves the full WebDAV target resource URL and any intermediate `MKCOL` collection URLs.
-pub fn build_webdav_urls(base_url: &str, remote_path: &str) -> Result<(String, Vec<String>), String> {
+pub fn build_webdav_urls(
+    base_url: &str,
+    remote_path: &str,
+) -> Result<(String, Vec<String>), String> {
     let mut parsed = validate_http_url(base_url)?;
     let clean_rel = remote_path.trim().trim_start_matches('/');
     if clean_rel.is_empty() {
@@ -322,7 +360,10 @@ pub fn build_webdav_urls(base_url: &str, remote_path: &str) -> Result<(String, V
     let mut encoded_segments: Vec<String> = Vec::with_capacity(raw_segments.len());
     for seg in raw_segments {
         if seg == "." || seg == ".." || seg.contains('\\') {
-            return Err(format!("WebDAV 远程路径包含非法目录穿越段: {seg}"));
+            return Err(coreflow_ir::trf!(
+                "WebDAV 远程路径包含非法目录穿越段: {seg}",
+                "The WebDAV remote path contains an illegal traversal segment: {seg}"
+            ));
         }
         encoded_segments.push(utf8_percent_encode(seg, PATH_SEG_ENCODE_SET).to_string());
     }
@@ -428,7 +469,7 @@ pub async fn download_rule_or_geo_asset_verified(
                 Ok(done) => return Ok(done),
                 Err(proxy_err) => {
                     tracing::warn!(
-                        "通过代理端口 {port} 下载资产失败 ({}: {proxy_err})，尝试直连",
+                        "Downloading the asset through proxy port {port} failed ({}: {proxy_err}); retrying directly",
                         redact_url_for_log(&parsed_url)
                     );
                 }
@@ -448,8 +489,9 @@ fn validate_safe_dest_path(dest_path: &Path) -> Result<(), String> {
         .components()
         .any(|c| matches!(c, Component::ParentDir))
     {
-        return Err(format!(
+        return Err(coreflow_ir::trf!(
             "安全拦截：资产下载目标路径包含非法目录穿越段 ({})",
+            "Blocked: the asset download path contains an illegal traversal segment ({})",
             dest_path.display()
         ));
     }
@@ -463,12 +505,20 @@ async fn download_asset_once(
     expected_sha256: Option<&str>,
 ) -> Result<(u64, String), String> {
     validate_safe_dest_path(dest_path)?;
-    let parent_dir = dest_path
-        .parent()
-        .ok_or_else(|| format!("目标路径缺少父目录: {}", dest_path.display()))?;
-    tokio::fs::create_dir_all(parent_dir)
-        .await
-        .map_err(|e| format!("创建资产目录失败 ({}): {e}", parent_dir.display()))?;
+    let parent_dir = dest_path.parent().ok_or_else(|| {
+        coreflow_ir::trf!(
+            "目标路径缺少父目录: {}",
+            "The target path has no parent directory: {}",
+            dest_path.display()
+        )
+    })?;
+    tokio::fs::create_dir_all(parent_dir).await.map_err(|e| {
+        coreflow_ir::trf!(
+            "创建资产目录失败 ({}): {e}",
+            "Failed to create the asset directory ({}): {e}",
+            parent_dir.display()
+        )
+    })?;
 
     validate_url_target_safety(url)?;
     let allow_local = is_explicit_local_url(url);
@@ -479,63 +529,76 @@ async fn download_asset_once(
         allow_local,
     )?;
     let safe_url = redact_url_for_log(url);
-    let resp = client
-        .get(url.clone())
-        .send()
-        .await
-        .map_err(|e| format!("请求资产失败 ({safe_url}): {}", redact_err(&e)))?;
+    let resp = client.get(url.clone()).send().await.map_err(|e| {
+        coreflow_ir::trf!(
+            "请求资产失败 ({safe_url}): {}",
+            "Asset request failed ({safe_url}): {}",
+            redact_err(&e)
+        )
+    })?;
 
     let status = resp.status();
     if !status.is_success() {
-        return Err(format!("下载资产返回异常状态码 ({safe_url}): HTTP {status}"));
+        return Err(coreflow_ir::trf!(
+            "下载资产返回异常状态码 ({safe_url}): HTTP {status}",
+            "Asset download returned HTTP {status} ({safe_url})"
+        ));
     }
 
     let tmp_path = temp_part_path(dest_path);
     let write_res: Result<(u64, String), String> = async {
         let mut file = tokio::fs::File::create(&tmp_path)
             .await
-            .map_err(|e| format!("创建临时下载文件失败 ({}): {e}", tmp_path.display()))?;
+            .map_err(|e| coreflow_ir::trf!("创建临时下载文件失败 ({}): {e}",
+"Failed to create the temporary download file ({}): {e}", tmp_path.display()))?;
 
         let mut hasher = Sha256::new();
         let mut total_bytes: u64 = 0;
         let mut stream = resp.bytes_stream();
 
         while let Some(chunk_res) = stream.next().await {
-            let chunk = chunk_res.map_err(|e| format!("读取资产数据流中断: {e}"))?;
+            let chunk = chunk_res.map_err(|e| coreflow_ir::trf!("读取资产数据流中断: {e}",
+"The asset download stream was interrupted: {e}"))?;
             total_bytes = total_bytes.saturating_add(chunk.len() as u64);
             if total_bytes > MAX_ASSET_BYTES {
-                return Err(format!("下载文件超过安全上限 ({MAX_ASSET_BYTES} bytes)"));
+                return Err(coreflow_ir::trf!("下载文件超过安全上限 ({MAX_ASSET_BYTES} bytes)",
+"The download exceeds the safety limit ({MAX_ASSET_BYTES} bytes)"));
             }
             hasher.update(&chunk);
             file.write_all(&chunk)
                 .await
-                .map_err(|e| format!("写入资产临时文件失败: {e}"))?;
+                .map_err(|e| coreflow_ir::trf!("写入资产临时文件失败: {e}",
+"Failed to write the temporary asset file: {e}"))?;
         }
 
         if total_bytes == 0 {
-            return Err("下载到的资产文件为空 (0 bytes)".to_string());
+            return Err(coreflow_ir::i18n::tr("下载到的资产文件为空 (0 bytes)", "The downloaded asset is empty (0 bytes)").to_string());
         }
 
         file.flush()
             .await
-            .map_err(|e| format!("刷新文件缓存失败: {e}"))?;
+            .map_err(|e| coreflow_ir::trf!("刷新文件缓存失败: {e}",
+"Failed to flush the file: {e}"))?;
         file.sync_all()
             .await
-            .map_err(|e| format!("落盘同步文件失败: {e}"))?;
+            .map_err(|e| coreflow_ir::trf!("落盘同步文件失败: {e}",
+"Failed to sync the file to disk: {e}"))?;
         drop(file);
 
         let sha256_hex = hex::encode(hasher.finalize());
         if let Some(expected) = expected_sha256.map(str::trim).filter(|s| !s.is_empty())
             && !sha256_hex.eq_ignore_ascii_case(expected)
         {
-            return Err(format!(
-                "资产 SHA-256 校验失败（预期 {expected}，实际 {sha256_hex}），已拒绝落盘"
+            return Err(coreflow_ir::trf!(
+                "资产 SHA-256 校验失败（预期 {expected}，实际 {sha256_hex}），已拒绝落盘",
+"Asset SHA-256 mismatch (expected {expected}, got {sha256_hex}); the file was rejected"
             ));
         }
 
         tokio::fs::rename(&tmp_path, dest_path)
             .await
-            .map_err(|e| format!("原子替换目标资产文件失败 ({}): {e}", dest_path.display()))?;
+            .map_err(|e| coreflow_ir::trf!("原子替换目标资产文件失败 ({}): {e}",
+"Failed to atomically replace the asset file ({}): {e}", dest_path.display()))?;
 
         Ok((total_bytes, sha256_hex))
     }
@@ -551,10 +614,14 @@ async fn download_asset_once(
 // ─── Internal Helpers ───────────────────────────────────────────────────────
 
 fn validate_http_url(raw: &str) -> Result<Url, String> {
-    let parsed = Url::parse(raw.trim()).map_err(|e| format!("无效的 URL: {e}"))?;
+    let parsed = Url::parse(raw.trim())
+        .map_err(|e| coreflow_ir::trf!("无效的 URL: {e}", "Invalid URL: {e}"))?;
     match parsed.scheme() {
         "http" | "https" if parsed.host_str().is_some() => Ok(parsed),
-        other => Err(format!("不支持的 URL 协议 ({other}://)，仅支持 http/https")),
+        other => Err(coreflow_ir::trf!(
+            "不支持的 URL 协议 ({other}://)，仅支持 http/https",
+            "Unsupported URL scheme ({other}://); only http/https are allowed"
+        )),
     }
 }
 
@@ -666,14 +733,15 @@ fn is_explicit_local_url(url: &Url) -> bool {
 
 fn validate_url_target_safety(url: &Url) -> Result<(), String> {
     let Some(host) = url.host_str() else {
-        return Err("URL 缺少主机名".to_string());
+        return Err(coreflow_ir::i18n::tr("URL 缺少主机名", "The URL has no host").to_string());
     };
     let clean = host.trim_matches(|c| c == '[' || c == ']');
     if let Ok(ip) = clean.parse::<IpAddr>()
         && is_always_forbidden_ip(ip)
     {
-        return Err(format!(
-            "安全拦截：禁止访问云元数据、链路本地或保留地址 ({ip})"
+        return Err(coreflow_ir::trf!(
+            "安全拦截：禁止访问云元数据、链路本地或保留地址 ({ip})",
+            "Blocked: cloud metadata, link-local and reserved addresses are not allowed ({ip})"
         ));
     }
     Ok(())
@@ -699,14 +767,20 @@ impl Resolve for SafeDnsResolver {
                 if is_always_forbidden_ip(ip) {
                     return Err(Box::new(std::io::Error::new(
                         std::io::ErrorKind::PermissionDenied,
-                        format!("安全拦截：域名 {host} 解析至受禁元数据/保留地址 {ip}"),
+                        coreflow_ir::trf!(
+                            "安全拦截：域名 {host} 解析至受禁元数据/保留地址 {ip}",
+                            "Blocked: {host} resolves to a forbidden metadata/reserved address {ip}"
+                        ),
                     ))
                         as Box<dyn std::error::Error + Send + Sync>);
                 }
                 if !allow_local && is_non_public_ip(ip) {
                     return Err(Box::new(std::io::Error::new(
                         std::io::ErrorKind::PermissionDenied,
-                        format!("安全拦截：公网域名 {host} 解析至本机或内网地址 {ip} (疑似 DNS Rebinding)"),
+                        coreflow_ir::trf!(
+                            "安全拦截：公网域名 {host} 解析至本机或内网地址 {ip} (疑似 DNS Rebinding)",
+                            "Blocked: public domain {host} resolves to a local or private address {ip} (possible DNS rebinding)"
+                        ),
                     ))
                         as Box<dyn std::error::Error + Send + Sync>);
                 }
@@ -715,7 +789,10 @@ impl Resolve for SafeDnsResolver {
             if safe_addrs.is_empty() {
                 return Err(Box::new(std::io::Error::new(
                     std::io::ErrorKind::NotFound,
-                    format!("DNS 未返回可用地址 ({host})"),
+                    coreflow_ir::trf!(
+                        "DNS 未返回可用地址 ({host})",
+                        "DNS returned no usable address ({host})"
+                    ),
                 ))
                     as Box<dyn std::error::Error + Send + Sync>);
             }
@@ -733,24 +810,39 @@ fn build_sync_client(
 ) -> Result<reqwest::Client, String> {
     let redirect_policy = reqwest::redirect::Policy::custom(move |attempt| {
         if attempt.previous().len() >= 8 {
-            return attempt.error("重定向次数超过安全上限 (8)");
+            return attempt.error(coreflow_ir::i18n::tr(
+                "重定向次数超过安全上限 (8)",
+                "Too many redirects (limit 8)",
+            ));
         }
         let next = attempt.url();
         if !matches!(next.scheme(), "http" | "https") {
-            return attempt.error("拦截向非 http/https 协议的重定向");
+            return attempt.error(coreflow_ir::i18n::tr(
+                "拦截向非 http/https 协议的重定向",
+                "Blocked a redirect to a non-http/https scheme",
+            ));
         }
         let prev_was_https = attempt
             .previous()
             .last()
             .is_some_and(|u| u.scheme() == "https");
         if prev_was_https && next.scheme() != "https" {
-            return attempt.error("安全拦截：禁止从 HTTPS 加密连接降级重定向至明文 HTTP");
+            return attempt.error(coreflow_ir::i18n::tr(
+                "安全拦截：禁止从 HTTPS 加密连接降级重定向至明文 HTTP",
+                "Blocked: redirect from HTTPS down to plaintext HTTP",
+            ));
         }
         if is_always_forbidden_url(next) {
-            return attempt.error("安全拦截：禁止重定向至云元数据或保留地址");
+            return attempt.error(coreflow_ir::i18n::tr(
+                "安全拦截：禁止重定向至云元数据或保留地址",
+                "Blocked: redirect to a cloud metadata or reserved address",
+            ));
         }
         if !allow_local_redirects && is_non_public_url(next) {
-            return attempt.error("安全拦截：禁止公网地址重定向至本机或内网 IP");
+            return attempt.error(coreflow_ir::i18n::tr(
+                "安全拦截：禁止公网地址重定向至本机或内网 IP",
+                "Blocked: redirect from a public address to a local or private IP",
+            ));
         }
         attempt.follow()
     });
@@ -766,19 +858,29 @@ fn build_sync_client(
 
     if let Some(port) = proxy_port.filter(|&p| p > 0) {
         let socks_url = format!("socks5h://127.0.0.1:{port}");
-        let proxy = reqwest::Proxy::all(&socks_url)
-            .map_err(|e| format!("代理配置无效 ({socks_url}): {e}"))?;
+        let proxy = reqwest::Proxy::all(&socks_url).map_err(|e| {
+            coreflow_ir::trf!(
+                "代理配置无效 ({socks_url}): {e}",
+                "Invalid proxy configuration ({socks_url}): {e}"
+            )
+        })?;
         builder = builder.proxy(proxy);
     } else {
         builder = builder.no_proxy();
     }
 
-    builder
-        .build()
-        .map_err(|e| format!("构建同步 HTTP 客户端失败: {e}"))
+    builder.build().map_err(|e| {
+        coreflow_ir::trf!(
+            "构建同步 HTTP 客户端失败: {e}",
+            "Failed to build the HTTP client: {e}"
+        )
+    })
 }
 
-fn find_header_case_insensitive(headers: &reqwest::header::HeaderMap, target: &str) -> Option<String> {
+fn find_header_case_insensitive(
+    headers: &reqwest::header::HeaderMap,
+    target: &str,
+) -> Option<String> {
     if let Some(val) = headers.get(target)
         && let Ok(s) = val.to_str()
     {
@@ -805,23 +907,30 @@ fn decode_profile_title(raw: &str) -> Option<String> {
         && let Ok(decoded) = base64::engine::general_purpose::STANDARD
             .decode(b64.trim())
             .or_else(|_| base64::engine::general_purpose::URL_SAFE_NO_PAD.decode(b64.trim()))
-            && let Ok(text) = String::from_utf8(decoded)
-            && !text.trim().is_empty()
-        {
-            return Some(text.trim().to_string());
-        }
+        && let Ok(text) = String::from_utf8(decoded)
+        && !text.trim().is_empty()
+    {
+        return Some(text.trim().to_string());
+    }
     Some(trimmed.to_string())
 }
 
-async fn read_response_capped(mut resp: reqwest::Response, max_bytes: usize) -> Result<Vec<u8>, String> {
+async fn read_response_capped(
+    mut resp: reqwest::Response,
+    max_bytes: usize,
+) -> Result<Vec<u8>, String> {
     let mut out = Vec::new();
-    while let Some(chunk) = resp
-        .chunk()
-        .await
-        .map_err(|e| format!("读取 HTTP 响应体失败: {e}"))?
-    {
+    while let Some(chunk) = resp.chunk().await.map_err(|e| {
+        coreflow_ir::trf!(
+            "读取 HTTP 响应体失败: {e}",
+            "Failed to read the HTTP response body: {e}"
+        )
+    })? {
         if out.len().saturating_add(chunk.len()) > max_bytes {
-            return Err(format!("响应体超过最大限制 ({max_bytes} bytes)"));
+            return Err(coreflow_ir::trf!(
+                "响应体超过最大限制 ({max_bytes} bytes)",
+                "The response body exceeds the limit ({max_bytes} bytes)"
+            ));
         }
         out.extend_from_slice(&chunk);
     }

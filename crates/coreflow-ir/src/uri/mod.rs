@@ -67,7 +67,9 @@ pub fn extract_subscription_deep_link(raw: &str) -> Option<String> {
 pub fn parse_share_link(raw: &str) -> Result<StandaloneNode> {
     let trimmed = raw.trim();
     if trimmed.is_empty() {
-        return Err(IrError::InvalidShareLink("空链接".to_string()));
+        return Err(IrError::InvalidShareLink(
+            crate::i18n::tr("空链接", "Empty link").to_string(),
+        ));
     }
     if trimmed.contains("[Interface]") && trimmed.contains("[Peer]") {
         return parse_wireguard_conf(trimmed);
@@ -105,8 +107,9 @@ pub fn parse_share_link(raw: &str) -> Result<StandaloneNode> {
     } else if lower.starts_with("ssh://") {
         parse_ssh(trimmed)
     } else {
-        Err(IrError::InvalidShareLink(format!(
+        Err(IrError::InvalidShareLink(crate::trf!(
             "不支持的协议头: {}",
+            "Unsupported scheme: {}",
             trimmed.chars().take(24).collect::<String>()
         )))
     }
@@ -116,7 +119,11 @@ pub fn parse_share_link(raw: &str) -> Result<StandaloneNode> {
 pub fn parse_share_links_batch(text: &str) -> Vec<Result<StandaloneNode>> {
     if text.len() > MAX_BATCH_INPUT_BYTES {
         return vec![Err(IrError::InvalidShareLink(
-            "批量导入内容超过 16 MiB 大小限制".to_string(),
+            crate::i18n::tr(
+                "批量导入内容超过 16 MiB 大小限制",
+                "The batch import exceeds the 16 MiB limit",
+            )
+            .to_string(),
         ))];
     }
     let trimmed = text.trim();
@@ -238,7 +245,10 @@ pub fn to_share_link(node: &StandaloneNode) -> Result<String> {
         }
         ProtocolConfig::TuicV5(cfg) => {
             let mut params = vec![
-                ("congestion_control".to_string(), cfg.congestion_control.clone()),
+                (
+                    "congestion_control".to_string(),
+                    cfg.congestion_control.clone(),
+                ),
                 ("udp_relay_mode".to_string(), cfg.udp_relay_mode.clone()),
             ];
             if cfg.zero_rtt {
@@ -322,8 +332,7 @@ pub fn to_share_link(node: &StandaloneNode) -> Result<String> {
                     percent_encode(&cfg.password)
                 )
             } else {
-                general_purpose::URL_SAFE_NO_PAD
-                    .encode(format!("{}:{}", cfg.method, cfg.password))
+                general_purpose::URL_SAFE_NO_PAD.encode(format!("{}:{}", cfg.method, cfg.password))
             };
             let mut params = Vec::new();
             if let Some(plugin) = &cfg.plugin {
@@ -421,7 +430,10 @@ pub fn to_share_link(node: &StandaloneNode) -> Result<String> {
             } else {
                 format!("?{}", encode_query(&params))
             };
-            Ok(format!("socks5://{auth}{host}:{}{query}#{name_enc}", node.port))
+            Ok(format!(
+                "socks5://{auth}{host}:{}{query}#{name_enc}",
+                node.port
+            ))
         }
         ProtocolConfig::Vmess(cfg) => {
             let (net, typ, host_val, path_val) = match &cfg.transport {
@@ -586,7 +598,10 @@ pub fn to_share_link(node: &StandaloneNode) -> Result<String> {
             } else {
                 format!("?{}", encode_query(&params))
             };
-            Ok(format!("ssh://{auth}{host}:{}{query}#{name_enc}", node.port))
+            Ok(format!(
+                "ssh://{auth}{host}:{}{query}#{name_enc}",
+                node.port
+            ))
         }
         ProtocolConfig::Ssr(cfg) => {
             let pw_b64 = general_purpose::URL_SAFE_NO_PAD.encode(cfg.password.as_bytes());
@@ -631,8 +646,9 @@ pub fn to_share_link(node: &StandaloneNode) -> Result<String> {
         }
         ProtocolConfig::Snell(cfg) => {
             if !(3..=5).contains(&cfg.version) {
-                return Err(IrError::InvalidShareLink(format!(
+                return Err(IrError::InvalidShareLink(crate::trf!(
                     "Snell 协议版本仅支持 v3–v5，当前为 v{}",
+                    "Snell supports protocol v3-v5 only, got v{}",
                     cfg.version
                 )));
             }
@@ -771,7 +787,9 @@ fn parse_vless(raw: &str) -> Result<StandaloneNode> {
     let url = parse_url_with_flex_userinfo(raw)?;
     let uuid = percent_decode(url.username());
     if uuid.is_empty() {
-        return Err(IrError::InvalidShareLink("VLESS 缺少 UUID".to_string()));
+        return Err(IrError::InvalidShareLink(
+            crate::i18n::tr("VLESS 缺少 UUID", "VLESS is missing the UUID").to_string(),
+        ));
     }
     let (server, port) = extract_host_port(&url, 443)?;
     let q = query_map(&url);
@@ -832,7 +850,13 @@ fn parse_hysteria2(raw: &str) -> Result<StandaloneNode> {
         None => percent_decode(url.username()),
     };
     if password.is_empty() {
-        return Err(IrError::InvalidShareLink("Hysteria2 缺少鉴权密码".to_string()));
+        return Err(IrError::InvalidShareLink(
+            crate::i18n::tr(
+                "Hysteria2 缺少鉴权密码",
+                "Hysteria2 is missing the password",
+            )
+            .to_string(),
+        ));
     }
     let (server, port) = extract_host_port(&url, 443)?;
     let q = query_map(&url);
@@ -906,7 +930,9 @@ fn parse_tuic(raw: &str) -> Result<StandaloneNode> {
     let uuid = percent_decode(url.username());
     let password = url.password().map(percent_decode).unwrap_or_default();
     if uuid.is_empty() {
-        return Err(IrError::InvalidShareLink("TUIC v5 缺少 UUID".to_string()));
+        return Err(IrError::InvalidShareLink(
+            crate::i18n::tr("TUIC v5 缺少 UUID", "TUIC v5 is missing the UUID").to_string(),
+        ));
     }
     let (server, port) = extract_host_port(&url, 443)?;
     let q = query_map(&url);
@@ -968,7 +994,9 @@ fn parse_anytls(raw: &str) -> Result<StandaloneNode> {
         None => percent_decode(url.username()),
     };
     if password.is_empty() {
-        return Err(IrError::InvalidShareLink("AnyTLS 缺少鉴权密码".to_string()));
+        return Err(IrError::InvalidShareLink(
+            crate::i18n::tr("AnyTLS 缺少鉴权密码", "AnyTLS is missing the password").to_string(),
+        ));
     }
     let (server, port) = extract_host_port(&url, 443)?;
     let q = query_map(&url);
@@ -1037,7 +1065,11 @@ fn parse_shadowsocks(raw: &str) -> Result<StandaloneNode> {
             decoded
                 .split_once(':')
                 .map(|(m, p)| (m.to_string(), p.to_string()))
-                .ok_or_else(|| IrError::InvalidShareLink("SS 用户信息格式无效".to_string()))?
+                .ok_or_else(|| {
+                    IrError::InvalidShareLink(
+                        crate::i18n::tr("SS 用户信息格式无效", "Invalid SS user info").to_string(),
+                    )
+                })?
         };
         let (plugin, plugin_opts) = match q.get("plugin") {
             Some(p) => match p.split_once(';') {
@@ -1066,13 +1098,22 @@ fn parse_shadowsocks(raw: &str) -> Result<StandaloneNode> {
         // Legacy full-base64 format: ss://base64(method:password@host:port)#name
         let decoded = String::from_utf8(decode_base64_flex(main_part)?)
             .map_err(|e| IrError::InvalidShareLink(e.to_string()))?;
-        let (cred, hostport) = decoded
-            .rsplit_once('@')
-            .ok_or_else(|| IrError::InvalidShareLink("旧版 SS 链接缺少 @".to_string()))?;
-        let (method, password) = cred
-            .split_once(':')
-            .ok_or_else(|| IrError::InvalidShareLink("旧版 SS 链接缺少加密方式".to_string()))?;
-        let (server_clean, port) = split_host_port_strict(hostport, "旧版 SS")?;
+        let (cred, hostport) = decoded.rsplit_once('@').ok_or_else(|| {
+            IrError::InvalidShareLink(
+                crate::i18n::tr("旧版 SS 链接缺少 @", "Legacy SS link is missing @").to_string(),
+            )
+        })?;
+        let (method, password) = cred.split_once(':').ok_or_else(|| {
+            IrError::InvalidShareLink(
+                crate::i18n::tr(
+                    "旧版 SS 链接缺少加密方式",
+                    "Legacy SS link is missing the cipher",
+                )
+                .to_string(),
+            )
+        })?;
+        let (server_clean, port) =
+            split_host_port_strict(hostport, crate::i18n::tr("旧版 SS", "Legacy SS"))?;
         let name = fragment
             .filter(|s| !s.is_empty())
             .unwrap_or_else(|| format!("SS-{server_clean}"));
@@ -1107,7 +1148,11 @@ fn parse_wireguard_uri(raw: &str) -> Result<StandaloneNode> {
         .unwrap_or_default();
     if private_key.is_empty() || peer_public_key.is_empty() {
         return Err(IrError::InvalidShareLink(
-            "WireGuard 链接缺少私钥或对端公钥".to_string(),
+            crate::i18n::tr(
+                "WireGuard 链接缺少私钥或对端公钥",
+                "The WireGuard link is missing the private key or peer public key",
+            )
+            .to_string(),
         ));
     }
     let local_addresses = {
@@ -1201,7 +1246,11 @@ fn parse_wireguard_conf(conf: &str) -> Result<StandaloneNode> {
 
     if private_key.is_empty() || peer_public_key.is_empty() || endpoint.is_empty() {
         return Err(IrError::InvalidShareLink(
-            "WireGuard .conf 缺少 PrivateKey / PublicKey / Endpoint".to_string(),
+            crate::i18n::tr(
+                "WireGuard .conf 缺少 PrivateKey / PublicKey / Endpoint",
+                "The WireGuard .conf is missing PrivateKey / PublicKey / Endpoint",
+            )
+            .to_string(),
         ));
     }
     let (server, port) = split_host_port_strict(&endpoint, "WireGuard Endpoint")?;
@@ -1231,7 +1280,9 @@ fn parse_trojan(raw: &str) -> Result<StandaloneNode> {
         None => percent_decode(url.username()),
     };
     if password.is_empty() {
-        return Err(IrError::InvalidShareLink("Trojan 缺少密码".to_string()));
+        return Err(IrError::InvalidShareLink(
+            crate::i18n::tr("Trojan 缺少密码", "Trojan is missing the password").to_string(),
+        ));
     }
     let (server, port) = extract_host_port(&url, 443)?;
     let q = query_map(&url);
@@ -1339,7 +1390,9 @@ fn parse_vmess(raw: &str) -> Result<StandaloneNode> {
         let url = parse_url_with_flex_userinfo(raw)?;
         let uuid = percent_decode(url.username());
         if uuid.is_empty() {
-            return Err(IrError::InvalidShareLink("VMess 缺少 UUID".to_string()));
+            return Err(IrError::InvalidShareLink(
+                crate::i18n::tr("VMess 缺少 UUID", "VMess is missing the UUID").to_string(),
+            ));
         }
         let (server, port) = extract_host_port(&url, 443)?;
         let q = query_map(&url);
@@ -1351,20 +1404,18 @@ fn parse_vmess(raw: &str) -> Result<StandaloneNode> {
             .unwrap_or(0);
 
         let security_param = q.get("security").map(String::as_str);
-        let reality =
-            if security_param.is_some_and(|s| s.eq_ignore_ascii_case("reality")) {
-                Some(RealityConfig {
-                    public_key: q.get("pbk").cloned().unwrap_or_default(),
-                    short_id: q.get("sid").cloned().unwrap_or_default(),
-                    spider_x: q.get("spx").cloned(),
-                })
-            } else {
-                None
-            };
+        let reality = if security_param.is_some_and(|s| s.eq_ignore_ascii_case("reality")) {
+            Some(RealityConfig {
+                public_key: q.get("pbk").cloned().unwrap_or_default(),
+                short_id: q.get("sid").cloned().unwrap_or_default(),
+                spider_x: q.get("spx").cloned(),
+            })
+        } else {
+            None
+        };
 
         let tls_enabled = is_truthy(q.get("tls"))
-            || q.get("tls")
-                .is_some_and(|s| s.eq_ignore_ascii_case("tls"))
+            || q.get("tls").is_some_and(|s| s.eq_ignore_ascii_case("tls"))
             || security_param.is_some_and(|s| s.eq_ignore_ascii_case("tls"))
             || reality.is_some();
 
@@ -1423,16 +1474,40 @@ fn parse_vmess(raw: &str) -> Result<StandaloneNode> {
 
     // Standard Base64 JSON format: vmess://base64({v, ps, add, port, id, aid, scy, net, type, host, path, tls, sni, alpn, fp, ...})
     let decoded = decode_base64_flex(before_hash)?;
-    let v: serde_json::Value = serde_json::from_slice(&decoded)
-        .map_err(|e| IrError::InvalidShareLink(format!("VMess JSON 解析失败: {e}")))?;
+    let v: serde_json::Value = serde_json::from_slice(&decoded).map_err(|e| {
+        IrError::InvalidShareLink(crate::trf!(
+            "VMess JSON 解析失败: {e}",
+            "Failed to parse the VMess JSON: {e}"
+        ))
+    })?;
 
-    let server = json_non_empty_str(&v, "add")
-        .ok_or_else(|| IrError::InvalidShareLink("VMess JSON 缺少 add 服务器地址".to_string()))?;
-    let port = json_u16(&v, "port")
-        .filter(|&p| p > 0)
-        .ok_or_else(|| IrError::InvalidShareLink("VMess JSON 缺少有效 port".to_string()))?;
-    let uuid = json_non_empty_str(&v, "id")
-        .ok_or_else(|| IrError::InvalidShareLink("VMess JSON 缺少 id (UUID)".to_string()))?;
+    let server = json_non_empty_str(&v, "add").ok_or_else(|| {
+        IrError::InvalidShareLink(
+            crate::i18n::tr(
+                "VMess JSON 缺少 add 服务器地址",
+                "The VMess JSON is missing the add server address",
+            )
+            .to_string(),
+        )
+    })?;
+    let port = json_u16(&v, "port").filter(|&p| p > 0).ok_or_else(|| {
+        IrError::InvalidShareLink(
+            crate::i18n::tr(
+                "VMess JSON 缺少有效 port",
+                "The VMess JSON is missing a valid port",
+            )
+            .to_string(),
+        )
+    })?;
+    let uuid = json_non_empty_str(&v, "id").ok_or_else(|| {
+        IrError::InvalidShareLink(
+            crate::i18n::tr(
+                "VMess JSON 缺少 id (UUID)",
+                "The VMess JSON is missing id (UUID)",
+            )
+            .to_string(),
+        )
+    })?;
     let alter_id = json_u16(&v, "aid")
         .or_else(|| json_u16(&v, "alterId"))
         .unwrap_or(0);
@@ -1870,15 +1945,23 @@ fn apply_dial_opt_params(q: &HashMap<String, String>, opts: &mut NodeDialOptions
 fn extract_host_port(url: &Url, default_port: u16) -> Result<(String, u16)> {
     let host = url
         .host_str()
-        .ok_or_else(|| IrError::InvalidShareLink("缺少服务器地址".to_string()))?
+        .ok_or_else(|| {
+            IrError::InvalidShareLink(
+                crate::i18n::tr("缺少服务器地址", "Missing server address").to_string(),
+            )
+        })?
         .trim_matches(|c| c == '[' || c == ']')
         .to_string();
     if host.is_empty() {
-        return Err(IrError::InvalidShareLink("服务器地址为空".to_string()));
+        return Err(IrError::InvalidShareLink(
+            crate::i18n::tr("服务器地址为空", "The server address is empty").to_string(),
+        ));
     }
     let port = url.port().unwrap_or(default_port);
     if port == 0 {
-        return Err(IrError::InvalidShareLink("端口不能为 0".to_string()));
+        return Err(IrError::InvalidShareLink(
+            crate::i18n::tr("端口不能为 0", "The port cannot be 0").to_string(),
+        ));
     }
     Ok((host, port))
 }
@@ -1887,28 +1970,33 @@ fn split_host_port_strict(hostport: &str, label: &str) -> Result<(String, u16)> 
     let trimmed = hostport.trim();
     let (host, port_str) = if let Some(rest) = trimmed.strip_prefix('[') {
         let (h, p) = rest.split_once("]:").ok_or_else(|| {
-            IrError::InvalidShareLink(format!("{label} IPv6 地址格式无效或缺少端口"))
+            IrError::InvalidShareLink(crate::trf!(
+                "{label} IPv6 地址格式无效或缺少端口",
+                "{label}: invalid IPv6 address or missing port"
+            ))
         })?;
         (h.trim(), p.trim())
     } else {
-        let (h, p) = trimmed
-            .rsplit_once(':')
-            .ok_or_else(|| IrError::InvalidShareLink(format!("{label} 缺少端口")))?;
+        let (h, p) = trimmed.rsplit_once(':').ok_or_else(|| {
+            IrError::InvalidShareLink(crate::trf!("{label} 缺少端口", "{label}: missing port"))
+        })?;
         if h.contains(':') {
-            return Err(IrError::InvalidShareLink(format!(
-                "{label} IPv6 地址必须使用 [addr]:port 格式"
+            return Err(IrError::InvalidShareLink(crate::trf!(
+                "{label} IPv6 地址必须使用 [addr]:port 格式",
+                "{label}: IPv6 addresses must use the [addr]:port form"
             )));
         }
         (h.trim(), p.trim())
     };
     if host.is_empty() {
-        return Err(IrError::InvalidShareLink(format!("{label} 缺少服务器地址")));
+        return Err(IrError::InvalidShareLink(crate::trf!(
+            "{label} 缺少服务器地址",
+            "{label}: missing server address"
+        )));
     }
-    let port: u16 = port_str
-        .parse()
-        .ok()
-        .filter(|&p| p > 0)
-        .ok_or_else(|| IrError::InvalidShareLink(format!("{label} 端口无效")))?;
+    let port: u16 = port_str.parse().ok().filter(|&p| p > 0).ok_or_else(|| {
+        IrError::InvalidShareLink(crate::trf!("{label} 端口无效", "{label}: invalid port"))
+    })?;
     Ok((host.to_string(), port))
 }
 
@@ -1993,7 +2081,12 @@ pub(crate) fn decode_base64_flex(input: &str) -> Result<Vec<u8>> {
         .or_else(|_| general_purpose::STANDARD_NO_PAD.decode(&cleaned))
         .or_else(|_| general_purpose::URL_SAFE.decode(&cleaned))
         .or_else(|_| general_purpose::URL_SAFE_NO_PAD.decode(&cleaned))
-        .map_err(|e| IrError::InvalidShareLink(format!("Base64 解码失败: {e}")))
+        .map_err(|e| {
+            IrError::InvalidShareLink(crate::trf!(
+                "Base64 解码失败: {e}",
+                "Base64 decoding failed: {e}"
+            ))
+        })
 }
 
 fn format_host(host: &str) -> String {
@@ -2029,8 +2122,12 @@ fn parse_ssr(raw: &str) -> Result<StandaloneNode> {
         raw.trim()
     };
     let decoded_bytes = decode_base64_flex(body)?;
-    let decoded = String::from_utf8(decoded_bytes)
-        .map_err(|e| IrError::InvalidShareLink(format!("SSR UTF-8 解码失败: {e}")))?;
+    let decoded = String::from_utf8(decoded_bytes).map_err(|e| {
+        IrError::InvalidShareLink(crate::trf!(
+            "SSR UTF-8 解码失败: {e}",
+            "SSR UTF-8 decoding failed: {e}"
+        ))
+    })?;
 
     let (main_part, query_part) = match decoded.split_once("/?") {
         Some((m, q)) => (m, Some(q)),
@@ -2042,34 +2139,51 @@ fn parse_ssr(raw: &str) -> Result<StandaloneNode> {
 
     // Format: host:port:protocol:method:obfs:base64pass (host may be IPv6 with colons, so split from right!)
     let mut rparts = main_part.rsplitn(6, ':');
-    let pw_b64 = rparts
-        .next()
-        .ok_or_else(|| IrError::InvalidShareLink("SSR 缺少密码段".to_string()))?;
-    let obfs = rparts
-        .next()
-        .ok_or_else(|| IrError::InvalidShareLink("SSR 缺少 obfs".to_string()))?;
-    let method = rparts
-        .next()
-        .ok_or_else(|| IrError::InvalidShareLink("SSR 缺少加密方式".to_string()))?;
-    let protocol = rparts
-        .next()
-        .ok_or_else(|| IrError::InvalidShareLink("SSR 缺少 protocol".to_string()))?;
-    let port_str = rparts
-        .next()
-        .ok_or_else(|| IrError::InvalidShareLink("SSR 缺少端口".to_string()))?;
+    let pw_b64 = rparts.next().ok_or_else(|| {
+        IrError::InvalidShareLink(
+            crate::i18n::tr("SSR 缺少密码段", "SSR is missing the password").to_string(),
+        )
+    })?;
+    let obfs = rparts.next().ok_or_else(|| {
+        IrError::InvalidShareLink(
+            crate::i18n::tr("SSR 缺少 obfs", "SSR is missing obfs").to_string(),
+        )
+    })?;
+    let method = rparts.next().ok_or_else(|| {
+        IrError::InvalidShareLink(
+            crate::i18n::tr("SSR 缺少加密方式", "SSR is missing the cipher").to_string(),
+        )
+    })?;
+    let protocol = rparts.next().ok_or_else(|| {
+        IrError::InvalidShareLink(
+            crate::i18n::tr("SSR 缺少 protocol", "SSR is missing protocol").to_string(),
+        )
+    })?;
+    let port_str = rparts.next().ok_or_else(|| {
+        IrError::InvalidShareLink(
+            crate::i18n::tr("SSR 缺少端口", "SSR is missing the port").to_string(),
+        )
+    })?;
     let server = rparts
         .next()
-        .ok_or_else(|| IrError::InvalidShareLink("SSR 缺少服务器地址".to_string()))?
+        .ok_or_else(|| {
+            IrError::InvalidShareLink(
+                crate::i18n::tr("SSR 缺少服务器地址", "SSR is missing the server address")
+                    .to_string(),
+            )
+        })?
         .trim_matches(|c| c == '[' || c == ']')
         .to_string();
     if server.is_empty() {
-        return Err(IrError::InvalidShareLink("SSR 服务器地址为空".to_string()));
+        return Err(IrError::InvalidShareLink(
+            crate::i18n::tr("SSR 服务器地址为空", "The SSR server address is empty").to_string(),
+        ));
     }
-    let port: u16 = port_str
-        .parse()
-        .ok()
-        .filter(|&p| p > 0)
-        .ok_or_else(|| IrError::InvalidShareLink("SSR 端口无效".to_string()))?;
+    let port: u16 = port_str.parse().ok().filter(|&p| p > 0).ok_or_else(|| {
+        IrError::InvalidShareLink(
+            crate::i18n::tr("SSR 端口无效", "The SSR port is invalid").to_string(),
+        )
+    })?;
 
     let password = decode_base64_flex(pw_b64)
         .ok()
@@ -2137,17 +2251,22 @@ fn parse_snell(raw: &str) -> Result<StandaloneNode> {
         }
     };
     if psk.is_empty() {
-        return Err(IrError::InvalidShareLink("Snell 缺少 psk 密钥".to_string()));
+        return Err(IrError::InvalidShareLink(
+            crate::i18n::tr("Snell 缺少 psk 密钥", "Snell is missing the psk").to_string(),
+        ));
     }
     let version = match q.get("version") {
         Some(v) => {
-            let parsed = v
-                .trim()
-                .parse::<u8>()
-                .map_err(|_| IrError::InvalidShareLink(format!("Snell 版本号无效: {v}")))?;
+            let parsed = v.trim().parse::<u8>().map_err(|_| {
+                IrError::InvalidShareLink(crate::trf!(
+                    "Snell 版本号无效: {v}",
+                    "Invalid Snell version: {v}"
+                ))
+            })?;
             if !(3..=5).contains(&parsed) {
-                return Err(IrError::InvalidShareLink(format!(
-                    "Snell 仅支持 v3–v5，不支持 v{parsed}"
+                return Err(IrError::InvalidShareLink(crate::trf!(
+                    "Snell 仅支持 v3–v5，不支持 v{parsed}",
+                    "Snell supports v3-v5 only, not v{parsed}"
                 )));
             }
             parsed
@@ -2250,7 +2369,9 @@ fn parse_mieru(raw: &str) -> Result<StandaloneNode> {
     let username = percent_decode(url.username());
     let password = url.password().map(percent_decode).unwrap_or_default();
     if username.is_empty() {
-        return Err(IrError::InvalidShareLink("Mieru 缺少用户名".to_string()));
+        return Err(IrError::InvalidShareLink(
+            crate::i18n::tr("Mieru 缺少用户名", "Mieru is missing the username").to_string(),
+        ));
     }
     let q = query_map(&url);
     let transport = q

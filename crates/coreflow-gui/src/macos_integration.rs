@@ -61,7 +61,9 @@ pub fn linux_autostart_desktop_path() -> Result<PathBuf, String> {
         .or_else(dirs::config_dir)
         .or_else(|| dirs::home_dir().map(|h| h.join(".config")))
         .ok_or_else(|| "unable to determine XDG config directory".to_string())?;
-    Ok(cfg_root.join("autostart").join(LINUX_AUTOSTART_DESKTOP_NAME))
+    Ok(cfg_root
+        .join("autostart")
+        .join(LINUX_AUTOSTART_DESKTOP_NAME))
 }
 
 /// Resolves the GUI executable path to register for autostart on the current platform.
@@ -160,6 +162,8 @@ impl PrivilegedSetupAction {
 pub fn resolve_service_executable_for_action(
     action: PrivilegedSetupAction,
 ) -> Result<PathBuf, String> {
+    #[cfg(windows)]
+    let _ = action;
     let mut candidates = Vec::new();
 
     #[cfg(target_os = "macos")]
@@ -207,7 +211,11 @@ pub fn resolve_service_executable_for_action(
     #[cfg(target_os = "windows")]
     {
         if let Some(pf) = std::env::var_os("ProgramFiles") {
-            candidates.push(PathBuf::from(pf).join("CoreFlow").join("coreflow-service.exe"));
+            candidates.push(
+                PathBuf::from(pf)
+                    .join("CoreFlow")
+                    .join("coreflow-service.exe"),
+            );
         }
         if let Some(local) = std::env::var_os("LOCALAPPDATA") {
             candidates.push(
@@ -222,10 +230,7 @@ pub fn resolve_service_executable_for_action(
     for cand in candidates {
         if let Ok(canon) = fs::canonicalize(&cand)
             && canon.is_file()
-            && !canon
-                .to_string_lossy()
-                .chars()
-                .any(|c| c.is_control())
+            && !canon.to_string_lossy().chars().any(|c| c.is_control())
         {
             return Ok(canon);
         }
@@ -345,12 +350,27 @@ pub fn run_privileged_daemon_setup(install: bool) -> Result<String, String> {
             return Err("安全拒绝：守护服务路径包含非法控制字符".to_string());
         }
         let ps_quoted = raw_bin.replace('\'', "''");
-        let flag = action.windows_cli_flag();
+        let mut args = action.windows_cli_flag().to_string();
+        if install {
+            // Authorize exactly this desktop user (an over-the-shoulder elevation runs as the admin).
+            let sid = coreflow_ir::winsec::current_process_user_sid()
+                .filter(|sid| coreflow_ir::winsec::is_valid_sid_string(sid))
+                .ok_or_else(|| "无法读取当前 Windows 用户 SID，已取消授权".to_string())?;
+            args.push_str(" --authorized-sid ");
+            args.push_str(&sid);
+        }
         let ps_cmd = format!(
-            "$p = Start-Process -FilePath '{ps_quoted}' -ArgumentList '{flag}' -Verb RunAs -PassThru -Wait; exit $p.ExitCode"
+            "$p = Start-Process -FilePath '{ps_quoted}' -ArgumentList '{args}' -Verb RunAs -PassThru -Wait; exit $p.ExitCode"
         );
         let status = std::process::Command::new("powershell.exe")
-            .args(["-NoProfile", "-NonInteractive", "-WindowStyle", "Hidden", "-Command", &ps_cmd])
+            .args([
+                "-NoProfile",
+                "-NonInteractive",
+                "-WindowStyle",
+                "Hidden",
+                "-Command",
+                &ps_cmd,
+            ])
             .creation_flags(CREATE_NO_WINDOW)
             .status()
             .map_err(|e| format!("拉起 Windows UAC 授权失败: {e}"))?;
@@ -410,7 +430,9 @@ pub fn set_launch_at_login(enabled: bool) -> Result<PathBuf, String> {
                 .collect();
             let value = format!("\"{clean_exe}\"");
             Command::new("reg")
-                .args(["add", RUN_KEY, "/v", "CoreFlow", "/t", "REG_SZ", "/d", &value, "/f"])
+                .args([
+                    "add", RUN_KEY, "/v", "CoreFlow", "/t", "REG_SZ", "/d", &value, "/f",
+                ])
                 .creation_flags(CREATE_NO_WINDOW)
                 .status()
                 .map_err(|e| format!("写入 Windows 开机自启注册表失败: {e}"))?
@@ -486,13 +508,12 @@ pub fn is_launch_at_login_enabled() -> bool {
 pub fn set_dock_icon_hidden(hidden: bool) {
     #[cfg(target_os = "macos")]
     {
-        type MsgSendId =
-            unsafe extern "C" fn(*mut std::ffi::c_void, *mut std::ffi::c_void) -> *mut std::ffi::c_void;
-        type MsgSendSetPolicy = unsafe extern "C" fn(
+        type MsgSendId = unsafe extern "C" fn(
             *mut std::ffi::c_void,
             *mut std::ffi::c_void,
-            isize,
-        ) -> ObjCBool;
+        ) -> *mut std::ffi::c_void;
+        type MsgSendSetPolicy =
+            unsafe extern "C" fn(*mut std::ffi::c_void, *mut std::ffi::c_void, isize) -> ObjCBool;
 
         let policy = if hidden {
             NS_APPLICATION_ACTIVATION_POLICY_ACCESSORY
@@ -528,8 +549,10 @@ pub fn set_dock_icon_hidden(hidden: bool) {
 pub fn is_dock_icon_hidden() -> bool {
     #[cfg(target_os = "macos")]
     {
-        type MsgSendId =
-            unsafe extern "C" fn(*mut std::ffi::c_void, *mut std::ffi::c_void) -> *mut std::ffi::c_void;
+        type MsgSendId = unsafe extern "C" fn(
+            *mut std::ffi::c_void,
+            *mut std::ffi::c_void,
+        ) -> *mut std::ffi::c_void;
         type MsgSendGetPolicy =
             unsafe extern "C" fn(*mut std::ffi::c_void, *mut std::ffi::c_void) -> isize;
 
@@ -564,15 +587,27 @@ fn set_launch_at_login_at_path(
 ) -> Result<(), String> {
     if enabled {
         if let Some(parent) = plist_path.parent() {
-            fs::create_dir_all(parent)
-                .map_err(|e| format!("failed to create LaunchAgents directory {}: {e}", parent.display()))?;
+            fs::create_dir_all(parent).map_err(|e| {
+                format!(
+                    "failed to create LaunchAgents directory {}: {e}",
+                    parent.display()
+                )
+            })?;
         }
         let xml = build_launch_agent_plist_xml(exe_path);
-        fs::write(plist_path, xml.as_bytes())
-            .map_err(|e| format!("failed to write LaunchAgent plist {}: {e}", plist_path.display()))?;
+        fs::write(plist_path, xml.as_bytes()).map_err(|e| {
+            format!(
+                "failed to write LaunchAgent plist {}: {e}",
+                plist_path.display()
+            )
+        })?;
     } else if plist_path.exists() {
-        fs::remove_file(plist_path)
-            .map_err(|e| format!("failed to remove LaunchAgent plist {}: {e}", plist_path.display()))?;
+        fs::remove_file(plist_path).map_err(|e| {
+            format!(
+                "failed to remove LaunchAgent plist {}: {e}",
+                plist_path.display()
+            )
+        })?;
     }
     Ok(())
 }
@@ -629,9 +664,11 @@ fn is_linux_autostart_enabled_at_path(desktop_path: &Path) -> bool {
         return false;
     };
     content.contains("[Desktop Entry]")
-        && !content
-            .lines()
-            .any(|l| l.trim().eq_ignore_ascii_case("Hidden=true") || l.trim().eq_ignore_ascii_case("X-GNOME-Autostart-enabled=false"))
+        && !content.lines().any(|l| {
+            l.trim().eq_ignore_ascii_case("Hidden=true")
+                || l.trim()
+                    .eq_ignore_ascii_case("X-GNOME-Autostart-enabled=false")
+        })
 }
 
 fn build_launch_agent_plist_xml(exe_path: &Path) -> String {
@@ -690,10 +727,8 @@ mod tests {
 
     #[test]
     fn test_launch_agent_plist_roundtrip_and_xml_escape() {
-        let tmp_dir = std::env::temp_dir().join(format!(
-            "coreflow_launch_agent_test_{}",
-            std::process::id()
-        ));
+        let tmp_dir =
+            std::env::temp_dir().join(format!("coreflow_launch_agent_test_{}", std::process::id()));
         let _ = fs::remove_dir_all(&tmp_dir);
         let plist_path = tmp_dir.join(LAUNCH_AGENT_PLIST_NAME);
         let exe_path = Path::new("/Applications/CoreFlow & Beta.app/Contents/MacOS/coreflow-gui");
@@ -749,9 +784,18 @@ mod tests {
         assert!(inst.contains("--install-launchd"));
         assert!(uninst.contains("--uninstall-launchd"));
         assert_ne!(inst, uninst);
-        assert_eq!(PrivilegedSetupAction::Install.linux_cli_flag(), "--install-systemd");
-        assert_eq!(PrivilegedSetupAction::Uninstall.linux_cli_flag(), "--uninstall-systemd");
-        assert_eq!(PrivilegedSetupAction::Install.windows_cli_flag(), "--install-service");
+        assert_eq!(
+            PrivilegedSetupAction::Install.linux_cli_flag(),
+            "--install-systemd"
+        );
+        assert_eq!(
+            PrivilegedSetupAction::Uninstall.linux_cli_flag(),
+            "--uninstall-systemd"
+        );
+        assert_eq!(
+            PrivilegedSetupAction::Install.windows_cli_flag(),
+            "--install-service"
+        );
     }
 
     #[test]

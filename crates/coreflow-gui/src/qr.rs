@@ -54,50 +54,290 @@ impl VersionSpec {
 
 // ISO/IEC 18004 Table 9 — Versions 1..=20 for ECC Level L
 const SPECS_LEVEL_L: [VersionSpec; 20] = [
-    VersionSpec { ec_per_block: 7,  g1_blocks: 1, g1_data: 19,  g2_blocks: 0, g2_data: 0   }, // V1
-    VersionSpec { ec_per_block: 10, g1_blocks: 1, g1_data: 34,  g2_blocks: 0, g2_data: 0   }, // V2
-    VersionSpec { ec_per_block: 15, g1_blocks: 1, g1_data: 55,  g2_blocks: 0, g2_data: 0   }, // V3
-    VersionSpec { ec_per_block: 20, g1_blocks: 1, g1_data: 80,  g2_blocks: 0, g2_data: 0   }, // V4
-    VersionSpec { ec_per_block: 26, g1_blocks: 1, g1_data: 108, g2_blocks: 0, g2_data: 0   }, // V5
-    VersionSpec { ec_per_block: 18, g1_blocks: 2, g1_data: 68,  g2_blocks: 0, g2_data: 0   }, // V6
-    VersionSpec { ec_per_block: 20, g1_blocks: 2, g1_data: 78,  g2_blocks: 0, g2_data: 0   }, // V7
-    VersionSpec { ec_per_block: 24, g1_blocks: 2, g1_data: 97,  g2_blocks: 0, g2_data: 0   }, // V8
-    VersionSpec { ec_per_block: 30, g1_blocks: 2, g1_data: 116, g2_blocks: 0, g2_data: 0   }, // V9
-    VersionSpec { ec_per_block: 18, g1_blocks: 2, g1_data: 68,  g2_blocks: 2, g2_data: 69  }, // V10
-    VersionSpec { ec_per_block: 20, g1_blocks: 4, g1_data: 81,  g2_blocks: 0, g2_data: 0   }, // V11
-    VersionSpec { ec_per_block: 24, g1_blocks: 2, g1_data: 92,  g2_blocks: 2, g2_data: 93  }, // V12
-    VersionSpec { ec_per_block: 26, g1_blocks: 4, g1_data: 107, g2_blocks: 0, g2_data: 0   }, // V13
-    VersionSpec { ec_per_block: 30, g1_blocks: 3, g1_data: 115, g2_blocks: 1, g2_data: 116 }, // V14
-    VersionSpec { ec_per_block: 22, g1_blocks: 5, g1_data: 87,  g2_blocks: 1, g2_data: 88  }, // V15
-    VersionSpec { ec_per_block: 24, g1_blocks: 5, g1_data: 98,  g2_blocks: 1, g2_data: 99  }, // V16
-    VersionSpec { ec_per_block: 28, g1_blocks: 1, g1_data: 107, g2_blocks: 5, g2_data: 108 }, // V17
-    VersionSpec { ec_per_block: 30, g1_blocks: 5, g1_data: 120, g2_blocks: 1, g2_data: 121 }, // V18
-    VersionSpec { ec_per_block: 28, g1_blocks: 3, g1_data: 113, g2_blocks: 4, g2_data: 114 }, // V19
-    VersionSpec { ec_per_block: 28, g1_blocks: 3, g1_data: 107, g2_blocks: 5, g2_data: 108 }, // V20
+    VersionSpec {
+        ec_per_block: 7,
+        g1_blocks: 1,
+        g1_data: 19,
+        g2_blocks: 0,
+        g2_data: 0,
+    }, // V1
+    VersionSpec {
+        ec_per_block: 10,
+        g1_blocks: 1,
+        g1_data: 34,
+        g2_blocks: 0,
+        g2_data: 0,
+    }, // V2
+    VersionSpec {
+        ec_per_block: 15,
+        g1_blocks: 1,
+        g1_data: 55,
+        g2_blocks: 0,
+        g2_data: 0,
+    }, // V3
+    VersionSpec {
+        ec_per_block: 20,
+        g1_blocks: 1,
+        g1_data: 80,
+        g2_blocks: 0,
+        g2_data: 0,
+    }, // V4
+    VersionSpec {
+        ec_per_block: 26,
+        g1_blocks: 1,
+        g1_data: 108,
+        g2_blocks: 0,
+        g2_data: 0,
+    }, // V5
+    VersionSpec {
+        ec_per_block: 18,
+        g1_blocks: 2,
+        g1_data: 68,
+        g2_blocks: 0,
+        g2_data: 0,
+    }, // V6
+    VersionSpec {
+        ec_per_block: 20,
+        g1_blocks: 2,
+        g1_data: 78,
+        g2_blocks: 0,
+        g2_data: 0,
+    }, // V7
+    VersionSpec {
+        ec_per_block: 24,
+        g1_blocks: 2,
+        g1_data: 97,
+        g2_blocks: 0,
+        g2_data: 0,
+    }, // V8
+    VersionSpec {
+        ec_per_block: 30,
+        g1_blocks: 2,
+        g1_data: 116,
+        g2_blocks: 0,
+        g2_data: 0,
+    }, // V9
+    VersionSpec {
+        ec_per_block: 18,
+        g1_blocks: 2,
+        g1_data: 68,
+        g2_blocks: 2,
+        g2_data: 69,
+    }, // V10
+    VersionSpec {
+        ec_per_block: 20,
+        g1_blocks: 4,
+        g1_data: 81,
+        g2_blocks: 0,
+        g2_data: 0,
+    }, // V11
+    VersionSpec {
+        ec_per_block: 24,
+        g1_blocks: 2,
+        g1_data: 92,
+        g2_blocks: 2,
+        g2_data: 93,
+    }, // V12
+    VersionSpec {
+        ec_per_block: 26,
+        g1_blocks: 4,
+        g1_data: 107,
+        g2_blocks: 0,
+        g2_data: 0,
+    }, // V13
+    VersionSpec {
+        ec_per_block: 30,
+        g1_blocks: 3,
+        g1_data: 115,
+        g2_blocks: 1,
+        g2_data: 116,
+    }, // V14
+    VersionSpec {
+        ec_per_block: 22,
+        g1_blocks: 5,
+        g1_data: 87,
+        g2_blocks: 1,
+        g2_data: 88,
+    }, // V15
+    VersionSpec {
+        ec_per_block: 24,
+        g1_blocks: 5,
+        g1_data: 98,
+        g2_blocks: 1,
+        g2_data: 99,
+    }, // V16
+    VersionSpec {
+        ec_per_block: 28,
+        g1_blocks: 1,
+        g1_data: 107,
+        g2_blocks: 5,
+        g2_data: 108,
+    }, // V17
+    VersionSpec {
+        ec_per_block: 30,
+        g1_blocks: 5,
+        g1_data: 120,
+        g2_blocks: 1,
+        g2_data: 121,
+    }, // V18
+    VersionSpec {
+        ec_per_block: 28,
+        g1_blocks: 3,
+        g1_data: 113,
+        g2_blocks: 4,
+        g2_data: 114,
+    }, // V19
+    VersionSpec {
+        ec_per_block: 28,
+        g1_blocks: 3,
+        g1_data: 107,
+        g2_blocks: 5,
+        g2_data: 108,
+    }, // V20
 ];
 
 // ISO/IEC 18004 Table 9 — Versions 1..=20 for ECC Level M
 const SPECS_LEVEL_M: [VersionSpec; 20] = [
-    VersionSpec { ec_per_block: 10, g1_blocks: 1,  g1_data: 16, g2_blocks: 0,  g2_data: 0  }, // V1
-    VersionSpec { ec_per_block: 16, g1_blocks: 1,  g1_data: 28, g2_blocks: 0,  g2_data: 0  }, // V2
-    VersionSpec { ec_per_block: 26, g1_blocks: 1,  g1_data: 44, g2_blocks: 0,  g2_data: 0  }, // V3
-    VersionSpec { ec_per_block: 18, g1_blocks: 2,  g1_data: 32, g2_blocks: 0,  g2_data: 0  }, // V4
-    VersionSpec { ec_per_block: 24, g1_blocks: 2,  g1_data: 43, g2_blocks: 0,  g2_data: 0  }, // V5
-    VersionSpec { ec_per_block: 16, g1_blocks: 4,  g1_data: 27, g2_blocks: 0,  g2_data: 0  }, // V6
-    VersionSpec { ec_per_block: 18, g1_blocks: 4,  g1_data: 31, g2_blocks: 0,  g2_data: 0  }, // V7
-    VersionSpec { ec_per_block: 22, g1_blocks: 2,  g1_data: 38, g2_blocks: 2,  g2_data: 39 }, // V8
-    VersionSpec { ec_per_block: 22, g1_blocks: 3,  g1_data: 36, g2_blocks: 2,  g2_data: 37 }, // V9
-    VersionSpec { ec_per_block: 26, g1_blocks: 4,  g1_data: 43, g2_blocks: 1,  g2_data: 44 }, // V10
-    VersionSpec { ec_per_block: 30, g1_blocks: 1,  g1_data: 50, g2_blocks: 4,  g2_data: 51 }, // V11
-    VersionSpec { ec_per_block: 22, g1_blocks: 6,  g1_data: 36, g2_blocks: 2,  g2_data: 37 }, // V12
-    VersionSpec { ec_per_block: 22, g1_blocks: 8,  g1_data: 37, g2_blocks: 1,  g2_data: 38 }, // V13
-    VersionSpec { ec_per_block: 24, g1_blocks: 4,  g1_data: 40, g2_blocks: 5,  g2_data: 41 }, // V14
-    VersionSpec { ec_per_block: 24, g1_blocks: 5,  g1_data: 41, g2_blocks: 5,  g2_data: 42 }, // V15
-    VersionSpec { ec_per_block: 28, g1_blocks: 7,  g1_data: 45, g2_blocks: 3,  g2_data: 46 }, // V16
-    VersionSpec { ec_per_block: 28, g1_blocks: 10, g1_data: 46, g2_blocks: 1,  g2_data: 47 }, // V17
-    VersionSpec { ec_per_block: 26, g1_blocks: 9,  g1_data: 43, g2_blocks: 4,  g2_data: 44 }, // V18
-    VersionSpec { ec_per_block: 26, g1_blocks: 3,  g1_data: 44, g2_blocks: 11, g2_data: 45 }, // V19
-    VersionSpec { ec_per_block: 26, g1_blocks: 3,  g1_data: 41, g2_blocks: 13, g2_data: 42 }, // V20
+    VersionSpec {
+        ec_per_block: 10,
+        g1_blocks: 1,
+        g1_data: 16,
+        g2_blocks: 0,
+        g2_data: 0,
+    }, // V1
+    VersionSpec {
+        ec_per_block: 16,
+        g1_blocks: 1,
+        g1_data: 28,
+        g2_blocks: 0,
+        g2_data: 0,
+    }, // V2
+    VersionSpec {
+        ec_per_block: 26,
+        g1_blocks: 1,
+        g1_data: 44,
+        g2_blocks: 0,
+        g2_data: 0,
+    }, // V3
+    VersionSpec {
+        ec_per_block: 18,
+        g1_blocks: 2,
+        g1_data: 32,
+        g2_blocks: 0,
+        g2_data: 0,
+    }, // V4
+    VersionSpec {
+        ec_per_block: 24,
+        g1_blocks: 2,
+        g1_data: 43,
+        g2_blocks: 0,
+        g2_data: 0,
+    }, // V5
+    VersionSpec {
+        ec_per_block: 16,
+        g1_blocks: 4,
+        g1_data: 27,
+        g2_blocks: 0,
+        g2_data: 0,
+    }, // V6
+    VersionSpec {
+        ec_per_block: 18,
+        g1_blocks: 4,
+        g1_data: 31,
+        g2_blocks: 0,
+        g2_data: 0,
+    }, // V7
+    VersionSpec {
+        ec_per_block: 22,
+        g1_blocks: 2,
+        g1_data: 38,
+        g2_blocks: 2,
+        g2_data: 39,
+    }, // V8
+    VersionSpec {
+        ec_per_block: 22,
+        g1_blocks: 3,
+        g1_data: 36,
+        g2_blocks: 2,
+        g2_data: 37,
+    }, // V9
+    VersionSpec {
+        ec_per_block: 26,
+        g1_blocks: 4,
+        g1_data: 43,
+        g2_blocks: 1,
+        g2_data: 44,
+    }, // V10
+    VersionSpec {
+        ec_per_block: 30,
+        g1_blocks: 1,
+        g1_data: 50,
+        g2_blocks: 4,
+        g2_data: 51,
+    }, // V11
+    VersionSpec {
+        ec_per_block: 22,
+        g1_blocks: 6,
+        g1_data: 36,
+        g2_blocks: 2,
+        g2_data: 37,
+    }, // V12
+    VersionSpec {
+        ec_per_block: 22,
+        g1_blocks: 8,
+        g1_data: 37,
+        g2_blocks: 1,
+        g2_data: 38,
+    }, // V13
+    VersionSpec {
+        ec_per_block: 24,
+        g1_blocks: 4,
+        g1_data: 40,
+        g2_blocks: 5,
+        g2_data: 41,
+    }, // V14
+    VersionSpec {
+        ec_per_block: 24,
+        g1_blocks: 5,
+        g1_data: 41,
+        g2_blocks: 5,
+        g2_data: 42,
+    }, // V15
+    VersionSpec {
+        ec_per_block: 28,
+        g1_blocks: 7,
+        g1_data: 45,
+        g2_blocks: 3,
+        g2_data: 46,
+    }, // V16
+    VersionSpec {
+        ec_per_block: 28,
+        g1_blocks: 10,
+        g1_data: 46,
+        g2_blocks: 1,
+        g2_data: 47,
+    }, // V17
+    VersionSpec {
+        ec_per_block: 26,
+        g1_blocks: 9,
+        g1_data: 43,
+        g2_blocks: 4,
+        g2_data: 44,
+    }, // V18
+    VersionSpec {
+        ec_per_block: 26,
+        g1_blocks: 3,
+        g1_data: 44,
+        g2_blocks: 11,
+        g2_data: 45,
+    }, // V19
+    VersionSpec {
+        ec_per_block: 26,
+        g1_blocks: 3,
+        g1_data: 41,
+        g2_blocks: 13,
+        g2_data: 42,
+    }, // V20
 ];
 
 /// Encodes `text` into a crisp SVG byte slice (`Vec<u8>`) suitable for direct GPU rendering via
@@ -211,10 +451,9 @@ fn sanitize_color(raw: &str, fallback: &str) -> String {
     if trimmed.is_empty() {
         return fallback.to_string();
     }
-    if trimmed
-        .chars()
-        .all(|c| c.is_ascii_alphanumeric() || matches!(c, '#' | '(' | ')' | ',' | '.' | '%' | ' ' | '-'))
-    {
+    if trimmed.chars().all(|c| {
+        c.is_ascii_alphanumeric() || matches!(c, '#' | '(' | ')' | ',' | '.' | '%' | ' ' | '-')
+    }) {
         trimmed.to_string()
     } else {
         fallback.to_string()
@@ -555,12 +794,7 @@ fn draw_finder_pattern(
     }
 }
 
-fn place_codewords(
-    codewords: &[u8],
-    size: usize,
-    modules: &mut [bool],
-    is_function: &[bool],
-) {
+fn place_codewords(codewords: &[u8], size: usize, modules: &mut [bool], is_function: &[bool]) {
     let total_bits = codewords.len() * 8;
     let mut bit_idx = 0usize;
     let mut upward = true;
@@ -781,9 +1015,8 @@ mod tests {
 
     #[test]
     fn test_svg_output_structure_and_gpui_transparency() {
-        let svg_bytes =
-            encode_qr_svg("trojan://secret@1.2.3.4:443#Node", "#111827", "#ffffff")
-                .expect("svg bytes");
+        let svg_bytes = encode_qr_svg("trojan://secret@1.2.3.4:443#Node", "#111827", "#ffffff")
+            .expect("svg bytes");
         let svg_str = std::str::from_utf8(&svg_bytes).expect("utf8 svg");
         assert!(svg_str.starts_with(r#"<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 "#));
         assert!(svg_str.ends_with("</svg>"));

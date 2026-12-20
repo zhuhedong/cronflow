@@ -12,8 +12,8 @@ use serde_json::{Value, json};
 use crate::compat::collect_blocking_referenced_nodes;
 use crate::compiler::{
     CompileOptions, CompiledArtifact, CoreCompiler, OutboundIndex, SINGBOX_DEFAULT_SELECTOR,
-    build_dynamic_inbound_map_for_core, chain_hop_tag, group_tag, node_tag,
-    singbox_clash_mode_name,
+    build_dynamic_inbound_map_for_core, chain_hop_tag, group_chain_member_tags, group_tag,
+    node_tag, resolve_dialer_tag, singbox_clash_mode_name,
 };
 use crate::override_engine::{deep_merge_json, run_js_override};
 use crate::sub_sync::apply_github_mirror_url;
@@ -29,18 +29,28 @@ impl CoreCompiler for SingBoxCompiler {
     fn compile(&self, bundle: &UnifiedIrBundle, opts: &CompileOptions) -> Result<CompiledArtifact> {
         if opts.control_api_secret.trim().is_empty() {
             return Err(AdapterError::Compile(
-                "控制 API 鉴权密钥 (control_api_secret) 不能为空".to_string(),
+                coreflow_ir::i18n::tr(
+                    "控制 API 鉴权密钥 (control_api_secret) 不能为空",
+                    "The control API secret (control_api_secret) must not be empty",
+                )
+                .to_string(),
             ));
         }
         let rt = &bundle.runtime;
         let nodes_by_id: HashMap<NodeId, &StandaloneNode> =
             bundle.nodes.iter().map(|n| (n.id, n)).collect();
-        let name_index: HashMap<NodeId, &str> =
-            bundle.nodes.iter().map(|n| (n.id, n.name.as_str())).collect();
+        let name_index: HashMap<NodeId, &str> = bundle
+            .nodes
+            .iter()
+            .map(|n| (n.id, n.name.as_str()))
+            .collect();
         let outbound_idx = OutboundIndex::from_bundle(bundle);
 
         let use_dynamic = opts.use_dynamic_inbound_mapping
-            || matches!(rt.engine_mode, EngineMode::NeAppProxy | EngineMode::WinDivert);
+            || matches!(
+                rt.engine_mode,
+                EngineMode::NeAppProxy | EngineMode::WinDivert
+            );
         let dynamic_inbounds = if use_dynamic {
             build_dynamic_inbound_map_for_core(
                 bundle,
@@ -67,6 +77,7 @@ impl CoreCompiler for SingBoxCompiler {
         if tun_active {
             // Do NOT exclude `172.19.0.0/16` (contains TUN IPv4 `172.19.0.1/30`) or `fc00::/7`
             // (contains IPv6 Fake-IP `fc00::/18` and TUN IPv6 `fdfe:dcba:9876::1/126`).
+            #[cfg_attr(not(target_os = "macos"), allow(unused_mut))]
             let mut tun = json!({
                 "type": "tun",
                 "tag": "tun-in",
@@ -167,7 +178,10 @@ impl CoreCompiler for SingBoxCompiler {
         for chain in &bundle.chains {
             for (idx, hop_id) in chain.hops.iter().enumerate() {
                 let node = nodes_by_id.get(hop_id).ok_or_else(|| {
-                    AdapterError::Compile(format!("链路节点 {hop_id} 不存在"))
+                    AdapterError::Compile(coreflow_ir::trf!(
+                        "链路节点 {hop_id} 不存在",
+                        "Chain hop node {hop_id} does not exist"
+                    ))
                 })?;
                 let tag = chain_hop_tag(chain.id, idx);
                 let (detour, domain_resolver) = if idx > 0 {
@@ -225,9 +239,13 @@ impl CoreCompiler for SingBoxCompiler {
                 .iter()
                 .filter(|n| compiled_node_ids.contains(&n.id))
                 .map(|n| node_tag(n.id))
-                .chain(bundle.chains.iter().filter(|c| !c.hops.is_empty()).map(|c| {
-                    chain_hop_tag(c.id, c.hops.len() - 1)
-                }))
+                .chain(
+                    bundle
+                        .chains
+                        .iter()
+                        .filter(|c| !c.hops.is_empty())
+                        .map(|c| chain_hop_tag(c.id, c.hops.len() - 1)),
+                )
                 .chain(
                     bundle
                         .proxy_groups
@@ -255,6 +273,42 @@ impl CoreCompiler for SingBoxCompiler {
         } else {
             SINGBOX_DEFAULT_SELECTOR.to_string()
         };
+
+        // Mihomo `dialer-proxy` imports: recompile nodes that dial through another outbound.
+        let available_group_ids: HashSet<GroupId> = bundle
+            .proxy_groups
+            .iter()
+            .map(|g| g.id)
+            .filter(|gid| !reject_only_groups.contains(gid))
+            .collect();
+        for node in bundle
+            .nodes
+            .iter()
+            .filter(|n| compiled_node_ids.contains(&n.id))
+        {
+            let Some(detour) = resolve_dialer_tag(
+                node,
+                bundle,
+                &compiled_node_ids,
+                &resolved_group_nodes,
+                &available_group_ids,
+            ) else {
+                continue;
+            };
+            let tag = node_tag(node.id);
+            match compile_singbox_target(node, tag.clone(), Some(detour), None)? {
+                SingBoxTarget::Outbound(v) => {
+                    if let Some(slot) = outbounds.iter_mut().find(|o| o["tag"] == tag.as_str()) {
+                        *slot = v;
+                    }
+                }
+                SingBoxTarget::Endpoint(v) => {
+                    if let Some(slot) = endpoints.iter_mut().find(|o| o["tag"] == tag.as_str()) {
+                        *slot = v;
+                    }
+                }
+            }
+        }
 
         let resolve_sb_target = |target: &OutboundTarget| -> String {
             match target {
@@ -286,6 +340,7 @@ impl CoreCompiler for SingBoxCompiler {
                     }
                 }
             }
+            member_tags.extend(group_chain_member_tags(group, bundle));
             if group.include_direct {
                 member_tags.push("direct".to_string());
             }
@@ -470,7 +525,8 @@ impl CoreCompiler for SingBoxCompiler {
                         .or_else(|| tok.strip_prefix("domain:"))
                     {
                         let clean = dom.trim().trim_start_matches('.');
-                        if !clean.is_empty() && !extra_domestic_suffixes.iter().any(|s| s == clean) {
+                        if !clean.is_empty() && !extra_domestic_suffixes.iter().any(|s| s == clean)
+                        {
                             extra_domestic_suffixes.push(clean.to_string());
                         }
                     }
@@ -525,7 +581,10 @@ impl CoreCompiler for SingBoxCompiler {
                 }));
             }
         }
+        // `protocol: dns` needs the sniff action; the port match keeps DNS hijacking (and Fake-IP)
+        // working when sniffing is disabled.
         rules.push(json!({ "protocol": "dns", "action": "hijack-dns" }));
+        rules.push(json!({ "port": 53, "action": "hijack-dns" }));
 
         // Always evaluate `bypass_lan` at top of routing table so LAN traffic is never hijacked by
         // proxy/app/traffic rules.
@@ -600,7 +659,8 @@ impl CoreCompiler for SingBoxCompiler {
 
         if rule_shape {
             if !use_dynamic {
-                let mut sorted_rules: Vec<_> = bundle.app_rules.iter().filter(|r| r.enabled).collect();
+                let mut sorted_rules: Vec<_> =
+                    bundle.app_rules.iter().filter(|r| r.enabled).collect();
                 sorted_rules.sort_by_key(|r| r.priority);
                 for rule in sorted_rules {
                     let outbound = resolve_sb_target(&rule.target);
@@ -724,9 +784,7 @@ impl CoreCompiler for SingBoxCompiler {
                         TrafficRuleKind::Network => {
                             Some(json!({ "network": [payload.to_ascii_lowercase()] }))
                         }
-                        TrafficRuleKind::ProcessName => {
-                            Some(json!({ "process_name": [payload] }))
-                        }
+                        TrafficRuleKind::ProcessName => Some(json!({ "process_name": [payload] })),
                         TrafficRuleKind::ProcessPath => {
                             if let Some(prefix) = payload.strip_suffix('*') {
                                 Some(json!({
@@ -746,35 +804,31 @@ impl CoreCompiler for SingBoxCompiler {
                             &mut seen_rule_sets,
                             &make_remote_rule_set,
                         ),
-                        TrafficRuleKind::GeoSite => {
-                            ensure_singbox_geo_ruleset(
-                                false,
-                                payload,
-                                &mut rule_sets,
-                                &mut seen_rule_sets,
-                                &make_remote_rule_set,
-                            )
-                            .map(|tag| json!({ "rule_set": [tag] }))
-                        }
-                        TrafficRuleKind::GeoIp => {
-                            ensure_singbox_geo_ruleset(
-                                true,
-                                payload,
-                                &mut rule_sets,
-                                &mut seen_rule_sets,
-                                &make_remote_rule_set,
-                            )
-                            .map(|tag| {
-                                if tr.source_match {
-                                    json!({
-                                        "rule_set": [tag],
-                                        "rule_set_ip_cidr_match_source": true
-                                    })
-                                } else {
-                                    json!({ "rule_set": [tag] })
-                                }
-                            })
-                        }
+                        TrafficRuleKind::GeoSite => ensure_singbox_geo_ruleset(
+                            false,
+                            payload,
+                            &mut rule_sets,
+                            &mut seen_rule_sets,
+                            &make_remote_rule_set,
+                        )
+                        .map(|tag| json!({ "rule_set": [tag] })),
+                        TrafficRuleKind::GeoIp => ensure_singbox_geo_ruleset(
+                            true,
+                            payload,
+                            &mut rule_sets,
+                            &mut seen_rule_sets,
+                            &make_remote_rule_set,
+                        )
+                        .map(|tag| {
+                            if tr.source_match {
+                                json!({
+                                    "rule_set": [tag],
+                                    "rule_set_ip_cidr_match_source": true
+                                })
+                            } else {
+                                json!({ "rule_set": [tag] })
+                            }
+                        }),
                         TrafficRuleKind::RuleSet => {
                             let tag = payload.to_string();
                             if !seen_rule_sets.contains(&tag) {
@@ -932,18 +986,30 @@ impl CoreCompiler for SingBoxCompiler {
             });
         }
         if rt.config_override.enabled && !rt.config_override.json_patch.trim().is_empty() {
-            let patch: Value = serde_json::from_str(rt.config_override.json_patch.trim())
-                .map_err(|e| AdapterError::Compile(format!("JSON 覆写片段解析失败: {e}")))?;
+            let patch: Value =
+                serde_json::from_str(rt.config_override.json_patch.trim()).map_err(|e| {
+                    AdapterError::Compile(coreflow_ir::trf!(
+                        "JSON 覆写片段解析失败: {e}",
+                        "Failed to parse the JSON override: {e}"
+                    ))
+                })?;
             if !patch.is_object() {
                 return Err(AdapterError::Compile(
-                    "JSON 覆写片段必须是顶层对象 ({...})".to_string(),
+                    coreflow_ir::i18n::tr(
+                        "JSON 覆写片段必须是顶层对象 ({...})",
+                        "The JSON override must be a top-level object ({...})",
+                    )
+                    .to_string(),
                 ));
             }
             deep_merge_json(&mut root, &patch);
         }
         if rt.config_override.js_enabled && !rt.config_override.js_script.trim().is_empty() {
             let mutated = run_js_override(&root, &rt.config_override.js_script, "CoreFlow")?;
-            if mutated.get("outbounds").and_then(|v| v.as_array()).is_some()
+            if mutated
+                .get("outbounds")
+                .and_then(|v| v.as_array())
+                .is_some()
                 && mutated.get("route").and_then(|v| v.as_object()).is_some()
             {
                 root = mutated;
@@ -1052,11 +1118,7 @@ where
     Some(tag)
 }
 
-fn build_inline_singbox_rule_set(
-    tag: &str,
-    behavior: &str,
-    entries: &[String],
-) -> Option<Value> {
+fn build_inline_singbox_rule_set(tag: &str, behavior: &str, entries: &[String]) -> Option<Value> {
     let mut domains = Vec::new();
     let mut suffixes = Vec::new();
     let mut keywords = Vec::new();
@@ -1066,7 +1128,11 @@ fn build_inline_singbox_rule_set(
     let beh = behavior.trim().to_ascii_lowercase();
 
     for raw in entries {
-        let line = raw.trim().trim_start_matches('-').trim().trim_matches(|c| c == '\'' || c == '"');
+        let line = raw
+            .trim()
+            .trim_start_matches('-')
+            .trim()
+            .trim_matches(|c| c == '\'' || c == '"');
         if line.is_empty() || line.starts_with('#') {
             continue;
         }
@@ -1657,7 +1723,10 @@ fn compile_singbox_target(
         let addresses: Vec<String> = if cfg.local_addresses.is_empty() {
             vec!["10.0.0.2/32".to_string()]
         } else {
-            cfg.local_addresses.iter().map(|a| normalize_cidr(a)).collect()
+            cfg.local_addresses
+                .iter()
+                .map(|a| normalize_cidr(a))
+                .collect()
         };
         let mut peer = json!({
             "address": node.server,
@@ -1716,9 +1785,12 @@ fn compile_singbox_target(
             if let Some(hop) = &cfg.port_hopping
                 && hop.end_port < hop.start_port
             {
-                return Err(AdapterError::Incompatible(format!(
+                return Err(AdapterError::Incompatible(coreflow_ir::trf!(
                     "节点「{}」Hysteria2 端口跳跃范围无效 ({}-{})",
-                    node.name, hop.start_port, hop.end_port
+                    "Node \"{}\" has an invalid Hysteria2 port-hopping range ({}-{})",
+                    node.name,
+                    hop.start_port,
+                    hop.end_port
                 )));
             }
             let mut o = json!({
@@ -1819,8 +1891,9 @@ fn compile_singbox_target(
         }
         ProtocolConfig::Socks5(cfg) => {
             if cfg.tls.as_ref().is_some_and(|t| t.enabled) {
-                return Err(AdapterError::Incompatible(format!(
+                return Err(AdapterError::Incompatible(coreflow_ir::trf!(
                     "sing-box 不支持节点「{}」的 SOCKS5 TLS 加密，已拒绝降级为明文传输",
+                    "sing-box does not support SOCKS5 over TLS for node \"{}\"; refusing to downgrade to plaintext",
                     node.name
                 )));
             }
@@ -1928,8 +2001,9 @@ fn compile_singbox_target(
         }
         ProtocolConfig::Hysteria(cfg) => {
             if !cfg.protocol.trim().is_empty() && !cfg.protocol.trim().eq_ignore_ascii_case("udp") {
-                return Err(AdapterError::Incompatible(format!(
+                return Err(AdapterError::Incompatible(coreflow_ir::trf!(
                     "sing-box 不支持节点「{}」的 Hysteria v1 `{}` 传输，请切换至 Mihomo",
+                    "sing-box does not support the Hysteria v1 `{1}` transport of node \"{0}\"; switch to Mihomo",
                     node.name,
                     cfg.protocol.trim()
                 )));
@@ -1952,8 +2026,9 @@ fn compile_singbox_target(
             o
         }
         ProtocolConfig::Ssr(_) | ProtocolConfig::Snell(_) | ProtocolConfig::Mieru(_) => {
-            return Err(AdapterError::Incompatible(format!(
+            return Err(AdapterError::Incompatible(coreflow_ir::trf!(
                 "sing-box 不支持节点「{}」使用的 {} 协议，请切换至 Mihomo 内核",
+                "sing-box does not support the {1} protocol of node \"{0}\"; switch to the Mihomo core",
                 node.name,
                 node.protocol_kind().display_name()
             )));
@@ -2035,8 +2110,16 @@ fn build_singbox_tls(
         obj["certificate_public_key_sha256"] = json!([pin_b64]);
     }
     if let (Some(cert_pem), Some(key_pem)) = (
-        dial_opts.mtls_cert_pem.as_deref().map(str::trim).filter(|s| !s.is_empty()),
-        dial_opts.mtls_key_pem.as_deref().map(str::trim).filter(|s| !s.is_empty()),
+        dial_opts
+            .mtls_cert_pem
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty()),
+        dial_opts
+            .mtls_key_pem
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty()),
     ) {
         obj["client_certificate"] = json!([cert_pem]);
         obj["client_key"] = json!([key_pem]);
@@ -2086,9 +2169,9 @@ fn build_singbox_transport(
             }
             Ok(Some(o))
         }
-        TransportSettings::Grpc { service_name } => {
-            Ok(Some(json!({ "type": "grpc", "service_name": service_name })))
-        }
+        TransportSettings::Grpc { service_name } => Ok(Some(
+            json!({ "type": "grpc", "service_name": service_name }),
+        )),
         TransportSettings::HttpUpgrade { path, host } => {
             let mut o = json!({ "type": "httpupgrade", "path": path });
             if let Some(h) = host {
@@ -2096,8 +2179,9 @@ fn build_singbox_transport(
             }
             Ok(Some(o))
         }
-        TransportSettings::Xhttp { .. } => Err(AdapterError::Incompatible(format!(
-            "sing-box 不支持节点「{node_name}」的 XHTTP (SplitHTTP) 传输层，请切换至 Xray-core"
+        TransportSettings::Xhttp { .. } => Err(AdapterError::Incompatible(coreflow_ir::trf!(
+            "sing-box 不支持节点「{node_name}」的 XHTTP (SplitHTTP) 传输层，请切换至 Xray-core",
+            "sing-box does not support the XHTTP (SplitHTTP) transport of node \"{node_name}\"; switch to Xray-core"
         ))),
     }
 }

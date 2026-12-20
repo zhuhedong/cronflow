@@ -1,7 +1,59 @@
+use std::sync::OnceLock;
+
 use serde::{Deserialize, Serialize};
 use serde_yaml::{Mapping, Value as YamlValue};
 
 use crate::{AdapterError, Result};
+
+/// Which JavaScript runtimes an override evaluation may use.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum JsRuntimePolicy {
+    /// Desktop-user context: macOS JavaScriptCore, or `deno` → `qjs` → `node` elsewhere.
+    Any,
+    /// Privileged context: only engines without host I/O (JavaScriptCore on macOS, `deno` without
+    /// permissions elsewhere) and only from administrator-owned install locations.
+    DenoOnly,
+}
+
+/// Out-of-process evaluator installed by privileged daemons so override scripts never run inside
+/// a root / LocalSystem process.
+pub type JsSandboxExecutor = Box<dyn Fn(&str) -> Result<String> + Send + Sync>;
+
+static JS_SANDBOX: OnceLock<JsSandboxExecutor> = OnceLock::new();
+
+/// Routes every JS override evaluation through `executor`. Returns `false` when an executor was
+/// already installed.
+pub fn install_js_sandbox_executor(executor: JsSandboxExecutor) -> bool {
+    JS_SANDBOX.set(executor).is_ok()
+}
+
+/// Evaluates a JS expression with the platform engine in the current process, bypassing any
+/// installed sandbox executor (used by the sandbox child process itself).
+pub fn eval_js_expression_in_process(source: &str, policy: JsRuntimePolicy) -> Result<String> {
+    #[cfg(unix)]
+    if policy == JsRuntimePolicy::Any && unsafe { libc::geteuid() } == 0 {
+        return Err(refuse_root_js());
+    }
+    eval_js_in_process(source, policy)
+}
+
+#[cfg(unix)]
+fn refuse_root_js() -> AdapterError {
+    AdapterError::Compile(
+        coreflow_ir::i18n::tr(
+            "拒绝在 root 进程内直接执行 JS 覆写脚本（需要通过降权沙箱执行）",
+            "Refusing to evaluate JS overrides inside a root process (a de-privileged sandbox is required)",
+        )
+        .to_string(),
+    )
+}
+
+fn eval_js_expression(source: &str) -> Result<String> {
+    if let Some(executor) = JS_SANDBOX.get() {
+        return executor(source);
+    }
+    eval_js_expression_in_process(source, JsRuntimePolicy::Any)
+}
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
@@ -16,8 +68,20 @@ pub struct OverrideTemplate {
     pub id: &'static str,
     pub title: &'static str,
     pub description: &'static str,
+    pub title_en: &'static str,
+    pub description_en: &'static str,
     pub kind: OverrideTemplateKind,
     pub content: &'static str,
+}
+
+impl OverrideTemplate {
+    pub fn localized_title(&self) -> &'static str {
+        coreflow_ir::i18n::tr(self.title, self.title_en)
+    }
+
+    pub fn localized_description(&self) -> &'static str {
+        coreflow_ir::i18n::tr(self.description, self.description_en)
+    }
 }
 
 pub const OVERRIDE_HUB_TEMPLATES: &[OverrideTemplate] = &[
@@ -25,6 +89,8 @@ pub const OVERRIDE_HUB_TEMPLATES: &[OverrideTemplate] = &[
         id: "dns-anti-leak",
         title: "DNS 防泄漏与国内分流加速 (YAML)",
         description: "开启 respect-rules 让代理 DNS 严格遵循路由分流，并为国内与私有域名指定阿里/腾讯 DoH",
+        title_en: "DNS leak protection & domestic DNS split (YAML)",
+        description_en: "Enables respect-rules so proxy DNS follows routing, and uses AliDNS / DNSPod DoH for domestic and private domains",
         kind: OverrideTemplateKind::Yaml,
         content: r#"dns:
   respect-rules: true
@@ -40,6 +106,8 @@ pub const OVERRIDE_HUB_TEMPLATES: &[OverrideTemplate] = &[
         id: "block-quic-443",
         title: "阻断 UDP 443 (QUIC) 规避运营商限速 (YAML)",
         description: "在规则表顶部注入复合规则拦截 UDP 443，使浏览器无缝回退至高吞吐 TCP TLS",
+        title_en: "Block UDP 443 (QUIC) to avoid ISP throttling (YAML)",
+        description_en: "Injects a top-level rule rejecting UDP 443 so browsers fall back to high-throughput TCP TLS",
         kind: OverrideTemplateKind::Yaml,
         content: r#"prepend-rules:
   - AND,((NETWORK,udp),(DST-PORT,443)),REJECT
@@ -49,6 +117,8 @@ pub const OVERRIDE_HUB_TEMPLATES: &[OverrideTemplate] = &[
         id: "ai-streaming-rules",
         title: "AI 与流媒体高优先级规则注入 (YAML)",
         description: "在现有规则前注入 OpenAI、Claude、Gemini 与 Netflix 域名集走默认代理出口",
+        title_en: "High-priority AI & streaming rules (YAML)",
+        description_en: "Prepends OpenAI, Claude, Gemini and Netflix domain sets routed through the default proxy",
         kind: OverrideTemplateKind::Yaml,
         content: r#"prepend-rules:
   - GEOSITE,openai,PROXY
@@ -62,6 +132,8 @@ pub const OVERRIDE_HUB_TEMPLATES: &[OverrideTemplate] = &[
         id: "js-auto-region-groups",
         title: "JS 脚本：自动按地区聚合测速策略组",
         description: "Clash Party 兼容 main(config) 脚本，自动扫描所有节点并注入香港/日本/新加坡/美国 URL-Test 组",
+        title_en: "JS: auto-build per-region URL-Test groups",
+        description_en: "Clash Party compatible main(config) script that scans all nodes and injects Hong Kong / Japan / Singapore / US URL-Test groups",
         kind: OverrideTemplateKind::JavaScript,
         content: r#"function main(config, profileName) {
   const proxies = Array.isArray(config.proxies) ? config.proxies : [];
@@ -106,6 +178,8 @@ pub const OVERRIDE_HUB_TEMPLATES: &[OverrideTemplate] = &[
         id: "js-upgrade-smart",
         title: "JS 脚本：一键将 URL-Test 升级为 Smart 智能组",
         description: "将配置中所有 url-test 策略组自动转换为 Mihomo Smart 内核 LightGBM 智能优选组",
+        title_en: "JS: upgrade URL-Test groups to Smart",
+        description_en: "Converts every url-test group into a Mihomo Smart (LightGBM) group",
         kind: OverrideTemplateKind::JavaScript,
         content: r#"function main(config) {
   if (Array.isArray(config["proxy-groups"])) {
@@ -126,6 +200,8 @@ pub const OVERRIDE_HUB_TEMPLATES: &[OverrideTemplate] = &[
         id: "singbox-cache-tuning",
         title: "sing-box FakeIP 持久化缓存开启 (JSON)",
         description: "递归合并 experimental.cache_file 配置，加速 sing-box 冷启动与 FakeIP 映射持久化",
+        title_en: "Persistent sing-box Fake-IP cache (JSON)",
+        description_en: "Merges experimental.cache_file to speed up sing-box cold start and persist Fake-IP mappings",
         kind: OverrideTemplateKind::Json,
         content: r#"{
   "experimental": {
@@ -204,11 +280,19 @@ pub fn apply_yaml_deep_merge(
     if trimmed.is_empty() {
         return Ok(());
     }
-    let patch: YamlValue = serde_yaml::from_str(trimmed)
-        .map_err(|e| AdapterError::Compile(format!("YAML 覆写片段解析失败: {e}")))?;
+    let patch: YamlValue = serde_yaml::from_str(trimmed).map_err(|e| {
+        AdapterError::Compile(coreflow_ir::trf!(
+            "YAML 覆写片段解析失败: {e}",
+            "Failed to parse the YAML override: {e}"
+        ))
+    })?;
     let Some(patch_map) = patch.as_mapping() else {
         return Err(AdapterError::Compile(
-            "YAML 覆写片段顶层必须是键值映射 (Mapping)".to_string(),
+            coreflow_ir::i18n::tr(
+                "YAML 覆写片段顶层必须是键值映射 (Mapping)",
+                "The YAML override must be a mapping at the top level",
+            )
+            .to_string(),
         ));
     };
 
@@ -297,9 +381,10 @@ fn normalize_injected_rules(seq: &[YamlValue], default_proxy_tag: Option<&str>) 
     seq.iter()
         .map(|item| {
             if let Some(s) = item.as_str()
-                && let Some(rewritten) = rewrite_clash_rule_proxy_target(s, replacement) {
-                    return YamlValue::String(rewritten);
-                }
+                && let Some(rewritten) = rewrite_clash_rule_proxy_target(s, replacement)
+            {
+                return YamlValue::String(rewritten);
+            }
             item.clone()
         })
         .collect()
@@ -434,7 +519,9 @@ fn json_to_js_expr(json_str: &str) -> String {
 /// - **macOS**: Uses Apple's `JavaScriptCore.framework` with `JSContextGroupSetExecutionTimeLimit`
 ///   in-process VM watchdog so infinite loops (`while(true){}`) terminate cleanly without leaking threads.
 /// - **Linux / Windows**: Spawns `deno`, `qjs`, or `node` with concurrent bounded pipe I/O,
-///   per-run random result nonces, temp-file execution on Windows, and `nobody` privilege drop when root.
+///   per-run random result nonces and temp-file execution.
+/// - **Privileged daemons** install a [`JsSandboxExecutor`] so the script runs in a de-privileged
+///   child process (or the permission-less Deno sandbox) instead of the root / LocalSystem process.
 pub fn run_js_override(
     config: &serde_json::Value,
     script: &str,
@@ -451,6 +538,11 @@ pub fn run_js_override(
     let input_expr = json_to_js_expr(&input_json);
     let profile_literal =
         serde_json::to_string(profile_name).map_err(|e| AdapterError::Compile(e.to_string()))?;
+    let missing_main_msg = serde_json::to_string(coreflow_ir::i18n::tr(
+        "JS 覆写脚本必须定义 function main(config) 函数",
+        "The JS override must define function main(config)",
+    ))
+    .map_err(|e| AdapterError::Compile(e.to_string()))?;
 
     let wrapper = format!(
         r#"(function() {{
@@ -468,7 +560,7 @@ if (module.exports && typeof module.exports.parse === "function") return module.
 return null;
 }})();
 if (typeof __cf_user_fn !== "function") {{
-    throw new Error("JS 覆写脚本必须定义 function main(config) 函数");
+    throw new Error({missing_main_msg});
 }}
 const __cfg = ({input_expr});
 const __out = __cf_user_fn(__cfg, {profile_literal});
@@ -478,8 +570,9 @@ return JSON.stringify(__out === undefined ? __cfg : __out);
 
     let out_json_str = eval_js_expression(&wrapper)?;
     serde_json::from_str::<serde_json::Value>(&out_json_str).map_err(|e| {
-        AdapterError::Compile(format!(
-            "JS 覆写脚本返回值无法解析为有效配置对象: {e}"
+        AdapterError::Compile(coreflow_ir::trf!(
+            "JS 覆写脚本返回值无法解析为有效配置对象: {e}",
+            "The JS override returned a value that is not a valid configuration object: {e}"
         ))
     })
 }
@@ -494,24 +587,36 @@ pub fn apply_js_override_to_yaml(
     if script.trim().is_empty() {
         return Ok(());
     }
-    let json_val = serde_json::to_value(&*root)
-        .map_err(|e| AdapterError::Compile(format!("转换 YAML 至 JSON 供 JS 覆写失败: {e}")))?;
+    let json_val = serde_json::to_value(&*root).map_err(|e| {
+        AdapterError::Compile(coreflow_ir::trf!(
+            "转换 YAML 至 JSON 供 JS 覆写失败: {e}",
+            "Failed to convert YAML to JSON for the JS override: {e}"
+        ))
+    })?;
     let mutated_json = run_js_override(&json_val, script, profile_name)?;
-    let mutated_yaml: YamlValue = serde_json::from_value(mutated_json)
-        .map_err(|e| AdapterError::Compile(format!("转换 JS 覆写结果回 YAML 失败: {e}")))?;
+    let mutated_yaml: YamlValue = serde_json::from_value(mutated_json).map_err(|e| {
+        AdapterError::Compile(coreflow_ir::trf!(
+            "转换 JS 覆写结果回 YAML 失败: {e}",
+            "Failed to convert the JS override result back to YAML: {e}"
+        ))
+    })?;
     match mutated_yaml {
         YamlValue::Mapping(new_map) => {
             *root = new_map;
             Ok(())
         }
         _ => Err(AdapterError::Compile(
-            "JS 覆写 main(config) 必须返回顶层配置对象".to_string(),
+            coreflow_ir::i18n::tr(
+                "JS 覆写 main(config) 必须返回顶层配置对象",
+                "JS override main(config) must return the top-level configuration object",
+            )
+            .to_string(),
         )),
     }
 }
 
 #[cfg(target_os = "macos")]
-fn eval_js_expression(source: &str) -> Result<String> {
+fn eval_js_in_process(source: &str, _policy: JsRuntimePolicy) -> Result<String> {
     use std::ffi::{CStr, CString, c_char, c_double, c_void};
     use std::ptr;
     use std::sync::Arc;
@@ -598,14 +703,22 @@ fn eval_js_expression(source: &str) -> Result<String> {
         }
     }
 
-    let c_source = CString::new(source)
-        .map_err(|_| AdapterError::Compile("JS 脚本包含非法空字节".to_string()))?;
+    let c_source = CString::new(source).map_err(|_| {
+        AdapterError::Compile(
+            coreflow_ir::i18n::tr("JS 脚本包含非法空字节", "The JS script contains a NUL byte")
+                .to_string(),
+        )
+    })?;
 
     let prev = ACTIVE_JSC_WORKERS.fetch_add(1, Ordering::AcqRel);
     if prev >= MAX_CONCURRENT_JSC_WORKERS {
         ACTIVE_JSC_WORKERS.fetch_sub(1, Ordering::AcqRel);
         return Err(AdapterError::Compile(
-            "JS 覆写执行队列繁忙，请稍后重试".to_string(),
+            coreflow_ir::i18n::tr(
+                "JS 覆写执行队列繁忙，请稍后重试",
+                "The JS override queue is busy; retry later",
+            )
+            .to_string(),
         ));
     }
 
@@ -627,7 +740,7 @@ fn eval_js_expression(source: &str) -> Result<String> {
                 let group = JSContextGroupCreate();
                 if group.is_null() {
                     Err(AdapterError::Compile(
-                        "初始化 macOS JavaScriptCore 上下文组失败".to_string(),
+                        coreflow_ir::i18n::tr("初始化 macOS JavaScriptCore 上下文组失败", "Failed to initialize the macOS JavaScriptCore context group").to_string(),
                     ))
                 } else {
                     let flag_ptr = Arc::as_ptr(&timed_out_worker) as *mut c_void;
@@ -641,7 +754,7 @@ fn eval_js_expression(source: &str) -> Result<String> {
                     if ctx.is_null() {
                         JSContextGroupRelease(group);
                         Err(AdapterError::Compile(
-                            "初始化 macOS JavaScriptCore 上下文失败".to_string(),
+                            coreflow_ir::i18n::tr("初始化 macOS JavaScriptCore 上下文失败", "Failed to initialize the macOS JavaScriptCore context").to_string(),
                         ))
                     } else {
                         let script_ref = JSStringCreateWithUTF8CString(c_source.as_ptr());
@@ -649,7 +762,7 @@ fn eval_js_expression(source: &str) -> Result<String> {
                             JSGlobalContextRelease(ctx);
                             JSContextGroupRelease(group);
                             Err(AdapterError::Compile(
-                                "创建 JavaScriptCore 脚本文本对象失败".to_string(),
+                                coreflow_ir::i18n::tr("创建 JavaScriptCore 脚本文本对象失败", "Failed to create the JavaScriptCore script string").to_string(),
                             ))
                         } else {
                             let mut exception: JSValueRef = ptr::null();
@@ -665,18 +778,19 @@ fn eval_js_expression(source: &str) -> Result<String> {
 
                             let out = if timed_out_worker.load(Ordering::Acquire) {
                                 Err(AdapterError::Compile(
-                                    "JS 覆写脚本执行超时（超过 1.8 秒，已被看门狗强制终止）"
+                                    coreflow_ir::i18n::tr("JS 覆写脚本执行超时（超过 1.8 秒，已被看门狗强制终止）", "The JS override timed out (over 1.8 s) and was terminated by the watchdog")
                                         .to_string(),
                                 ))
                             } else if !exception.is_null() {
                                 let err_msg = js_string_to_rust(ctx as JSContextRef, exception)
-                                    .unwrap_or_else(|| "未知 JS 执行异常".to_string());
-                                Err(AdapterError::Compile(format!(
-                                    "JS 覆写脚本执行异常: {err_msg}"
+                                    .unwrap_or_else(|| coreflow_ir::i18n::tr("未知 JS 执行异常", "Unknown JS exception").to_string());
+                                Err(AdapterError::Compile(coreflow_ir::trf!(
+                                    "JS 覆写脚本执行异常: {err_msg}",
+"The JS override threw: {err_msg}"
                                 )))
                             } else {
                                 js_string_to_rust(ctx as JSContextRef, result).ok_or_else(|| {
-                                    AdapterError::Compile("JS 覆写脚本未返回有效字符串".to_string())
+                                    AdapterError::Compile(coreflow_ir::i18n::tr("JS 覆写脚本未返回有效字符串", "The JS override did not return a valid string").to_string())
                                 })
                             };
                             JSGlobalContextRelease(ctx);
@@ -690,19 +804,24 @@ fn eval_js_expression(source: &str) -> Result<String> {
         })
         .map_err(|e| {
             ACTIVE_JSC_WORKERS.fetch_sub(1, Ordering::AcqRel);
-            AdapterError::Compile(format!("启动 JS 执行线程失败: {e}"))
+            AdapterError::Compile(coreflow_ir::trf!("启动 JS 执行线程失败: {e}",
+"Failed to start the JS worker thread: {e}"))
         })?;
 
     match rx.recv_timeout(JS_WAIT_TIMEOUT) {
         Ok(res) => res,
         Err(_) => Err(AdapterError::Compile(
-            "JS 覆写脚本执行超时（超过 2 秒，已强制中止等待）".to_string(),
+            coreflow_ir::i18n::tr(
+                "JS 覆写脚本执行超时（超过 2 秒，已强制中止等待）",
+                "The JS override timed out (over 2 s); stopped waiting for it",
+            )
+            .to_string(),
         )),
     }
 }
 
 #[cfg(not(target_os = "macos"))]
-fn eval_js_expression(source: &str) -> Result<String> {
+fn eval_js_in_process(source: &str, policy: JsRuntimePolicy) -> Result<String> {
     use std::fs::OpenOptions;
     use std::io::{Read, Write};
     use std::path::{Path, PathBuf};
@@ -726,17 +845,15 @@ const __cf_res = ({source});
 __cf_emit("{start_mark}" + __cf_res + "{end_mark}");
 "#
     );
-    let timeout = Duration::from_secs(2);
+    let timeout = Duration::from_secs(3);
+    let strict = policy == JsRuntimePolicy::DenoOnly;
 
-    #[cfg(unix)]
-    let running_as_root = unsafe { libc::geteuid() == 0 };
-    #[cfg(not(unix))]
-    let running_as_root = false;
-
-    // Resolve trusted absolute binary locations first before falling back to system directories.
-    fn resolve_js_runtime_bin(name: &str) -> Option<PathBuf> {
+    // Resolve runtimes only from fixed install locations. Privileged evaluations never consult
+    // `PATH` or per-user directories, which an unprivileged user could plant binaries into.
+    fn resolve_js_runtime_bin(name: &str, strict: bool) -> Option<PathBuf> {
         #[cfg(unix)]
         {
+            let _ = strict;
             for dir in ["/usr/bin", "/usr/local/bin", "/opt/homebrew/bin", "/bin"] {
                 let cand = Path::new(dir).join(name);
                 if cand.is_file() {
@@ -748,13 +865,25 @@ __cf_emit("{start_mark}" + __cf_res + "{end_mark}");
         #[cfg(windows)]
         {
             let exe = format!("{name}.exe");
-            if let Ok(pf) = std::env::var("ProgramFiles") {
-                for sub in ["nodejs", "Deno", "QuickJS"] {
-                    let cand = Path::new(&pf).join(sub).join(&exe);
-                    if cand.is_file() {
-                        return Some(cand);
+            let mut roots: Vec<PathBuf> = Vec::new();
+            for var in ["ProgramFiles", "ProgramW6432"] {
+                if let Ok(pf) = std::env::var(var) {
+                    for sub in ["Deno", "deno\\bin", "nodejs", "QuickJS"] {
+                        roots.push(Path::new(&pf).join(sub));
                     }
                 }
+            }
+            if let Ok(pd) = std::env::var("ProgramData") {
+                roots.push(Path::new(&pd).join("chocolatey").join("bin"));
+            }
+            for root in roots {
+                let cand = root.join(&exe);
+                if cand.is_file() {
+                    return Some(cand);
+                }
+            }
+            if strict {
+                return None;
             }
             if let Ok(home) = std::env::var("USERPROFILE") {
                 let deno_cand = Path::new(&home).join(".deno").join("bin").join(&exe);
@@ -766,19 +895,25 @@ __cf_emit("{start_mark}" + __cf_res + "{end_mark}");
         }
     }
 
-    struct TempScriptGuard(Option<PathBuf>);
-    impl Drop for TempScriptGuard {
+    struct TempPathGuard(Option<PathBuf>);
+    impl Drop for TempPathGuard {
         fn drop(&mut self) {
             if let Some(ref p) = self.0 {
-                let _ = std::fs::remove_file(p);
+                if p.is_dir() {
+                    let _ = std::fs::remove_dir_all(p);
+                } else {
+                    let _ = std::fs::remove_file(p);
+                }
             }
         }
     }
 
-    // When non-root (including Windows, where `/dev/stdin` does not exist), write to a restricted
-    // 0600 temporary `.js` file so `stdin` is `Stdio::null()`. When root on Unix, pass via
-    // concurrent piped `stdin` and drop child UID/GID to `65534` (`nobody`) in `pre_exec`.
-    let temp_script = if !running_as_root {
+    // Desktop-user evaluations write the program to a 0600 temporary `.js` file (`/dev/stdin` does
+    // not exist on Windows). Privileged evaluations feed it to `deno run -` through stdin and give
+    // Deno a throwaway cache directory.
+    let temp_script = if strict {
+        None
+    } else {
         let path = std::env::temp_dir().join(format!(".cf-override-{nonce}.js"));
         let mut opts = OpenOptions::new();
         opts.write(true).create_new(true);
@@ -787,28 +922,40 @@ __cf_emit("{start_mark}" + __cf_res + "{end_mark}");
             use std::os::unix::fs::OpenOptionsExt;
             opts.mode(0o600).custom_flags(libc::O_NOFOLLOW);
         }
-        let mut f = opts
-            .open(&path)
-            .map_err(|e| AdapterError::Compile(format!("创建临时 JS 脚本失败: {e}")))?;
-        f.write_all(runner_code.as_bytes())
-            .map_err(|e| AdapterError::Compile(format!("写入临时 JS 脚本失败: {e}")))?;
+        let mut f = opts.open(&path).map_err(|e| {
+            AdapterError::Compile(coreflow_ir::trf!(
+                "创建临时 JS 脚本失败: {e}",
+                "Failed to create the temporary JS script: {e}"
+            ))
+        })?;
+        f.write_all(runner_code.as_bytes()).map_err(|e| {
+            AdapterError::Compile(coreflow_ir::trf!(
+                "写入临时 JS 脚本失败: {e}",
+                "Failed to write the temporary JS script: {e}"
+            ))
+        })?;
         drop(f);
         Some(path)
-    } else {
-        None
     };
-    let _temp_guard = TempScriptGuard(temp_script.clone());
+    let _temp_guard = TempPathGuard(temp_script.clone());
+    let deno_dir = strict.then(|| std::env::temp_dir().join(format!("cf-deno-{nonce}")));
+    let _deno_dir_guard = TempPathGuard(deno_dir.clone());
 
-    let runtime_names = ["deno", "qjs", "node"];
-    for rt_name in runtime_names {
-        let Some(bin_path) = resolve_js_runtime_bin(rt_name) else {
+    let runtime_names: &[&str] = if strict {
+        &["deno"]
+    } else {
+        &["deno", "qjs", "node"]
+    };
+    for rt_name in runtime_names.iter().copied() {
+        let Some(bin_path) = resolve_js_runtime_bin(rt_name, strict) else {
             continue;
         };
         let mut cmd = Command::new(&bin_path);
         if let Some(ref script_file) = temp_script {
             match rt_name {
                 "deno" => {
-                    cmd.args(["run", "--no-prompt"]).arg(script_file);
+                    cmd.args(["run", "--quiet", "--no-prompt", "--no-remote"])
+                        .arg(script_file);
                 }
                 "qjs" => {
                     cmd.arg(script_file);
@@ -820,34 +967,24 @@ __cf_emit("{start_mark}" + __cf_res + "{end_mark}");
             }
             cmd.stdin(Stdio::null());
         } else {
-            match rt_name {
-                "deno" => {
-                    cmd.args(["eval", "--no-prompt", "-"]);
-                }
-                "qjs" => {
-                    cmd.arg("/dev/stdin");
-                }
-                _ => {
-                    cmd.args(["--disallow-code-generation-from-strings", "-"]);
-                }
+            cmd.args([
+                "run",
+                "--quiet",
+                "--no-prompt",
+                "--no-remote",
+                "--no-npm",
+                "--no-config",
+                "-",
+            ])
+            .env("NO_COLOR", "1")
+            .stdin(Stdio::piped());
+            if let Some(ref dir) = deno_dir {
+                let _ = std::fs::create_dir_all(dir);
+                cmd.env("DENO_DIR", dir);
             }
-            cmd.stdin(Stdio::piped());
         }
         cmd.stdout(Stdio::piped()).stderr(Stdio::piped());
 
-        #[cfg(unix)]
-        if running_as_root {
-            use std::os::unix::process::CommandExt;
-            unsafe {
-                cmd.pre_exec(|| {
-                    let _ = libc::setgroups(0, std::ptr::null());
-                    if libc::setgid(65534) != 0 || libc::setuid(65534) != 0 {
-                        return Err(std::io::Error::last_os_error());
-                    }
-                    Ok(())
-                });
-            }
-        }
         #[cfg(windows)]
         {
             use std::os::windows::process::CommandExt;
@@ -888,8 +1025,9 @@ __cf_emit("{start_mark}" + __cf_res + "{end_mark}");
                     if Instant::now() >= deadline {
                         let _ = child.kill();
                         let _ = child.wait();
-                        return Err(AdapterError::Compile(format!(
-                            "JS 覆写脚本执行超时（{rt_name}，超过 2 秒）"
+                        return Err(AdapterError::Compile(coreflow_ir::trf!(
+                            "JS 覆写脚本执行超时（{rt_name}，超过 3 秒）",
+                            "The JS override timed out ({rt_name}, over 3 seconds)"
                         )));
                     }
                     std::thread::sleep(Duration::from_millis(15));
@@ -897,8 +1035,9 @@ __cf_emit("{start_mark}" + __cf_res + "{end_mark}");
                 Err(e) => {
                     let _ = child.kill();
                     let _ = child.wait();
-                    return Err(AdapterError::Compile(format!(
-                        "等待 JS 运行时失败 ({rt_name}): {e}"
+                    return Err(AdapterError::Compile(coreflow_ir::trf!(
+                        "等待 JS 运行时失败 ({rt_name}): {e}",
+                        "Failed to wait for the JS runtime ({rt_name}): {e}"
                     )));
                 }
             }
@@ -922,18 +1061,34 @@ __cf_emit("{start_mark}" + __cf_res + "{end_mark}");
                 }
             }
             return Err(AdapterError::Compile(
-                "JS 覆写脚本未输出有效结果标记".to_string(),
+                coreflow_ir::i18n::tr(
+                    "JS 覆写脚本未输出有效结果标记",
+                    "The JS override did not print a valid result marker",
+                )
+                .to_string(),
             ));
         } else {
-            return Err(AdapterError::Compile(format!(
-                "JS 覆写脚本执行失败 ({rt_name}): {}",
-                stderr.trim()
+            let detail = stderr.trim();
+            return Err(AdapterError::Compile(coreflow_ir::trf!(
+                "JS 覆写脚本执行失败 ({rt_name}): {detail}",
+                "The JS override failed ({rt_name}): {detail}"
             )));
         }
     }
 
     Err(AdapterError::Compile(
-        "当前系统未检测到 Deno、QuickJS (qjs) 或 Node.js 运行时，无法执行 JS 覆写脚本".to_string(),
+        if strict {
+            coreflow_ir::i18n::tr(
+                "系统提权模式下 JS 覆写只能在 Deno 沙箱中执行：请把 Deno 安装到系统目录（如 /usr/local/bin 或 %ProgramFiles%\\Deno）后重试",
+                "In privileged mode JS overrides only run in the Deno sandbox: install Deno into a system location (e.g. /usr/local/bin or %ProgramFiles%\\Deno) and retry",
+            )
+        } else {
+            coreflow_ir::i18n::tr(
+                "当前系统未检测到 Deno、QuickJS (qjs) 或 Node.js 运行时，无法执行 JS 覆写脚本",
+                "No Deno, QuickJS (qjs) or Node.js runtime was found, so the JS override cannot run",
+            )
+        }
+        .to_string(),
     ))
 }
 
@@ -1020,7 +1175,11 @@ append-rules:
             .unwrap();
         let out = match run_js_override(&base_cfg, tpl.content, "主力订阅") {
             Ok(v) => v,
-            Err(err) if !cfg!(target_os = "macos") && err.to_string().contains("未检测到 Deno") => {
+            Err(err)
+                if !cfg!(target_os = "macos")
+                    && (err.to_string().contains("未检测到 Deno")
+                        || err.to_string().contains("No Deno")) =>
+            {
                 return;
             }
             Err(err) => panic!("js override failed: {err}"),

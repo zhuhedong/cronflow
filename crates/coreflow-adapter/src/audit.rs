@@ -91,14 +91,27 @@ pub enum DialFailureKind {
 impl DialFailureKind {
     pub fn summary_zh(&self) -> &'static str {
         match self {
-            Self::Timeout => "握手/连接超时",
-            Self::ConnectionRefused => "连接被拒绝 (ECONNREFUSED)",
-            Self::ConnectionReset => "对端重置连接 (RST/EOF)",
-            Self::TlsHandshake => "TLS/QUIC 握手异常",
-            Self::DnsFailed => "DNS 解析失败",
-            Self::NetworkUnreachable => "网络不可达 (ENETUNREACH)",
-            Self::AuthFailed => "节点认证/鉴权失败",
-            Self::Other => "拨号连接异常",
+            Self::Timeout => coreflow_ir::i18n::tr("握手/连接超时", "Handshake / connect timeout"),
+            Self::ConnectionRefused => coreflow_ir::i18n::tr(
+                "连接被拒绝 (ECONNREFUSED)",
+                "Connection refused (ECONNREFUSED)",
+            ),
+            Self::ConnectionReset => coreflow_ir::i18n::tr(
+                "对端重置连接 (RST/EOF)",
+                "Connection reset by peer (RST/EOF)",
+            ),
+            Self::TlsHandshake => {
+                coreflow_ir::i18n::tr("TLS/QUIC 握手异常", "TLS/QUIC handshake error")
+            }
+            Self::DnsFailed => coreflow_ir::i18n::tr("DNS 解析失败", "DNS resolution failed"),
+            Self::NetworkUnreachable => coreflow_ir::i18n::tr(
+                "网络不可达 (ENETUNREACH)",
+                "Network unreachable (ENETUNREACH)",
+            ),
+            Self::AuthFailed => {
+                coreflow_ir::i18n::tr("节点认证/鉴权失败", "Node authentication failed")
+            }
+            Self::Other => coreflow_ir::i18n::tr("拨号连接异常", "Dial error"),
         }
     }
 }
@@ -273,7 +286,8 @@ impl RequestAuditor {
                 matched.status = AuditRequestStatus::Failed(reason_tag);
                 if matched.ended_at.is_none() {
                     matched.ended_at = Some(failure.timestamp);
-                    matched.duration_ms = duration_between_ms(matched.started_at, failure.timestamp);
+                    matched.duration_ms =
+                        duration_between_ms(matched.started_at, failure.timestamp);
                 }
                 return;
             }
@@ -500,27 +514,28 @@ fn parse_dns_log_line(source: &str, line: &str) -> Option<DnsLogEntry> {
                 || tok.eq_ignore_ascii_case("exchanged")
                 || tok.eq_ignore_ascii_case("domain")
                 || tok.eq_ignore_ascii_case("cached"))
-                && let Some(&cand) = tokens.get(i + 1) {
-                    let domain = clean_domain_token(cand);
-                    if looks_like_domain(&domain) {
-                        let tail = tokens[i + 2..].join(" ");
-                        let qtype = detect_qtype(&tail).unwrap_or_else(|| "A".to_string());
-                        let result = if tail.is_empty() {
-                            "queried".to_string()
-                        } else {
-                            tail
-                        };
-                        return Some(DnsLogEntry {
-                            timestamp: Utc::now(),
-                            source: source.to_string(),
-                            domain,
-                            query_type: qtype,
-                            result,
-                            upstream,
-                            latency_ms,
-                        });
-                    }
+                && let Some(&cand) = tokens.get(i + 1)
+            {
+                let domain = clean_domain_token(cand);
+                if looks_like_domain(&domain) {
+                    let tail = tokens[i + 2..].join(" ");
+                    let qtype = detect_qtype(&tail).unwrap_or_else(|| "A".to_string());
+                    let result = if tail.is_empty() {
+                        "queried".to_string()
+                    } else {
+                        tail
+                    };
+                    return Some(DnsLogEntry {
+                        timestamp: Utc::now(),
+                        source: source.to_string(),
+                        domain,
+                        query_type: qtype,
+                        result,
+                        upstream,
+                        latency_ms,
+                    });
                 }
+            }
         }
     }
 
@@ -907,6 +922,9 @@ mod tests {
         let rss = sample_process_rss_bytes(my_pid);
         let _ = rss;
         #[cfg(target_os = "macos")]
-        assert!(rss > 100_000, "expected positive RSS bytes on macOS, got {rss}");
+        assert!(
+            rss > 100_000,
+            "expected positive RSS bytes on macOS, got {rss}"
+        );
     }
 }

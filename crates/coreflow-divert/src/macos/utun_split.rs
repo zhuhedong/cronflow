@@ -12,9 +12,9 @@ use parking_lot::{Mutex, RwLock};
 use tokio::sync::{Mutex as AsyncMutex, mpsc};
 
 use crate::macos::process::lookup_process_by_local_port;
-use crate::macos::system_proxy::PreApplyServiceHook;
 #[cfg(target_os = "macos")]
 use crate::macos::system_proxy::MacSystemProxyBackend;
+use crate::macos::system_proxy::PreApplyServiceHook;
 use crate::stack::{
     DivertTelemetry, NetstackConfig, NetstackControl, ProcessResolverFn, SmoltcpNetstack,
     is_routable_public_vps_ip,
@@ -213,7 +213,7 @@ impl MacUtunSplitBackend {
             }
         } else if !resolved_vps_v6.is_empty() {
             tracing::debug!(
-                "跳过 {} 个 IPv6 VPS /128 绕过路由：未检测到默认 IPv6 网关",
+                "Skipping {} IPv6 VPS /128 bypass routes: no default IPv6 gateway",
                 resolved_vps_v6.len()
             );
         }
@@ -275,11 +275,15 @@ impl MacUtunSplitBackend {
                 } else if is_critical {
                     let failed_cidr = r.dest_cidr.clone();
                     teardown_routes_list(applied);
-                    return Err(DivertError::NetworkConfig(format!(
-                        "安装关键 macOS utun 路由失败 ({failed_cidr})，已自动回滚已写入路由"
+                    return Err(DivertError::NetworkConfig(coreflow_ir::trf!(
+                        "安装关键 macOS utun 路由失败 ({failed_cidr})，已自动回滚已写入路由",
+                        "Failed to install critical macOS utun route ({failed_cidr}); installed routes were rolled back"
                     )));
                 } else {
-                    tracing::warn!("安装次要绕过路由失败 ({}): 继续", r.dest_cidr);
+                    tracing::warn!(
+                        "Installing a secondary bypass route failed ({}); continuing",
+                        r.dest_cidr
+                    );
                 }
             }
             Ok(applied)
@@ -382,6 +386,16 @@ fn apply_utun_service_dns(services: &[String]) -> HashMap<String, Vec<String>> {
     saved
 }
 
+/// Points the DNS of every enabled network service at the utun sentinel (`198.18.0.2`) for cores
+/// that create their own TUN (sing-box native fast path). The sentinel is routed into the TUN,
+/// where the core's `hijack-dns` rule answers it; without this, queries to a LAN resolver such as
+/// `192.168.1.1` follow the more specific connected route and bypass the tunnel and Fake-IP.
+/// The caller's `NetworkGuard` snapshot restores the previous servers on stop or crash recovery.
+#[cfg(target_os = "macos")]
+pub fn point_network_services_dns_at_tun_sentinel() -> HashMap<String, Vec<String>> {
+    apply_utun_service_dns(&MacSystemProxyBackend::list_active_network_services())
+}
+
 #[cfg(target_os = "macos")]
 fn restore_utun_service_dns(saved: HashMap<String, Vec<String>>) {
     for (svc, orig) in saved {
@@ -425,7 +439,7 @@ impl TrafficInterceptor for MacUtunSplitBackend {
             supports_process_matching: true,
             creates_virtual_nic: true,
             description:
-                "方案 A · macOS 双栈 (IPv4/IPv6) utun + smoltcp 流重组 + Darwin 进程归属 + IP_BOUND_IF 防环路"
+                coreflow_ir::i18n::tr("方案 A · macOS 双栈 (IPv4/IPv6) utun + smoltcp 流重组 + Darwin 进程归属 + IP_BOUND_IF 防环路", "Plan A · macOS dual-stack utun + smoltcp reassembly + Darwin process attribution + IP_BOUND_IF loop protection")
                     .to_string(),
         }
     }
@@ -436,7 +450,7 @@ impl TrafficInterceptor for MacUtunSplitBackend {
         #[cfg(unix)]
         if unsafe { libc::geteuid() } != 0 {
             return Err(DivertError::PrivilegeRequired(
-                "创建 macOS utun 虚拟网卡需要 root 权限（可在设置中一键弹窗授权安装守护服务）"
+                coreflow_ir::i18n::tr("创建 macOS utun 虚拟网卡需要 root 权限（可在设置中一键弹窗授权安装守护服务）", "Creating the macOS utun interface requires root (authorize the system service in Settings)")
                     .to_string(),
             ));
         }
@@ -449,7 +463,7 @@ impl TrafficInterceptor for MacUtunSplitBackend {
             .map(ToOwned::to_owned)
         else {
             return Err(DivertError::NetworkConfig(
-                "未检测到活跃的 macOS 物理出口网卡，拒绝启用 utun 以防路由死循环".to_string(),
+                coreflow_ir::i18n::tr("未检测到活跃的 macOS 物理出口网卡，拒绝启用 utun 以防路由死循环", "No active macOS physical interface was found; refusing to enable utun to avoid a routing loop").to_string(),
             ));
         };
         plan.primary_interface = Some(phys_iface);
@@ -473,8 +487,10 @@ impl TrafficInterceptor for MacUtunSplitBackend {
         // Resolve VPS hostnames concurrently with bounded timeout before installing routes.
         let (resolved_v4, resolved_v6) = resolve_host_ips_batch(&plan.vps_server_ips).await;
         let (primary_v4, _) = resolve_host_ips_batch(&plan.primary_vps_ips).await;
-        let critical_v4_cidrs: HashSet<String> =
-            primary_v4.into_iter().map(|ip| format!("{ip}/32")).collect();
+        let critical_v4_cidrs: HashSet<String> = primary_v4
+            .into_iter()
+            .map(|ip| format!("{ip}/32"))
+            .collect();
 
         let dev = Arc::new(
             tun_rs::DeviceBuilder::new()
@@ -483,7 +499,10 @@ impl TrafficInterceptor for MacUtunSplitBackend {
                 .mtu(1500)
                 .build_async()
                 .map_err(|e| {
-                    DivertError::NetworkConfig(format!("创建 macOS utun 设备失败: {e}"))
+                    DivertError::NetworkConfig(coreflow_ir::trf!(
+                        "创建 macOS utun 设备失败: {e}",
+                        "Failed to create the macOS utun device: {e}"
+                    ))
                 })?,
         );
 
@@ -491,7 +510,8 @@ impl TrafficInterceptor for MacUtunSplitBackend {
         *self.shared_outbound_iface.write() = plan.primary_interface.clone();
 
         let dns_hijack_addr: Option<SocketAddr> = plan.dns_hijack_addr.parse().ok();
-        let should_apply_host_dns = dns_hijack_addr.is_some() && self.router.has_active_proxy_targets();
+        let should_apply_host_dns =
+            dns_hijack_addr.is_some() && self.router.has_active_proxy_targets();
 
         let planned = Self::compute_dual_stack_routes_with_resolved(
             &utun_name,
@@ -521,7 +541,12 @@ impl TrafficInterceptor for MacUtunSplitBackend {
             Ok((routes, dns_map))
         })
         .await
-        .map_err(|e| DivertError::NetworkConfig(format!("路由安装任务异常终止: {e}")))??;
+        .map_err(|e| {
+            DivertError::NetworkConfig(coreflow_ir::trf!(
+                "路由安装任务异常终止: {e}",
+                "The route installation task failed: {e}"
+            ))
+        })??;
 
         *self.installed_routes.lock() = applied;
         *self.hijacked_dns_services.lock() = saved_dns;
@@ -1204,14 +1229,20 @@ mod tests {
                 .any(|r| r.dest_cidr == "0.0.0.0/1" && !r.is_ipv6)
         );
         assert!(routes.iter().any(|r| r.dest_cidr == "::/1" && r.is_ipv6));
-        assert!(routes.iter().any(|r| r.dest_cidr == "8000::/1" && r.is_ipv6));
+        assert!(
+            routes
+                .iter()
+                .any(|r| r.dest_cidr == "8000::/1" && r.is_ipv6)
+        );
 
         // Without an IPv6 gateway, never emit a bare `-interface` route for global IPv6 VPS endpoints
         let mut plan_no_v6_gw = plan;
         plan_no_v6_gw.primary_gateway_v6 = None;
         let routes_no_v6 = MacUtunSplitBackend::compute_dual_stack_routes("utun88", &plan_no_v6_gw);
         assert!(
-            !routes_no_v6.iter().any(|r| r.dest_cidr == "2001:db8::99/128"),
+            !routes_no_v6
+                .iter()
+                .any(|r| r.dest_cidr == "2001:db8::99/128"),
             "global IPv6 VPS route must not fall back to bare -interface without IPv6 gateway"
         );
     }

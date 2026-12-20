@@ -12,7 +12,10 @@ use url::Url;
 
 const MAX_CACHED_PROBE_CLIENTS: usize = 32;
 
-fn cached_probe_client(normalized_proxy: &str, connect_timeout_ms: u64) -> Result<reqwest::Client, String> {
+fn cached_probe_client(
+    normalized_proxy: &str,
+    connect_timeout_ms: u64,
+) -> Result<reqwest::Client, String> {
     static CACHE: OnceLock<Mutex<HashMap<(String, u64), reqwest::Client>>> = OnceLock::new();
     let cache = CACHE.get_or_init(|| Mutex::new(HashMap::new()));
     let key = (normalized_proxy.to_string(), connect_timeout_ms);
@@ -20,15 +23,20 @@ fn cached_probe_client(normalized_proxy: &str, connect_timeout_ms: u64) -> Resul
         return Ok(existing);
     }
 
-    let proxy =
-        reqwest::Proxy::all(normalized_proxy).map_err(|e| format!("代理地址无效: {e}"))?;
+    let proxy = reqwest::Proxy::all(normalized_proxy)
+        .map_err(|e| coreflow_ir::trf!("代理地址无效: {e}", "Invalid proxy address: {e}"))?;
     let client = reqwest::Client::builder()
         .proxy(proxy)
         .connect_timeout(Duration::from_millis(connect_timeout_ms.max(200)))
         .redirect(reqwest::redirect::Policy::none())
         .pool_max_idle_per_host(8)
         .build()
-        .map_err(|e| format!("创建测速客户端失败: {e}"))?;
+        .map_err(|e| {
+            coreflow_ir::trf!(
+                "创建测速客户端失败: {e}",
+                "Failed to create the latency test client: {e}"
+            )
+        })?;
 
     let mut guard = cache.lock();
     if guard.len() >= MAX_CACHED_PROBE_CLIENTS {
@@ -72,14 +80,25 @@ pub async fn probe_tcping_batch(
             let _permit = sem.acquire_owned().await.ok();
             let deadline = tokio::time::Instant::now() + timeout;
 
-            let resolved = match tokio::time::timeout_at(deadline, lookup_host((host.as_str(), port))).await {
-                Ok(Ok(mut addrs)) => match addrs.next() {
-                    Some(addr) => Ok(addr),
-                    None => Err(format!("DNS 未返回有效地址 ({host})")),
-                },
-                Ok(Err(err)) => Err(format!("DNS 解析失败 ({host}): {err}")),
-                Err(_) => Err("DNS 解析超时".to_string()),
-            };
+            let resolved =
+                match tokio::time::timeout_at(deadline, lookup_host((host.as_str(), port))).await {
+                    Ok(Ok(mut addrs)) => match addrs.next() {
+                        Some(addr) => Ok(addr),
+                        None => Err(coreflow_ir::trf!(
+                            "DNS 未返回有效地址 ({host})",
+                            "DNS returned no valid address ({host})"
+                        )),
+                    },
+                    Ok(Err(err)) => Err(coreflow_ir::trf!(
+                        "DNS 解析失败 ({host}): {err}",
+                        "DNS resolution failed ({host}): {err}"
+                    )),
+                    Err(_) => Err(coreflow_ir::i18n::tr(
+                        "DNS 解析超时",
+                        "DNS resolution timed out",
+                    )
+                    .to_string()),
+                };
 
             let res = match resolved {
                 Ok(sock_addr) => {
@@ -101,7 +120,10 @@ pub async fn probe_tcping_batch(
                             chain_id: None,
                             tcping_ms: None,
                             http204_ms: None,
-                            error: Some(format!("TCP 连接失败: {err}")),
+                            error: Some(coreflow_ir::trf!(
+                                "TCP 连接失败: {err}",
+                                "TCP connect failed: {err}"
+                            )),
                             checked_at: Utc::now(),
                         },
                         Err(_) => ProbeResult {
@@ -109,7 +131,10 @@ pub async fn probe_tcping_batch(
                             chain_id: None,
                             tcping_ms: None,
                             http204_ms: None,
-                            error: Some("TCPing 超时".to_string()),
+                            error: Some(
+                                coreflow_ir::i18n::tr("TCPing 超时", "TCPing timed out")
+                                    .to_string(),
+                            ),
                             checked_at: Utc::now(),
                         },
                     }
@@ -141,10 +166,14 @@ pub async fn probe_http204_via_socks5(
     test_url: &str,
     timeout: Duration,
 ) -> Result<u32, String> {
-    let parsed_test =
-        Url::parse(test_url.trim()).map_err(|e| format!("测速 URL 无效: {e}"))?;
+    let parsed_test = Url::parse(test_url.trim())
+        .map_err(|e| coreflow_ir::trf!("测速 URL 无效: {e}", "Invalid test URL: {e}"))?;
     if !matches!(parsed_test.scheme(), "http" | "https") {
-        return Err(format!("测速 URL 协议不受支持: {}", parsed_test.scheme()));
+        return Err(coreflow_ir::trf!(
+            "测速 URL 协议不受支持: {}",
+            "Unsupported test URL scheme: {}",
+            parsed_test.scheme()
+        ));
     }
 
     // Upgrade `socks5://` to `socks5h://` so DNS resolves remotely through the proxy (prevents DNS leaks).
@@ -166,13 +195,17 @@ pub async fn probe_http204_via_socks5(
         .timeout(timeout)
         .send()
         .await
-        .map_err(|e| format!("代理请求失败: {e}"))?;
+        .map_err(|e| coreflow_ir::trf!("代理请求失败: {e}", "Proxy request failed: {e}"))?;
 
     let code = resp.status().as_u16();
     if (200..400).contains(&code) {
         Ok(started.elapsed().as_millis().min(u32::MAX as u128) as u32)
     } else {
-        Err(format!("非预期 HTTP 状态码: {}", resp.status()))
+        Err(coreflow_ir::trf!(
+            "非预期 HTTP 状态码: {}",
+            "Unexpected HTTP status: {}",
+            resp.status()
+        ))
     }
 }
 

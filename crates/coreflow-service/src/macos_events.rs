@@ -2,9 +2,9 @@
 //! and `IOKit` (`IORegisterForSystemPower`).
 
 #[cfg(target_os = "macos")]
-use std::sync::Arc;
-#[cfg(target_os = "macos")]
 use parking_lot::Mutex;
+#[cfg(target_os = "macos")]
+use std::sync::Arc;
 
 #[allow(dead_code)]
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -80,8 +80,10 @@ impl Drop for HostEventMonitorGuard {
 /// Spawns a background OS RunLoop listener on macOS that delivers sub-10ms notifications whenever:
 /// - IPv4/IPv6 global routes, DNS servers, or Wi-Fi/AirPort associations change (`SCDynamicStore`)
 /// - The Mac enters sleep or wakes from sleep (`IORegisterForSystemPower`)
-pub fn spawn_host_event_monitor()
--> (tokio::sync::mpsc::UnboundedReceiver<HostSystemEvent>, HostEventMonitorGuard) {
+pub fn spawn_host_event_monitor() -> (
+    tokio::sync::mpsc::UnboundedReceiver<HostSystemEvent>,
+    HostEventMonitorGuard,
+) {
     let (tx, rx) = tokio::sync::mpsc::unbounded_channel();
 
     #[cfg(target_os = "macos")]
@@ -363,6 +365,7 @@ mod tests {
     use super::*;
 
     #[test]
+    #[cfg_attr(not(target_os = "macos"), allow(clippy::drop_non_drop))]
     fn test_host_event_monitor_rapid_spawn_and_drop_never_deadlocks() {
         for idx in 0..24 {
             let (_rx, guard) = spawn_host_event_monitor();

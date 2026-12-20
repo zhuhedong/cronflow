@@ -11,7 +11,7 @@ use serde_json::{Value, json};
 use crate::compat::{collect_blocking_referenced_nodes, is_node_compatible_with_core};
 use crate::compiler::{
     CompileOptions, CompiledArtifact, CoreCompiler, OutboundIndex,
-    build_dynamic_inbound_map_for_core, chain_hop_tag, group_tag, node_tag,
+    build_dynamic_inbound_map_for_core, chain_hop_tag, group_tag, node_tag, resolve_dialer_tag,
 };
 use crate::override_engine::{deep_merge_json, run_js_override};
 use crate::{AdapterError, Result};
@@ -78,6 +78,15 @@ fn resolve_xray_group<'a>(
             .find_map(|mid| nodes_by_id.get(mid).copied())
     {
         return XrayGroupResolved::Node(node);
+    }
+
+    if let Some(cid) = group.chains.iter().find(|cid| {
+        bundle
+            .chains
+            .iter()
+            .any(|c| c.id == **cid && !c.hops.is_empty())
+    }) {
+        return XrayGroupResolved::Chain(*cid);
     }
 
     for child_gid in &group.sub_groups {
@@ -217,7 +226,11 @@ impl CoreCompiler for XrayCompiler {
     fn compile(&self, bundle: &UnifiedIrBundle, opts: &CompileOptions) -> Result<CompiledArtifact> {
         if opts.control_api_secret.trim().is_empty() {
             return Err(AdapterError::Compile(
-                "Xray 控制 API 密钥不能为空".to_string(),
+                coreflow_ir::i18n::tr(
+                    "Xray 控制 API 密钥不能为空",
+                    "The Xray control API secret must not be empty",
+                )
+                .to_string(),
             ));
         }
 
@@ -225,8 +238,11 @@ impl CoreCompiler for XrayCompiler {
         let outbound_index = OutboundIndex::from_bundle(bundle);
         let nodes_by_id: HashMap<NodeId, &StandaloneNode> =
             bundle.nodes.iter().map(|n| (n.id, n)).collect();
-        let name_index: HashMap<NodeId, &str> =
-            bundle.nodes.iter().map(|n| (n.id, n.name.as_str())).collect();
+        let name_index: HashMap<NodeId, &str> = bundle
+            .nodes
+            .iter()
+            .map(|n| (n.id, n.name.as_str()))
+            .collect();
 
         let compatible_node_ids: HashSet<NodeId> = bundle
             .nodes
@@ -334,7 +350,10 @@ impl CoreCompiler for XrayCompiler {
         for chain in &bundle.chains {
             for (idx, hop_id) in chain.hops.iter().enumerate() {
                 let node = nodes_by_id.get(hop_id).ok_or_else(|| {
-                    AdapterError::Compile(format!("链路节点 {hop_id} 不存在"))
+                    AdapterError::Compile(coreflow_ir::trf!(
+                        "链路节点 {hop_id} 不存在",
+                        "Chain hop node {hop_id} does not exist"
+                    ))
                 })?;
                 let tag = chain_hop_tag(chain.id, idx);
                 let proxy_tag = if idx > 0 {
@@ -343,6 +362,32 @@ impl CoreCompiler for XrayCompiler {
                     None
                 };
                 outbounds.push(compile_xray_outbound(node, tag, proxy_tag, outbound_iface)?);
+            }
+        }
+
+        // Mihomo `dialer-proxy` imports via `sockopt.dialerProxy`.
+        let all_group_ids: HashSet<GroupId> = bundle.proxy_groups.iter().map(|g| g.id).collect();
+        let dialer_tag_of = |node: &StandaloneNode| {
+            resolve_dialer_tag(
+                node,
+                bundle,
+                &compiled_node_ids,
+                &resolved_group_nodes,
+                &all_group_ids,
+            )
+        };
+        for node in bundle
+            .nodes
+            .iter()
+            .filter(|n| compiled_node_ids.contains(&n.id))
+        {
+            let Some(dialer) = dialer_tag_of(node) else {
+                continue;
+            };
+            let tag = node_tag(node.id);
+            let compiled = compile_xray_outbound(node, tag.clone(), Some(dialer), outbound_iface)?;
+            if let Some(slot) = outbounds.iter_mut().find(|o| o["tag"] == tag.as_str()) {
+                *slot = compiled;
             }
         }
 
@@ -361,7 +406,12 @@ impl CoreCompiler for XrayCompiler {
                 &mut visited,
             ) {
                 XrayGroupResolved::Node(chosen) => {
-                    outbounds.push(compile_xray_outbound(chosen, g_tag, None, outbound_iface)?);
+                    outbounds.push(compile_xray_outbound(
+                        chosen,
+                        g_tag,
+                        dialer_tag_of(chosen),
+                        outbound_iface,
+                    )?);
                 }
                 XrayGroupResolved::Chain(cid) => {
                     if let Some(chain) = bundle.chains.iter().find(|c| c.id == cid)
@@ -706,11 +756,20 @@ impl CoreCompiler for XrayCompiler {
         });
 
         if rt.config_override.enabled && !rt.config_override.json_patch.trim().is_empty() {
-            let patch: Value = serde_json::from_str(rt.config_override.json_patch.trim())
-                .map_err(|e| AdapterError::Compile(format!("JSON 覆写片段解析失败: {e}")))?;
+            let patch: Value =
+                serde_json::from_str(rt.config_override.json_patch.trim()).map_err(|e| {
+                    AdapterError::Compile(coreflow_ir::trf!(
+                        "JSON 覆写片段解析失败: {e}",
+                        "Failed to parse the JSON override: {e}"
+                    ))
+                })?;
             if !patch.is_object() {
                 return Err(AdapterError::Compile(
-                    "JSON 覆写片段必须是顶层对象 ({...})".to_string(),
+                    coreflow_ir::i18n::tr(
+                        "JSON 覆写片段必须是顶层对象 ({...})",
+                        "The JSON override must be a top-level object ({...})",
+                    )
+                    .to_string(),
                 ));
             }
             deep_merge_json(&mut root, &patch);
@@ -720,7 +779,11 @@ impl CoreCompiler for XrayCompiler {
         }
         if !root.is_object() {
             return Err(AdapterError::Compile(
-                "Xray JS 覆写返回值必须是顶层对象 ({...})".to_string(),
+                coreflow_ir::i18n::tr(
+                    "Xray JS 覆写返回值必须是顶层对象 ({...})",
+                    "The Xray JS override must return a top-level object ({...})",
+                )
+                .to_string(),
             ));
         }
 
@@ -765,13 +828,10 @@ impl CoreCompiler for XrayCompiler {
                     found_api_in = true;
                     continue;
                 }
-                let listen_ok = inb
-                    .get("listen")
-                    .and_then(|v| v.as_str())
-                    .is_some_and(|s| {
-                        let t = s.trim();
-                        t == "127.0.0.1" || t == "::1" || t.eq_ignore_ascii_case("localhost")
-                    });
+                let listen_ok = inb.get("listen").and_then(|v| v.as_str()).is_some_and(|s| {
+                    let t = s.trim();
+                    t == "127.0.0.1" || t == "::1" || t.eq_ignore_ascii_case("localhost")
+                });
                 if !listen_ok {
                     inb["listen"] = json!("127.0.0.1");
                 }
@@ -860,9 +920,15 @@ fn compile_xray_outbound(
             "streamSettings": build_xray_stream(&cfg.tls, &node.dial_opts, &cfg.transport)
         }),
         ProtocolConfig::Shadowsocks(cfg) => {
-            if let Some(plugin) = cfg.plugin.as_deref().map(str::trim).filter(|s| !s.is_empty()) {
-                return Err(AdapterError::Incompatible(format!(
+            if let Some(plugin) = cfg
+                .plugin
+                .as_deref()
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+            {
+                return Err(AdapterError::Incompatible(coreflow_ir::trf!(
                     "Xray-core 不支持节点「{}」的 Shadowsocks SIP003 插件 `{plugin}`",
+                    "Xray-core does not support the Shadowsocks SIP003 plugin `{plugin}` of node \"{}\"",
                     node.name
                 )));
             }
@@ -1005,8 +1071,9 @@ fn compile_xray_outbound(
         | ProtocolConfig::Ssr(_)
         | ProtocolConfig::Snell(_)
         | ProtocolConfig::Mieru(_) => {
-            return Err(AdapterError::Incompatible(format!(
+            return Err(AdapterError::Incompatible(coreflow_ir::trf!(
                 "Xray-core 不支持节点「{}」使用的协议 {}",
+                "Xray-core does not support the protocol {1} used by node \"{0}\"",
                 node.name,
                 node.protocol_kind().display_name()
             )));

@@ -497,10 +497,7 @@ impl std::fmt::Debug for AnyTlsConfig {
                 "idle_session_check_interval_secs",
                 &self.idle_session_check_interval_secs,
             )
-            .field(
-                "idle_session_timeout_secs",
-                &self.idle_session_timeout_secs,
-            )
+            .field("idle_session_timeout_secs", &self.idle_session_timeout_secs)
             .field("min_idle_session", &self.min_idle_session)
             .finish()
     }
@@ -771,9 +768,15 @@ pub struct Hysteria1Config {
     pub protocol: String,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub obfs: Option<String>,
-    #[serde(default = "default_hy1_up_mbps", skip_serializing_if = "Option::is_none")]
+    #[serde(
+        default = "default_hy1_up_mbps",
+        skip_serializing_if = "Option::is_none"
+    )]
     pub up_mbps: Option<u32>,
-    #[serde(default = "default_hy1_down_mbps", skip_serializing_if = "Option::is_none")]
+    #[serde(
+        default = "default_hy1_down_mbps",
+        skip_serializing_if = "Option::is_none"
+    )]
     pub down_mbps: Option<u32>,
     #[serde(default = "default_hy1_tls")]
     pub tls: TlsSettings,
@@ -903,6 +906,9 @@ pub struct NodeDialOptions {
     pub tfo: bool,
     #[serde(default, skip_serializing_if = "is_false")]
     pub udp_over_tcp: bool,
+    /// Upstream this node dials through (Mihomo `dialer-proxy`): a node, group or chain.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub dialer: Option<crate::OutboundTarget>,
 }
 
 impl std::fmt::Debug for NodeDialOptions {
@@ -917,6 +923,7 @@ impl std::fmt::Debug for NodeDialOptions {
             .field("mtls_key_pem", &redact_opt(&self.mtls_key_pem))
             .field("tfo", &self.tfo)
             .field("udp_over_tcp", &self.udp_over_tcp)
+            .field("dialer", &self.dialer)
             .finish()
     }
 }
@@ -1288,7 +1295,8 @@ impl StandaloneNode {
                 if let Some(pw) = secrets.primary_secret.take() {
                     cfg.password = pw;
                 }
-                if let (Some(obfs), Some(obfs_pw)) = (&mut cfg.obfs, secrets.secondary_secret.take())
+                if let (Some(obfs), Some(obfs_pw)) =
+                    (&mut cfg.obfs, secrets.secondary_secret.take())
                 {
                     obfs.password = obfs_pw;
                 }

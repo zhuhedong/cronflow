@@ -172,7 +172,7 @@ impl TrafficInterceptor for MacSystemProxyBackend {
             supports_bundle_id: false,
             supports_process_matching: false,
             creates_virtual_nic: false,
-            description: "macOS 系统代理模式（免 utun、免 Root，覆盖浏览器与遵循系统代理的应用）"
+            description: coreflow_ir::i18n::tr("macOS 系统代理模式（免 utun、免 Root，覆盖浏览器与遵循系统代理的应用）", "macOS system proxy (no utun, no root; covers browsers and apps that honor the system proxy)")
                 .to_string(),
         }
     }
@@ -185,11 +185,16 @@ impl TrafficInterceptor for MacSystemProxyBackend {
 
         let services = tokio::task::spawn_blocking(Self::list_active_network_services)
             .await
-            .map_err(|e| DivertError::NetworkConfig(format!("查询网络服务任务失败: {e}")))?;
+            .map_err(|e| {
+                DivertError::NetworkConfig(coreflow_ir::trf!(
+                    "查询网络服务任务失败: {e}",
+                    "Querying network services failed: {e}"
+                ))
+            })?;
 
         if services.is_empty() {
             return Err(DivertError::NetworkConfig(
-                "未发现可用的 macOS 网络服务（networksetup 返回空列表）".to_string(),
+                coreflow_ir::i18n::tr("未发现可用的 macOS 网络服务（networksetup 返回空列表）", "No usable macOS network service was found (networksetup returned an empty list)").to_string(),
             ));
         }
 
@@ -230,9 +235,10 @@ impl TrafficInterceptor for MacSystemProxyBackend {
             let mut applied = Vec::new();
             let mut newly_added = Vec::new();
             for svc in services {
-                if let Err(err) = Self::apply_for_service(&svc, http_port, socks_port, &bypass_clone)
+                if let Err(err) =
+                    Self::apply_for_service(&svc, http_port, socks_port, &bypass_clone)
                 {
-                    tracing::warn!("设置 macOS 系统代理失败 ({svc}): {err}");
+                    tracing::warn!("Setting the macOS system proxy failed ({svc}): {err}");
                 } else {
                     if !prev_services.is_empty() && !prev_services.contains(&svc) {
                         newly_added.push(svc.clone());
@@ -243,11 +249,16 @@ impl TrafficInterceptor for MacSystemProxyBackend {
             (applied, newly_added)
         })
         .await
-        .map_err(|e| DivertError::NetworkConfig(format!("配置系统代理任务异常: {e}")))?;
+        .map_err(|e| {
+            DivertError::NetworkConfig(coreflow_ir::trf!(
+                "配置系统代理任务异常: {e}",
+                "Configuring the system proxy failed: {e}"
+            ))
+        })?;
 
         if applied.is_empty() {
             return Err(DivertError::NetworkConfig(
-                "所有 macOS 网络服务的系统代理设置均失败（请检查系统权限或网络服务状态）"
+                coreflow_ir::i18n::tr("所有 macOS 网络服务的系统代理设置均失败（请检查系统权限或网络服务状态）", "Setting the system proxy failed for every macOS network service (check permissions and network service state)")
                     .to_string(),
             ));
         }
@@ -300,14 +311,21 @@ impl TrafficInterceptor for MacSystemProxyBackend {
                 if !Self::service_points_at_coreflow(svc, st.http_port, st.socks_port) {
                     match Self::apply_for_service(svc, st.http_port, st.socks_port, &st.bypass) {
                         Ok(()) => repaired = true,
-                        Err(err) => tracing::warn!("恢复 macOS 系统代理失败 ({svc}): {err}"),
+                        Err(err) => {
+                            tracing::warn!("Restoring the macOS system proxy failed ({svc}): {err}")
+                        }
                     }
                 }
             }
             repaired
         })
         .await
-        .map_err(|e| DivertError::NetworkConfig(format!("系统代理巡检任务异常: {e}")))?;
+        .map_err(|e| {
+            DivertError::NetworkConfig(coreflow_ir::trf!(
+                "系统代理巡检任务异常: {e}",
+                "The system proxy watchdog task failed: {e}"
+            ))
+        })?;
         Ok(repaired)
     }
 
@@ -391,11 +409,18 @@ fn run_networksetup(args: &[&str]) -> Result<()> {
     let status = Command::new("/usr/sbin/networksetup")
         .args(args)
         .status()
-        .map_err(|e| DivertError::NetworkConfig(format!("调用 networksetup 失败: {e}")))?;
+        .map_err(|e| {
+            DivertError::NetworkConfig(coreflow_ir::trf!(
+                "调用 networksetup 失败: {e}",
+                "Running networksetup failed: {e}"
+            ))
+        })?;
     if !status.success() {
-        return Err(DivertError::NetworkConfig(format!(
+        return Err(DivertError::NetworkConfig(coreflow_ir::trf!(
             "networksetup {:?} 退出失败: {}",
-            args, status
+            "networksetup {:?} failed: {}",
+            args,
+            status
         )));
     }
     Ok(())

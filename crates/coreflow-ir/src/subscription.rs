@@ -5,10 +5,10 @@ use url::Url;
 
 use crate::uri::decode_base64_flex;
 use crate::{
-    AnyTlsConfig, GroupId, HttpProxyConfig, Hysteria1Config, Hysteria2Config, Hysteria2Obfs,
-    IrError, MieruConfig, NodeId, OutboundTarget, PortHopping, ProtocolConfig, ProxyGroup,
-    ProxyGroupKind, RealityConfig, Result, RuleProvider, ShadowsocksConfig, SnellConfig,
-    Socks5Config, SshConfig, SsrConfig, StandaloneNode, SubStorePipeline, TlsSettings,
+    AnyTlsConfig, ChainId, GroupId, HttpProxyConfig, Hysteria1Config, Hysteria2Config,
+    Hysteria2Obfs, IrError, MieruConfig, NodeId, OutboundTarget, PortHopping, ProtocolConfig,
+    ProxyChain, ProxyGroup, ProxyGroupKind, RealityConfig, Result, RuleProvider, ShadowsocksConfig,
+    SnellConfig, Socks5Config, SshConfig, SsrConfig, StandaloneNode, SubStorePipeline, TlsSettings,
     TrafficRule, TrafficRuleKind, TransportSettings, TrojanConfig, TuicV5Config, VlessConfig,
     VmessConfig, WireGuardConfig, parse_share_link,
 };
@@ -30,6 +30,13 @@ pub struct ParsedSubscriptionBundle {
     pub traffic_rules: Vec<TrafficRule>,
     pub rule_providers: Vec<RuleProvider>,
     pub default_target: Option<OutboundTarget>,
+    /// Clash `relay` groups converted into multi-hop chains.
+    pub chains: Vec<ProxyChain>,
+    /// Clash `proxy-providers` (`name`, HTTP(S) URL) still to be fetched; see
+    /// [`attach_proxy_provider_nodes`].
+    pub proxy_providers: Vec<(String, String)>,
+    /// `use:` provider names per group id.
+    pub group_provider_uses: Vec<(GroupId, Vec<String>)>,
 }
 
 /// Parses a `Subscription-Userinfo` HTTP header value such as:
@@ -129,22 +136,49 @@ pub fn parse_subscription_full(
     group_name: &str,
     pipeline: Option<&SubStorePipeline>,
 ) -> Result<ParsedSubscriptionBundle> {
+    let topology = parse_subscription_topology(raw)?;
+    finalize_subscription(topology, &[], group_name, pipeline)
+}
+
+/// First step of [`parse_subscription_full`]: parses the topology without applying the group
+/// name or Sub-Store pipeline, so the caller can fetch `proxy_providers` before finalizing.
+pub fn parse_subscription_topology(raw: &str) -> Result<ParsedSubscriptionBundle> {
     if raw.len() > MAX_SUBSCRIPTION_BYTES {
         return Err(IrError::InvalidShareLink(
-            "订阅内容超过 16 MiB 大小限制".to_string(),
+            crate::i18n::tr(
+                "订阅内容超过 16 MiB 大小限制",
+                "The subscription exceeds the 16 MiB size limit",
+            )
+            .to_string(),
         ));
     }
     let trimmed = raw.trim_start_matches('\u{feff}').trim();
     if trimmed.is_empty() {
-        return Err(IrError::InvalidShareLink("订阅内容为空".to_string()));
+        return Err(IrError::InvalidShareLink(
+            crate::i18n::tr("订阅内容为空", "The subscription is empty").to_string(),
+        ));
     }
+    parse_subscription_full_inner(trimmed)
+}
 
+/// Maximum number of Clash `proxy-providers` fetched for one subscription.
+pub const MAX_PROXY_PROVIDERS: usize = 16;
+
+/// Second step of [`parse_subscription_full`]: merges fetched `proxy-providers` payloads
+/// (`(provider name, payload)`) into the groups that `use:` them, then applies the group name and
+/// Sub-Store pipeline.
+pub fn finalize_subscription(
+    mut parsed: ParsedSubscriptionBundle,
+    provider_payloads: &[(String, String)],
+    group_name: &str,
+    pipeline: Option<&SubStorePipeline>,
+) -> Result<ParsedSubscriptionBundle> {
     let active_pipe = pipeline.filter(|p| p.enabled);
     if let Some(pipe) = active_pipe {
         pipe.validate_regexes()?;
     }
 
-    let mut parsed = parse_subscription_full_inner(trimmed)?;
+    attach_proxy_provider_nodes(&mut parsed, provider_payloads);
     let grp = group_name.trim();
     if !grp.is_empty() {
         for node in &mut parsed.nodes {
@@ -160,8 +194,11 @@ pub fn parse_subscription_full(
 
         // Pre-materialize any group regex filters against original node titles before Sub-Store mutates titles.
         if !parsed.proxy_groups.is_empty() {
-            let orig_index: HashMap<NodeId, &str> =
-                parsed.nodes.iter().map(|n| (n.id, n.name.as_str())).collect();
+            let orig_index: HashMap<NodeId, &str> = parsed
+                .nodes
+                .iter()
+                .map(|n| (n.id, n.name.as_str()))
+                .collect();
             for pg in &mut parsed.proxy_groups {
                 if pg.include_all_nodes || pg.filter_regex.is_some() || pg.exclude_regex.is_some() {
                     pg.members = pg.resolve_matching_nodes_with_index(&parsed.nodes, &orig_index);
@@ -190,8 +227,11 @@ pub fn parse_subscription_full(
         // Iteratively prune any proxy groups left completely empty after Sub-Store node filtering.
         let mut pruned_group_ids: HashSet<GroupId> = HashSet::new();
         if !parsed.proxy_groups.is_empty() {
-            let post_index: HashMap<NodeId, &str> =
-                parsed.nodes.iter().map(|n| (n.id, n.name.as_str())).collect();
+            let post_index: HashMap<NodeId, &str> = parsed
+                .nodes
+                .iter()
+                .map(|n| (n.id, n.name.as_str()))
+                .collect();
             loop {
                 let mut newly_pruned = Vec::new();
                 for pg in &parsed.proxy_groups {
@@ -237,6 +277,8 @@ pub fn parse_subscription_full(
             _ => true,
         });
 
+        prune_chains_and_dialers(&mut parsed, &kept_ids, &dedup_remap);
+
         match parsed.default_target {
             Some(OutboundTarget::Node(nid)) => {
                 let target_id = dedup_remap.get(&nid).copied().unwrap_or(nid);
@@ -262,6 +304,85 @@ pub fn parse_subscription_full(
     }
 
     Ok(parsed)
+}
+
+/// Parses each fetched provider payload into nodes and adds them to the groups that `use:` the
+/// provider. Unknown providers and unparsable payloads are skipped.
+pub fn attach_proxy_provider_nodes(
+    parsed: &mut ParsedSubscriptionBundle,
+    provider_payloads: &[(String, String)],
+) {
+    for (provider, payload) in provider_payloads.iter().take(MAX_PROXY_PROVIDERS) {
+        let Ok(nodes) = parse_subscription_payload(payload, "") else {
+            continue;
+        };
+        let ids: Vec<NodeId> = nodes.iter().map(|n| n.id).collect();
+        parsed.nodes.extend(nodes);
+        for (gid, uses) in &parsed.group_provider_uses {
+            if !uses.iter().any(|u| u == provider) {
+                continue;
+            }
+            if let Some(group) = parsed.proxy_groups.iter_mut().find(|g| g.id == *gid) {
+                for id in &ids {
+                    if !group.members.contains(id) {
+                        group.members.push(*id);
+                    }
+                }
+            }
+        }
+    }
+}
+
+/// Drops chains whose hops were filtered out (remapping de-duplicated hops), the group / rule
+/// references to them, and node dialers pointing at removed nodes or chains.
+fn prune_chains_and_dialers(
+    parsed: &mut ParsedSubscriptionBundle,
+    kept_ids: &HashSet<NodeId>,
+    dedup_remap: &HashMap<NodeId, NodeId>,
+) {
+    let mut dropped_chains: HashSet<ChainId> = HashSet::new();
+    parsed.chains.retain_mut(|chain| {
+        for hop in &mut chain.hops {
+            *hop = dedup_remap.get(hop).copied().unwrap_or(*hop);
+        }
+        let ok = chain.hops.len() >= 2 && chain.hops.iter().all(|h| kept_ids.contains(h));
+        if !ok {
+            dropped_chains.insert(chain.id);
+        }
+        ok
+    });
+    for pg in &mut parsed.proxy_groups {
+        pg.chains.retain(|cid| !dropped_chains.contains(cid));
+    }
+    for tr in &mut parsed.traffic_rules {
+        if matches!(tr.target, OutboundTarget::Chain(cid) if dropped_chains.contains(&cid)) {
+            tr.target = OutboundTarget::DefaultOutbound;
+        }
+    }
+    let group_ids: HashSet<GroupId> = parsed.proxy_groups.iter().map(|g| g.id).collect();
+    for node in &mut parsed.nodes {
+        let keep = match node.dial_opts.dialer {
+            Some(OutboundTarget::Node(nid)) => {
+                let target = dedup_remap.get(&nid).copied().unwrap_or(nid);
+                node.dial_opts.dialer = Some(OutboundTarget::Node(target));
+                kept_ids.contains(&target) && target != node.id
+            }
+            Some(OutboundTarget::Chain(cid)) => !dropped_chains.contains(&cid),
+            Some(OutboundTarget::Group(gid)) => group_ids.contains(&gid),
+            _ => true,
+        };
+        if !keep {
+            node.dial_opts.dialer = None;
+        }
+    }
+    if matches!(parsed.default_target, Some(OutboundTarget::Chain(cid)) if dropped_chains.contains(&cid))
+    {
+        parsed.default_target = parsed
+            .proxy_groups
+            .first()
+            .map(|g| OutboundTarget::Group(g.id))
+            .or_else(|| select_first_usable_node(&parsed.nodes));
+    }
 }
 
 pub fn is_informational_placeholder_node(node: &StandaloneNode) -> bool {
@@ -412,7 +533,13 @@ fn parse_multiline_share_links(text: &str) -> Result<Vec<StandaloneNode>> {
 
     if nodes.is_empty() {
         Err(last_err.unwrap_or_else(|| {
-            IrError::InvalidShareLink("订阅内容中未解析到任何有效节点".to_string())
+            IrError::InvalidShareLink(
+                crate::i18n::tr(
+                    "订阅内容中未解析到任何有效节点",
+                    "No valid node was found in the subscription",
+                )
+                .to_string(),
+            )
         }))
     } else {
         Ok(nodes)
@@ -427,7 +554,11 @@ fn parse_multiline_share_links(text: &str) -> Result<Vec<StandaloneNode>> {
 fn parse_safe_yaml(text: &str) -> Result<serde_yaml::Value> {
     if text.len() > MAX_SUBSCRIPTION_BYTES {
         return Err(IrError::Serialization(
-            "Clash YAML 体积超过 16 MiB 限制".to_string(),
+            crate::i18n::tr(
+                "Clash YAML 体积超过 16 MiB 限制",
+                "The Clash YAML exceeds the 16 MiB limit",
+            )
+            .to_string(),
         ));
     }
 
@@ -486,7 +617,11 @@ fn parse_safe_yaml(text: &str) -> Result<serde_yaml::Value> {
                         flow_depth += 1;
                         if flow_depth > MAX_YAML_FLOW_DEPTH {
                             return Err(IrError::Serialization(
-                                "Clash YAML 嵌套层级过深（超过安全限制）".to_string(),
+                                crate::i18n::tr(
+                                    "Clash YAML 嵌套层级过深（超过安全限制）",
+                                    "The Clash YAML is nested too deeply (safety limit exceeded)",
+                                )
+                                .to_string(),
                             ));
                         }
                     }
@@ -537,16 +672,24 @@ fn parse_safe_yaml(text: &str) -> Result<serde_yaml::Value> {
             || nested_anchor_aliases > MAX_YAML_NESTED_ANCHOR_ALIASES
         {
             return Err(IrError::Serialization(
-                "Clash YAML 包含异常过多的锚点或嵌套别名引用（已拦截潜在 YAML 炸弹）".to_string(),
+                crate::i18n::tr("Clash YAML 包含异常过多的锚点或嵌套别名引用（已拦截潜在 YAML 炸弹）", "The Clash YAML has too many anchors or nested aliases (blocked a potential YAML bomb)").to_string(),
             ));
         }
     }
 
-    let mut doc: serde_yaml::Value = serde_yaml::from_str(text)
-        .map_err(|e| IrError::Serialization(format!("Clash YAML 解析失败: {e}")))?;
+    let mut doc: serde_yaml::Value = serde_yaml::from_str(text).map_err(|e| {
+        IrError::Serialization(crate::trf!(
+            "Clash YAML 解析失败: {e}",
+            "Failed to parse the Clash YAML: {e}"
+        ))
+    })?;
     enforce_yaml_value_budget(&doc)?;
-    doc.apply_merge()
-        .map_err(|e| IrError::Serialization(format!("Clash YAML 合并锚点失败: {e}")))?;
+    doc.apply_merge().map_err(|e| {
+        IrError::Serialization(crate::trf!(
+            "Clash YAML 合并锚点失败: {e}",
+            "Failed to merge Clash YAML anchors: {e}"
+        ))
+    })?;
     enforce_yaml_value_budget(&doc)?;
     Ok(doc)
 }
@@ -564,13 +707,17 @@ fn enforce_yaml_value_budget(root: &serde_yaml::Value) -> Result<()> {
     while let Some((val, depth)) = stack.pop() {
         if depth > MAX_YAML_FLOW_DEPTH {
             return Err(IrError::Serialization(
-                "Clash YAML 结构深度超过安全上限".to_string(),
+                crate::i18n::tr(
+                    "Clash YAML 结构深度超过安全上限",
+                    "The Clash YAML structure exceeds the safety depth limit",
+                )
+                .to_string(),
             ));
         }
         visited_nodes += 1;
         if visited_nodes > MAX_YAML_EXPANDED_NODES {
             return Err(IrError::Serialization(
-                "Clash YAML 展开后节点总数超出安全上限（疑似锚点放大攻击）".to_string(),
+                crate::i18n::tr("Clash YAML 展开后节点总数超出安全上限（疑似锚点放大攻击）", "The expanded Clash YAML exceeds the node limit (suspected anchor amplification)").to_string(),
             ));
         }
         match val {
@@ -578,7 +725,11 @@ fn enforce_yaml_value_budget(root: &serde_yaml::Value) -> Result<()> {
                 scalar_bytes = scalar_bytes.saturating_add(s.len());
                 if scalar_bytes > MAX_YAML_EXPANDED_BYTES {
                     return Err(IrError::Serialization(
-                        "Clash YAML 展开后文本总容量超出 32 MiB 安全上限".to_string(),
+                        crate::i18n::tr(
+                            "Clash YAML 展开后文本总容量超出 32 MiB 安全上限",
+                            "The expanded Clash YAML exceeds the 32 MiB safety limit",
+                        )
+                        .to_string(),
                     ));
                 }
             }
@@ -608,7 +759,15 @@ fn parse_clash_yaml(text: &str) -> Result<Vec<StandaloneNode>> {
     let proxies = doc
         .get("proxies")
         .and_then(|v| v.as_sequence())
-        .ok_or_else(|| IrError::InvalidShareLink("Clash YAML 缺少 proxies 列表".to_string()))?;
+        .ok_or_else(|| {
+            IrError::InvalidShareLink(
+                crate::i18n::tr(
+                    "Clash YAML 缺少 proxies 列表",
+                    "The Clash YAML has no proxies list",
+                )
+                .to_string(),
+            )
+        })?;
 
     let mut nodes = Vec::new();
     let mut last_err: Option<IrError> = None;
@@ -622,7 +781,13 @@ fn parse_clash_yaml(text: &str) -> Result<Vec<StandaloneNode>> {
 
     if nodes.is_empty() && !proxies.is_empty() {
         Err(last_err.unwrap_or_else(|| {
-            IrError::InvalidShareLink("Clash YAML proxies 中没有可识别的节点".to_string())
+            IrError::InvalidShareLink(
+                crate::i18n::tr(
+                    "Clash YAML proxies 中没有可识别的节点",
+                    "The Clash YAML proxies list contains no recognizable node",
+                )
+                .to_string(),
+            )
         }))
     } else {
         Ok(nodes)
@@ -652,7 +817,11 @@ fn yaml_first_scalar_str(val: Option<&serde_yaml::Value>) -> Option<String> {
 
 fn parse_clash_proxy_item(item: &serde_yaml::Value) -> Result<StandaloneNode> {
     let kind = yaml_str(item, "type")
-        .ok_or_else(|| IrError::InvalidShareLink("Clash 节点缺少 type".to_string()))?
+        .ok_or_else(|| {
+            IrError::InvalidShareLink(
+                crate::i18n::tr("Clash 节点缺少 type", "Clash node is missing type").to_string(),
+            )
+        })?
         .to_ascii_lowercase();
 
     // WireGuard in Mihomo may put server/port inside `peers[0]`
@@ -663,7 +832,12 @@ fn parse_clash_proxy_item(item: &serde_yaml::Value) -> Result<StandaloneNode> {
 
     let server = yaml_str(item, "server")
         .or_else(|| peer0.and_then(|p| yaml_str(p, "server")))
-        .ok_or_else(|| IrError::InvalidShareLink("Clash 节点缺少 server".to_string()))?;
+        .ok_or_else(|| {
+            IrError::InvalidShareLink(
+                crate::i18n::tr("Clash 节点缺少 server", "Clash node is missing server")
+                    .to_string(),
+            )
+        })?;
 
     let mieru_port_spec = if kind == "mieru" {
         yaml_first_scalar_str(item.get("port-range"))
@@ -682,15 +856,27 @@ fn parse_clash_proxy_item(item: &serde_yaml::Value) -> Result<StandaloneNode> {
             })
         })
         .filter(|&p| p > 0)
-        .ok_or_else(|| IrError::InvalidShareLink("Clash 节点缺少有效 port".to_string()))?;
+        .ok_or_else(|| {
+            IrError::InvalidShareLink(
+                crate::i18n::tr(
+                    "Clash 节点缺少有效 port",
+                    "Clash node is missing a valid port",
+                )
+                .to_string(),
+            )
+        })?;
 
     let name =
         yaml_str(item, "name").unwrap_or_else(|| format!("{}-{server}", kind.to_uppercase()));
 
     let protocol = match kind.as_str() {
         "vless" => {
-            let uuid = yaml_str(item, "uuid")
-                .ok_or_else(|| IrError::InvalidShareLink("Clash VLESS 缺少 uuid".to_string()))?;
+            let uuid = yaml_str(item, "uuid").ok_or_else(|| {
+                IrError::InvalidShareLink(
+                    crate::i18n::tr("Clash VLESS 缺少 uuid", "Clash VLESS is missing uuid")
+                        .to_string(),
+                )
+            })?;
             let flow = yaml_str(item, "flow");
             let tls = yaml_clash_tls(item, false);
             let transport = yaml_clash_transport(item);
@@ -702,8 +888,12 @@ fn parse_clash_proxy_item(item: &serde_yaml::Value) -> Result<StandaloneNode> {
             })
         }
         "vmess" => {
-            let uuid = yaml_str(item, "uuid")
-                .ok_or_else(|| IrError::InvalidShareLink("Clash VMess 缺少 uuid".to_string()))?;
+            let uuid = yaml_str(item, "uuid").ok_or_else(|| {
+                IrError::InvalidShareLink(
+                    crate::i18n::tr("Clash VMess 缺少 uuid", "Clash VMess is missing uuid")
+                        .to_string(),
+                )
+            })?;
             let alter_id = yaml_u16(item, "alterId")
                 .or_else(|| yaml_u16(item, "alter-id"))
                 .or_else(|| yaml_u16(item, "aid"))
@@ -723,7 +913,13 @@ fn parse_clash_proxy_item(item: &serde_yaml::Value) -> Result<StandaloneNode> {
         }
         "trojan" => {
             let password = yaml_str(item, "password").ok_or_else(|| {
-                IrError::InvalidShareLink("Clash Trojan 缺少 password".to_string())
+                IrError::InvalidShareLink(
+                    crate::i18n::tr(
+                        "Clash Trojan 缺少 password",
+                        "Clash Trojan is missing password",
+                    )
+                    .to_string(),
+                )
             })?;
             let tls = yaml_clash_tls(item, true);
             let transport = yaml_clash_transport(item);
@@ -736,9 +932,18 @@ fn parse_clash_proxy_item(item: &serde_yaml::Value) -> Result<StandaloneNode> {
         "ss" | "shadowsocks" => {
             let method = yaml_str(item, "cipher")
                 .or_else(|| yaml_str(item, "method"))
-                .ok_or_else(|| IrError::InvalidShareLink("Clash SS 缺少 cipher".to_string()))?;
-            let password = yaml_str(item, "password")
-                .ok_or_else(|| IrError::InvalidShareLink("Clash SS 缺少 password".to_string()))?;
+                .ok_or_else(|| {
+                    IrError::InvalidShareLink(
+                        crate::i18n::tr("Clash SS 缺少 cipher", "Clash SS is missing cipher")
+                            .to_string(),
+                    )
+                })?;
+            let password = yaml_str(item, "password").ok_or_else(|| {
+                IrError::InvalidShareLink(
+                    crate::i18n::tr("Clash SS 缺少 password", "Clash SS is missing password")
+                        .to_string(),
+                )
+            })?;
             let plugin = yaml_str(item, "plugin");
             let plugin_opts = yaml_plugin_opts(item.get("plugin-opts"));
             ProtocolConfig::Shadowsocks(ShadowsocksConfig {
@@ -752,7 +957,13 @@ fn parse_clash_proxy_item(item: &serde_yaml::Value) -> Result<StandaloneNode> {
             let password = yaml_str(item, "password")
                 .or_else(|| yaml_str(item, "auth"))
                 .ok_or_else(|| {
-                    IrError::InvalidShareLink("Clash Hysteria2 缺少 password".to_string())
+                    IrError::InvalidShareLink(
+                        crate::i18n::tr(
+                            "Clash Hysteria2 缺少 password",
+                            "Clash Hysteria2 is missing password",
+                        )
+                        .to_string(),
+                    )
                 })?;
             let obfs = yaml_str(item, "obfs")
                 .filter(|s| !s.eq_ignore_ascii_case("none"))
@@ -780,8 +991,12 @@ fn parse_clash_proxy_item(item: &serde_yaml::Value) -> Result<StandaloneNode> {
             })
         }
         "tuic" => {
-            let uuid = yaml_str(item, "uuid")
-                .ok_or_else(|| IrError::InvalidShareLink("Clash TUIC v5 缺少 uuid".to_string()))?;
+            let uuid = yaml_str(item, "uuid").ok_or_else(|| {
+                IrError::InvalidShareLink(
+                    crate::i18n::tr("Clash TUIC v5 缺少 uuid", "Clash TUIC v5 is missing uuid")
+                        .to_string(),
+                )
+            })?;
             let password = yaml_str(item, "password").unwrap_or_default();
             let congestion_control = yaml_str(item, "congestion-controller")
                 .or_else(|| yaml_str(item, "congestion_control"))
@@ -811,7 +1026,13 @@ fn parse_clash_proxy_item(item: &serde_yaml::Value) -> Result<StandaloneNode> {
         }
         "anytls" => {
             let password = yaml_str(item, "password").ok_or_else(|| {
-                IrError::InvalidShareLink("Clash AnyTLS 缺少 password".to_string())
+                IrError::InvalidShareLink(
+                    crate::i18n::tr(
+                        "Clash AnyTLS 缺少 password",
+                        "Clash AnyTLS is missing password",
+                    )
+                    .to_string(),
+                )
             })?;
             let tls = yaml_clash_tls(item, true);
             let idle_session_check_interval_secs = yaml_u32(item, "idle-session-check-interval")
@@ -832,13 +1053,25 @@ fn parse_clash_proxy_item(item: &serde_yaml::Value) -> Result<StandaloneNode> {
             let private_key = yaml_str(item, "private-key")
                 .or_else(|| yaml_str(item, "private_key"))
                 .ok_or_else(|| {
-                    IrError::InvalidShareLink("Clash WireGuard 缺少 private-key".to_string())
+                    IrError::InvalidShareLink(
+                        crate::i18n::tr(
+                            "Clash WireGuard 缺少 private-key",
+                            "Clash WireGuard is missing private-key",
+                        )
+                        .to_string(),
+                    )
                 })?;
             let peer_public_key = yaml_str(item, "public-key")
                 .or_else(|| yaml_str(item, "public_key"))
                 .or_else(|| peer0.and_then(|p| yaml_str(p, "public-key")))
                 .ok_or_else(|| {
-                    IrError::InvalidShareLink("Clash WireGuard 缺少 public-key".to_string())
+                    IrError::InvalidShareLink(
+                        crate::i18n::tr(
+                            "Clash WireGuard 缺少 public-key",
+                            "Clash WireGuard is missing public-key",
+                        )
+                        .to_string(),
+                    )
                 })?;
             let preshared_key = yaml_str(item, "pre-shared-key")
                 .or_else(|| yaml_str(item, "preshared-key"))
@@ -921,8 +1154,12 @@ fn parse_clash_proxy_item(item: &serde_yaml::Value) -> Result<StandaloneNode> {
             let method = yaml_str(item, "cipher")
                 .or_else(|| yaml_str(item, "method"))
                 .unwrap_or_else(|| "aes-256-cfb".to_string());
-            let password = yaml_str(item, "password")
-                .ok_or_else(|| IrError::InvalidShareLink("Clash SSR 缺少 password".to_string()))?;
+            let password = yaml_str(item, "password").ok_or_else(|| {
+                IrError::InvalidShareLink(
+                    crate::i18n::tr("Clash SSR 缺少 password", "Clash SSR is missing password")
+                        .to_string(),
+                )
+            })?;
             let protocol = yaml_str(item, "protocol").unwrap_or_else(|| "origin".to_string());
             let protocol_param =
                 yaml_str(item, "protocol-param").or_else(|| yaml_str(item, "protoparam"));
@@ -940,17 +1177,29 @@ fn parse_clash_proxy_item(item: &serde_yaml::Value) -> Result<StandaloneNode> {
         "snell" => {
             let psk = yaml_str(item, "psk")
                 .or_else(|| yaml_str(item, "password"))
-                .ok_or_else(|| IrError::InvalidShareLink("Clash Snell 缺少 psk".to_string()))?;
+                .ok_or_else(|| {
+                    IrError::InvalidShareLink(
+                        crate::i18n::tr("Clash Snell 缺少 psk", "Clash Snell is missing psk")
+                            .to_string(),
+                    )
+                })?;
             let version = match item.get("version") {
                 Some(_) => {
                     let v = yaml_u16(item, "version")
                         .and_then(|x| u8::try_from(x).ok())
                         .ok_or_else(|| {
-                            IrError::InvalidShareLink("Clash Snell version 无效".to_string())
+                            IrError::InvalidShareLink(
+                                crate::i18n::tr(
+                                    "Clash Snell version 无效",
+                                    "Clash Snell version is invalid",
+                                )
+                                .to_string(),
+                            )
                         })?;
                     if !(3..=5).contains(&v) {
-                        return Err(IrError::InvalidShareLink(format!(
-                            "Clash Snell 仅支持 v3–v5，不支持 v{v}"
+                        return Err(IrError::InvalidShareLink(crate::trf!(
+                            "Clash Snell 仅支持 v3–v5，不支持 v{v}",
+                            "Clash Snell supports v3-v5 only, not v{v}"
                         )));
                     }
                     v
@@ -987,8 +1236,15 @@ fn parse_clash_proxy_item(item: &serde_yaml::Value) -> Result<StandaloneNode> {
             })
         }
         "mieru" => {
-            let username = yaml_str(item, "username")
-                .ok_or_else(|| IrError::InvalidShareLink("Clash Mieru 缺少 username".to_string()))?;
+            let username = yaml_str(item, "username").ok_or_else(|| {
+                IrError::InvalidShareLink(
+                    crate::i18n::tr(
+                        "Clash Mieru 缺少 username",
+                        "Clash Mieru is missing username",
+                    )
+                    .to_string(),
+                )
+            })?;
             let password = yaml_str(item, "password").unwrap_or_default();
             let transport = yaml_str(item, "transport").unwrap_or_else(|| "TCP".to_string());
             let multiplexing = yaml_str(item, "multiplexing");
@@ -1002,8 +1258,9 @@ fn parse_clash_proxy_item(item: &serde_yaml::Value) -> Result<StandaloneNode> {
             })
         }
         other => {
-            return Err(IrError::Unsupported(format!(
-                "不支持的 Clash 节点类型: {other}"
+            return Err(IrError::Unsupported(crate::trf!(
+                "不支持的 Clash 节点类型: {other}",
+                "Unsupported Clash node type: {other}"
             )));
         }
     };
@@ -1036,14 +1293,11 @@ fn parse_clash_proxy_item(item: &serde_yaml::Value) -> Result<StandaloneNode> {
         }
     }
     if kind != "wireguard" && kind != "ssh" {
-        if let Some(cert) =
-            yaml_str(item, "certificate").or_else(|| yaml_str(item, "client-cert"))
+        if let Some(cert) = yaml_str(item, "certificate").or_else(|| yaml_str(item, "client-cert"))
         {
             node.dial_opts.mtls_cert_pem = Some(cert);
         }
-        if let Some(key) =
-            yaml_str(item, "private-key").or_else(|| yaml_str(item, "client-key"))
-        {
+        if let Some(key) = yaml_str(item, "private-key").or_else(|| yaml_str(item, "client-key")) {
             node.dial_opts.mtls_key_pem = Some(key);
         }
     }
@@ -1331,7 +1585,13 @@ fn parse_singbox_outbounds(doc: &serde_json::Value) -> Result<Vec<StandaloneNode
 
     if nodes.is_empty() {
         Err(last_err.unwrap_or_else(|| {
-            IrError::InvalidShareLink("sing-box JSON 中未解析到任何有效出站节点".to_string())
+            IrError::InvalidShareLink(
+                crate::i18n::tr(
+                    "sing-box JSON 中未解析到任何有效出站节点",
+                    "No valid outbound was found in the sing-box JSON",
+                )
+                .to_string(),
+            )
         }))
     } else {
         Ok(nodes)
@@ -1359,7 +1619,15 @@ fn sb_str_or_joined(val: Option<&serde_json::Value>) -> Option<String> {
 
 fn parse_singbox_item(item: &serde_json::Value) -> Result<StandaloneNode> {
     let kind = sb_str(item, "type")
-        .ok_or_else(|| IrError::InvalidShareLink("sing-box outbound 缺少 type".to_string()))?
+        .ok_or_else(|| {
+            IrError::InvalidShareLink(
+                crate::i18n::tr(
+                    "sing-box outbound 缺少 type",
+                    "sing-box outbound is missing type",
+                )
+                .to_string(),
+            )
+        })?
         .to_ascii_lowercase();
 
     let peer0 = item
@@ -1369,21 +1637,39 @@ fn parse_singbox_item(item: &serde_json::Value) -> Result<StandaloneNode> {
 
     let server = sb_str(item, "server")
         .or_else(|| peer0.and_then(|p| sb_str(p, "address").or_else(|| sb_str(p, "server"))))
-        .ok_or_else(|| IrError::InvalidShareLink("sing-box outbound 缺少 server".to_string()))?;
+        .ok_or_else(|| {
+            IrError::InvalidShareLink(
+                crate::i18n::tr(
+                    "sing-box outbound 缺少 server",
+                    "sing-box outbound is missing server",
+                )
+                .to_string(),
+            )
+        })?;
 
     let port = sb_u16(item, "server_port")
         .or_else(|| peer0.and_then(|p| sb_u16(p, "port").or_else(|| sb_u16(p, "server_port"))))
         .filter(|&p| p > 0)
         .ok_or_else(|| {
-            IrError::InvalidShareLink("sing-box outbound 缺少有效 server_port".to_string())
+            IrError::InvalidShareLink(
+                crate::i18n::tr(
+                    "sing-box outbound 缺少有效 server_port",
+                    "sing-box outbound is missing a valid server_port",
+                )
+                .to_string(),
+            )
         })?;
 
     let name = sb_str(item, "tag").unwrap_or_else(|| format!("{}-{server}", kind.to_uppercase()));
 
     let protocol = match kind.as_str() {
         "vless" => {
-            let uuid = sb_str(item, "uuid")
-                .ok_or_else(|| IrError::InvalidShareLink("sing-box VLESS 缺少 uuid".to_string()))?;
+            let uuid = sb_str(item, "uuid").ok_or_else(|| {
+                IrError::InvalidShareLink(
+                    crate::i18n::tr("sing-box VLESS 缺少 uuid", "sing-box VLESS is missing uuid")
+                        .to_string(),
+                )
+            })?;
             let flow = sb_str(item, "flow");
             let tls = sb_parse_tls(item.get("tls"), false);
             let transport = sb_parse_transport(item.get("transport"));
@@ -1395,8 +1681,12 @@ fn parse_singbox_item(item: &serde_json::Value) -> Result<StandaloneNode> {
             })
         }
         "vmess" => {
-            let uuid = sb_str(item, "uuid")
-                .ok_or_else(|| IrError::InvalidShareLink("sing-box VMess 缺少 uuid".to_string()))?;
+            let uuid = sb_str(item, "uuid").ok_or_else(|| {
+                IrError::InvalidShareLink(
+                    crate::i18n::tr("sing-box VMess 缺少 uuid", "sing-box VMess is missing uuid")
+                        .to_string(),
+                )
+            })?;
             let alter_id = sb_u16(item, "alter_id").unwrap_or(0);
             let security = sb_str(item, "security").unwrap_or_else(|| "auto".to_string());
             let tls = sb_parse_tls(item.get("tls"), false);
@@ -1411,7 +1701,13 @@ fn parse_singbox_item(item: &serde_json::Value) -> Result<StandaloneNode> {
         }
         "trojan" => {
             let password = sb_str(item, "password").ok_or_else(|| {
-                IrError::InvalidShareLink("sing-box Trojan 缺少 password".to_string())
+                IrError::InvalidShareLink(
+                    crate::i18n::tr(
+                        "sing-box Trojan 缺少 password",
+                        "sing-box Trojan is missing password",
+                    )
+                    .to_string(),
+                )
             })?;
             let tls = sb_parse_tls(item.get("tls"), true);
             let transport = sb_parse_transport(item.get("transport"));
@@ -1423,10 +1719,22 @@ fn parse_singbox_item(item: &serde_json::Value) -> Result<StandaloneNode> {
         }
         "shadowsocks" => {
             let method = sb_str(item, "method").ok_or_else(|| {
-                IrError::InvalidShareLink("sing-box Shadowsocks 缺少 method".to_string())
+                IrError::InvalidShareLink(
+                    crate::i18n::tr(
+                        "sing-box Shadowsocks 缺少 method",
+                        "sing-box Shadowsocks is missing method",
+                    )
+                    .to_string(),
+                )
             })?;
             let password = sb_str(item, "password").ok_or_else(|| {
-                IrError::InvalidShareLink("sing-box Shadowsocks 缺少 password".to_string())
+                IrError::InvalidShareLink(
+                    crate::i18n::tr(
+                        "sing-box Shadowsocks 缺少 password",
+                        "sing-box Shadowsocks is missing password",
+                    )
+                    .to_string(),
+                )
             })?;
             ProtocolConfig::Shadowsocks(ShadowsocksConfig {
                 method,
@@ -1437,7 +1745,13 @@ fn parse_singbox_item(item: &serde_json::Value) -> Result<StandaloneNode> {
         }
         "hysteria2" => {
             let password = sb_str(item, "password").ok_or_else(|| {
-                IrError::InvalidShareLink("sing-box Hysteria2 缺少 password".to_string())
+                IrError::InvalidShareLink(
+                    crate::i18n::tr(
+                        "sing-box Hysteria2 缺少 password",
+                        "sing-box Hysteria2 is missing password",
+                    )
+                    .to_string(),
+                )
             })?;
             let obfs = item.get("obfs").and_then(|o| {
                 let obfs_type = sb_str(o, "type")?;
@@ -1446,7 +1760,9 @@ fn parse_singbox_item(item: &serde_json::Value) -> Result<StandaloneNode> {
                     password: sb_str(o, "password").unwrap_or_default(),
                 })
             });
-            let hop_interval = sb_u32(item, "hop_interval").filter(|&v| v > 0).unwrap_or(30);
+            let hop_interval = sb_u32(item, "hop_interval")
+                .filter(|&v| v > 0)
+                .unwrap_or(30);
             let port_hopping = item
                 .get("server_ports")
                 .and_then(|v| {
@@ -1467,8 +1783,12 @@ fn parse_singbox_item(item: &serde_json::Value) -> Result<StandaloneNode> {
             })
         }
         "tuic" => {
-            let uuid = sb_str(item, "uuid")
-                .ok_or_else(|| IrError::InvalidShareLink("sing-box TUIC 缺少 uuid".to_string()))?;
+            let uuid = sb_str(item, "uuid").ok_or_else(|| {
+                IrError::InvalidShareLink(
+                    crate::i18n::tr("sing-box TUIC 缺少 uuid", "sing-box TUIC is missing uuid")
+                        .to_string(),
+                )
+            })?;
             let password = sb_str(item, "password").unwrap_or_default();
             let congestion_control =
                 sb_str(item, "congestion_control").unwrap_or_else(|| "bbr".to_string());
@@ -1496,7 +1816,13 @@ fn parse_singbox_item(item: &serde_json::Value) -> Result<StandaloneNode> {
         }
         "anytls" => {
             let password = sb_str(item, "password").ok_or_else(|| {
-                IrError::InvalidShareLink("sing-box AnyTLS 缺少 password".to_string())
+                IrError::InvalidShareLink(
+                    crate::i18n::tr(
+                        "sing-box AnyTLS 缺少 password",
+                        "sing-box AnyTLS is missing password",
+                    )
+                    .to_string(),
+                )
             })?;
             let tls = sb_parse_tls(item.get("tls"), true);
             ProtocolConfig::AnyTls(AnyTlsConfig {
@@ -1509,12 +1835,24 @@ fn parse_singbox_item(item: &serde_json::Value) -> Result<StandaloneNode> {
         }
         "wireguard" => {
             let private_key = sb_str(item, "private_key").ok_or_else(|| {
-                IrError::InvalidShareLink("sing-box WireGuard 缺少 private_key".to_string())
+                IrError::InvalidShareLink(
+                    crate::i18n::tr(
+                        "sing-box WireGuard 缺少 private_key",
+                        "sing-box WireGuard is missing private_key",
+                    )
+                    .to_string(),
+                )
             })?;
             let peer_public_key = sb_str(item, "peer_public_key")
                 .or_else(|| peer0.and_then(|p| sb_str(p, "public_key")))
                 .ok_or_else(|| {
-                    IrError::InvalidShareLink("sing-box WireGuard 缺少 peer_public_key".to_string())
+                    IrError::InvalidShareLink(
+                        crate::i18n::tr(
+                            "sing-box WireGuard 缺少 peer_public_key",
+                            "sing-box WireGuard is missing peer_public_key",
+                        )
+                        .to_string(),
+                    )
                 })?;
             let preshared_key = sb_str(item, "pre_shared_key")
                 .or_else(|| peer0.and_then(|p| sb_str(p, "pre_shared_key")));
@@ -1598,15 +1936,19 @@ fn parse_singbox_item(item: &serde_json::Value) -> Result<StandaloneNode> {
             })
         }
         other => {
-            return Err(IrError::Unsupported(format!(
-                "不支持的 sing-box 出站类型: {other}"
+            return Err(IrError::Unsupported(crate::trf!(
+                "不支持的 sing-box 出站类型: {other}",
+                "Unsupported sing-box outbound type: {other}"
             )));
         }
     };
 
     let mut node = StandaloneNode::new(name, server, port, protocol);
     if let Some(mux) = item.get("multiplex")
-        && mux.get("enabled").and_then(|v| v.as_bool()).unwrap_or(false)
+        && mux
+            .get("enabled")
+            .and_then(|v| v.as_bool())
+            .unwrap_or(false)
     {
         node.dial_opts.mux_enabled = true;
         node.dial_opts.mux_protocol = sb_str(mux, "protocol");
@@ -1632,7 +1974,11 @@ fn parse_singbox_item(item: &serde_json::Value) -> Result<StandaloneNode> {
     }
     if let Some(tls_obj) = item.get("tls") {
         if let Some(ech) = tls_obj.get("ech") {
-            if ech.get("enabled").and_then(|v| v.as_bool()).unwrap_or(false) {
+            if ech
+                .get("enabled")
+                .and_then(|v| v.as_bool())
+                .unwrap_or(false)
+            {
                 node.dial_opts.ech_enabled = true;
             }
             if let Some(cfg) = sb_str_or_joined(ech.get("config")) {
@@ -1647,11 +1993,9 @@ fn parse_singbox_item(item: &serde_json::Value) -> Result<StandaloneNode> {
         ) {
             node.dial_opts.mtls_cert_pem = Some(cert);
         }
-        if let Some(key) = sb_str_or_joined(
-            tls_obj
-                .get("client_key")
-                .or_else(|| tls_obj.get("key")),
-        ) {
+        if let Some(key) =
+            sb_str_or_joined(tls_obj.get("client_key").or_else(|| tls_obj.get("key")))
+        {
             node.dial_opts.mtls_key_pem = Some(key);
         }
     }
@@ -1805,18 +2149,53 @@ fn parse_clash_yaml_full(text: &str) -> Result<ParsedSubscriptionBundle> {
     let doc = parse_safe_yaml(text)?;
 
     let mut nodes = Vec::new();
+    let mut node_dialer_names: Vec<(NodeId, String)> = Vec::new();
     let mut last_err: Option<IrError> = None;
     if let Some(proxies) = doc.get("proxies").and_then(|v| v.as_sequence()) {
         for item in proxies {
             match parse_clash_proxy_item(item) {
-                Ok(node) => nodes.push(node),
+                Ok(node) => {
+                    if let Some(dialer) = yaml_str(item, "dialer-proxy") {
+                        node_dialer_names.push((node.id, dialer));
+                    }
+                    nodes.push(node);
+                }
                 Err(e) => last_err = Some(e),
             }
         }
     }
-    if nodes.is_empty() {
+
+    // `proxy-providers` are fetched by the caller and merged by `finalize_subscription`.
+    let mut proxy_providers: Vec<(String, String)> = Vec::new();
+    if let Some(pp_map) = doc.get("proxy-providers").and_then(|v| v.as_mapping()) {
+        for (k, v) in pp_map {
+            let Some(name) = k.as_str().map(str::trim).filter(|s| !s.is_empty()) else {
+                continue;
+            };
+            let ptype = yaml_str(v, "type")
+                .map(|s| s.to_ascii_lowercase())
+                .unwrap_or_else(|| "http".to_string());
+            let Some(url) = yaml_str(v, "url").filter(|_| ptype == "http") else {
+                continue;
+            };
+            let valid = Url::parse(&url)
+                .ok()
+                .is_some_and(|u| matches!(u.scheme(), "http" | "https") && u.host_str().is_some());
+            if valid && proxy_providers.len() < MAX_PROXY_PROVIDERS {
+                proxy_providers.push((name.to_string(), url));
+            }
+        }
+    }
+
+    if nodes.is_empty() && proxy_providers.is_empty() {
         return Err(last_err.unwrap_or_else(|| {
-            IrError::InvalidShareLink("Clash YAML proxies 中没有可识别的节点".to_string())
+            IrError::InvalidShareLink(
+                crate::i18n::tr(
+                    "Clash YAML proxies 中没有可识别的节点",
+                    "The Clash YAML proxies list contains no recognizable node",
+                )
+                .to_string(),
+            )
         }));
     }
 
@@ -1829,6 +2208,8 @@ fn parse_clash_yaml_full(text: &str) -> Result<ParsedSubscriptionBundle> {
     let mut proxy_groups: Vec<ProxyGroup> = Vec::new();
     let mut raw_group_member_names: Vec<Vec<String>> = Vec::new();
     let mut group_id_by_name: HashMap<String, GroupId> = HashMap::new();
+    let mut relay_specs: Vec<(String, Vec<String>)> = Vec::new();
+    let mut group_provider_uses: Vec<(GroupId, Vec<String>)> = Vec::new();
 
     if let Some(groups_seq) = doc.get("proxy-groups").and_then(|v| v.as_sequence()) {
         for g_item in groups_seq {
@@ -1838,6 +2219,10 @@ fn parse_clash_yaml_full(text: &str) -> Result<ParsedSubscriptionBundle> {
             let g_type = yaml_str(g_item, "type")
                 .map(|s| s.to_ascii_lowercase())
                 .unwrap_or_else(|| "select".to_string());
+            if g_type == "relay" {
+                relay_specs.push((g_name, yaml_seq_strings(g_item.get("proxies"))));
+                continue;
+            }
             let kind = match g_type.as_str() {
                 "url-test" | "urltest" => ProxyGroupKind::UrlTest,
                 "fallback" => ProxyGroupKind::Fallback,
@@ -1868,9 +2253,37 @@ fn parse_clash_yaml_full(text: &str) -> Result<ParsedSubscriptionBundle> {
             group.smart_policy_priority = yaml_str(g_item, "policy-priority");
 
             let member_names = yaml_seq_strings(g_item.get("proxies"));
+            let uses = yaml_seq_strings(g_item.get("use"));
+            if !uses.is_empty() {
+                group_provider_uses.push((group.id, uses));
+            }
             group_id_by_name.insert(g_name, group.id);
             proxy_groups.push(group);
             raw_group_member_names.push(member_names);
+        }
+    }
+
+    // `relay` groups whose members are all nodes become fixed multi-hop chains (Clash order:
+    // first member is the entry hop). Relays through groups stay selectable groups.
+    let mut chains: Vec<ProxyChain> = Vec::new();
+    let mut chain_id_by_name: HashMap<String, ChainId> = HashMap::new();
+    for (name, members) in relay_specs {
+        let hops: Option<Vec<NodeId>> = members
+            .iter()
+            .map(|m| node_by_name.get(m.trim()).copied())
+            .collect();
+        match hops {
+            Some(hops) if hops.len() >= 2 => {
+                let chain = ProxyChain::new(name.clone(), hops);
+                chain_id_by_name.insert(name, chain.id);
+                chains.push(chain);
+            }
+            _ => {
+                let group = ProxyGroup::new(name.clone(), ProxyGroupKind::Select, Vec::new());
+                group_id_by_name.insert(name, group.id);
+                proxy_groups.push(group);
+                raw_group_member_names.push(members);
+            }
         }
     }
 
@@ -1892,6 +2305,10 @@ fn parse_clash_yaml_full(text: &str) -> Result<ParsedSubscriptionBundle> {
             } else if let Some(&child_gid) = group_id_by_name.get(trimmed) {
                 if child_gid != g.id && seen_sub_groups.insert(child_gid) {
                     g.sub_groups.push(child_gid);
+                }
+            } else if let Some(&cid) = chain_id_by_name.get(trimmed) {
+                if !g.chains.contains(&cid) {
+                    g.chains.push(cid);
                 }
             } else if let Some(&nid) = node_by_name.get(trimmed)
                 && seen_members.insert(nid)
@@ -1929,10 +2346,7 @@ fn parse_clash_yaml_full(text: &str) -> Result<ParsedSubscriptionBundle> {
                 "file" => {
                     if let Some(file_path) = yaml_str(v, "path") {
                         rule_providers.push(RuleProvider::new_file(
-                            name,
-                            file_path,
-                            behavior,
-                            raw_format,
+                            name, file_path, behavior, raw_format,
                         ));
                     }
                 }
@@ -1963,12 +2377,34 @@ fn parse_clash_yaml_full(text: &str) -> Result<ParsedSubscriptionBundle> {
             OutboundTarget::Block
         } else if let Some(&gid) = group_id_by_name.get(t) {
             OutboundTarget::Group(gid)
+        } else if let Some(&cid) = chain_id_by_name.get(t) {
+            OutboundTarget::Chain(cid)
         } else if let Some(&nid) = node_by_name.get(t) {
             OutboundTarget::Node(nid)
         } else {
             OutboundTarget::DefaultOutbound
         }
     };
+
+    // Mihomo `dialer-proxy`: the node dials through another node, group or relay chain.
+    for (nid, dialer_name) in node_dialer_names {
+        let d = dialer_name.trim();
+        let target = if let Some(&gid) = group_id_by_name.get(d) {
+            Some(OutboundTarget::Group(gid))
+        } else if let Some(&cid) = chain_id_by_name.get(d) {
+            Some(OutboundTarget::Chain(cid))
+        } else {
+            node_by_name
+                .get(d)
+                .copied()
+                .filter(|dn| *dn != nid)
+                .map(OutboundTarget::Node)
+        };
+        if let Some(node) = nodes.iter_mut().find(|n| n.id == nid) {
+            node.dial_opts.dialer = target;
+        }
+    }
+    break_node_dialer_cycles(&mut nodes);
 
     // Parse `rules` and `MATCH` default target
     let mut traffic_rules: Vec<TrafficRule> = Vec::new();
@@ -2006,7 +2442,39 @@ fn parse_clash_yaml_full(text: &str) -> Result<ParsedSubscriptionBundle> {
         traffic_rules,
         rule_providers,
         default_target,
+        chains,
+        proxy_providers,
+        group_provider_uses,
     })
+}
+
+/// Removes node → node `dialer-proxy` edges that would close a dialing loop.
+fn break_node_dialer_cycles(nodes: &mut [StandaloneNode]) {
+    let dialer_of: HashMap<NodeId, NodeId> = nodes
+        .iter()
+        .filter_map(|n| match n.dial_opts.dialer {
+            Some(OutboundTarget::Node(d)) => Some((n.id, d)),
+            _ => None,
+        })
+        .collect();
+    let looping: HashSet<NodeId> = dialer_of
+        .keys()
+        .copied()
+        .filter(|start| {
+            let mut cur = *start;
+            for _ in 0..=dialer_of.len() {
+                match dialer_of.get(&cur) {
+                    Some(next) if next == start => return true,
+                    Some(next) => cur = *next,
+                    None => return false,
+                }
+            }
+            false
+        })
+        .collect();
+    for node in nodes.iter_mut().filter(|n| looping.contains(&n.id)) {
+        node.dial_opts.dialer = None;
+    }
 }
 
 fn break_proxy_group_cycles(groups: &mut [ProxyGroup]) {
@@ -2261,10 +2729,8 @@ fn apply_substore_pipeline_with_remap(
             .ok()
     };
 
-    let mut seen_endpoints: HashMap<
-        (String, u16, crate::ProtocolKind, String, String),
-        NodeId,
-    > = HashMap::new();
+    let mut seen_endpoints: HashMap<(String, u16, crate::ProtocolKind, String, String), NodeId> =
+        HashMap::new();
     let mut dedup_remap: HashMap<NodeId, NodeId> = HashMap::new();
     let mut name_counts: HashMap<String, usize> = HashMap::new();
     let mut used_names: HashSet<String> = HashSet::with_capacity(nodes.len());
@@ -2352,7 +2818,10 @@ fn detect_region_flag(name: &str) -> Option<&'static str> {
     let upper = name.to_ascii_uppercase();
     const TABLE: &[(&[&str], &str)] = &[
         (&["香港", "HONG KONG", "HONGKONG", "HKG", "HK"], "🇭🇰"),
-        (&["台湾", "台北", "新北", "彰化", "TAIWAN", "TPE", "TW"], "🇹🇼"),
+        (
+            &["台湾", "台北", "新北", "彰化", "TAIWAN", "TPE", "TW"],
+            "🇹🇼",
+        ),
         (
             &[
                 "日本", "东京", "大阪", "埼玉", "JAPAN", "TOKYO", "OSAKA", "NRT", "KIX", "JP",
@@ -2379,7 +2848,10 @@ fn detect_region_flag(name: &str) -> Option<&'static str> {
             ],
             "🇺🇸",
         ),
-        (&["韩国", "首尔", "春川", "KOREA", "SEOUL", "ICN", "KR"], "🇰🇷"),
+        (
+            &["韩国", "首尔", "春川", "KOREA", "SEOUL", "ICN", "KR"],
+            "🇰🇷",
+        ),
         (
             &[
                 "英国",
@@ -2398,7 +2870,14 @@ fn detect_region_flag(name: &str) -> Option<&'static str> {
         ),
         (&["法国", "巴黎", "FRANCE", "PARIS", "CDG", "FR"], "🇫🇷"),
         (
-            &["荷兰", "阿姆斯特丹", "NETHERLANDS", "AMSTERDAM", "AMS", "NL"],
+            &[
+                "荷兰",
+                "阿姆斯特丹",
+                "NETHERLANDS",
+                "AMSTERDAM",
+                "AMS",
+                "NL",
+            ],
             "🇳🇱",
         ),
         (
@@ -2406,11 +2885,27 @@ fn detect_region_flag(name: &str) -> Option<&'static str> {
             "🇨🇦",
         ),
         (
-            &["澳大利亚", "澳洲", "悉尼", "墨尔本", "AUSTRALIA", "SYD", "AU"],
+            &[
+                "澳大利亚",
+                "澳洲",
+                "悉尼",
+                "墨尔本",
+                "AUSTRALIA",
+                "SYD",
+                "AU",
+            ],
             "🇦🇺",
         ),
         (
-            &["俄罗斯", "莫斯科", "伯力", "新西伯利亚", "RUSSIA", "MOSCOW", "RU"],
+            &[
+                "俄罗斯",
+                "莫斯科",
+                "伯力",
+                "新西伯利亚",
+                "RUSSIA",
+                "MOSCOW",
+                "RU",
+            ],
             "🇷🇺",
         ),
         (&["印度", "孟买", "INDIA", "MUMBAI", "IN"], "🇮🇳"),
