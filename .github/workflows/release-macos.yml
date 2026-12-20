@@ -36,12 +36,12 @@ jobs:
       matrix:
         include:
           - label: arm64
-            runner: macos-14
+            runner: macos-latest
             target: aarch64-apple-darwin
             core_arch: arm64
             xray_arch: arm64-v8a
           - label: x86_64
-            runner: macos-14
+            runner: macos-latest
             target: x86_64-apple-darwin
             core_arch: amd64
             xray_arch: "64"
