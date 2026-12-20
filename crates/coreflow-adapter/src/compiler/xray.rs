@@ -1,14 +1,17 @@
 use std::collections::{HashMap, HashSet};
+use std::net::IpAddr;
 
 use coreflow_ir::{
-    CoreKind, GroupId, NodeId, OutboundTarget, ProtocolConfig, ProxyGroup, RoutingMode,
-    StandaloneNode, TlsSettings, TrafficRuleKind, TransportSettings, UnifiedIrBundle,
+    CoreKind, GroupId, NodeDialOptions, NodeId, OutboundTarget, ProtocolConfig, ProxyGroup,
+    RoutingMode, SnifferConfig, StandaloneNode, TlsSettings, TrafficRuleKind, TransportSettings,
+    UnifiedIrBundle,
 };
 use serde_json::{Value, json};
 
+use crate::compat::{collect_blocking_referenced_nodes, is_node_compatible_with_core};
 use crate::compiler::{
-    CompileOptions, CompiledArtifact, CoreCompiler, build_dynamic_inbound_map, chain_hop_tag,
-    group_tag, node_tag, resolve_outbound_tag,
+    CompileOptions, CompiledArtifact, CoreCompiler, OutboundIndex,
+    build_dynamic_inbound_map_for_core, chain_hop_tag, group_tag, node_tag,
 };
 use crate::override_engine::{deep_merge_json, run_js_override};
 use crate::{AdapterError, Result};
@@ -27,18 +30,13 @@ fn resolve_xray_group<'a>(
     bundle: &'a UnifiedIrBundle,
     nodes_by_id: &HashMap<NodeId, &'a StandaloneNode>,
     groups_by_id: &HashMap<GroupId, &'a ProxyGroup>,
+    resolved_group_nodes: &HashMap<GroupId, Vec<NodeId>>,
     compiled_node_ids: &HashSet<NodeId>,
     visited: &mut HashSet<GroupId>,
 ) -> XrayGroupResolved<'a> {
     if !visited.insert(group.id) {
         return XrayGroupResolved::Direct;
     }
-
-    let resolved_nodes: Vec<NodeId> = group
-        .resolve_matching_nodes(&bundle.nodes)
-        .into_iter()
-        .filter(|id| compiled_node_ids.contains(id))
-        .collect();
 
     if let Some(sel) = &group.selected {
         match sel {
@@ -63,6 +61,7 @@ fn resolve_xray_group<'a>(
                         bundle,
                         nodes_by_id,
                         groups_by_id,
+                        resolved_group_nodes,
                         compiled_node_ids,
                         visited,
                     );
@@ -72,9 +71,11 @@ fn resolve_xray_group<'a>(
         }
     }
 
-    if let Some(node) = resolved_nodes
-        .iter()
-        .find_map(|mid| nodes_by_id.get(mid).copied())
+    if let Some(member_ids) = resolved_group_nodes.get(&group.id)
+        && let Some(node) = member_ids
+            .iter()
+            .filter(|id| compiled_node_ids.contains(id))
+            .find_map(|mid| nodes_by_id.get(mid).copied())
     {
         return XrayGroupResolved::Node(node);
     }
@@ -86,6 +87,7 @@ fn resolve_xray_group<'a>(
                 bundle,
                 nodes_by_id,
                 groups_by_id,
+                resolved_group_nodes,
                 compiled_node_ids,
                 visited,
             );
@@ -112,16 +114,91 @@ fn normalize_xray_dns_server(raw: &str) -> String {
     {
         return "localhost".to_string();
     }
+    if let Some(rest) = trimmed.strip_prefix("udp://") {
+        let host = rest.trim_end_matches('/');
+        return host.strip_suffix(":53").unwrap_or(host).to_string();
+    }
     if let Some(rest) = trimmed.strip_prefix("h3://") {
-        return format!("https://{rest}");
-    }
-    if let Some(rest) = trimmed.strip_prefix("quic://") {
-        return format!("https://{rest}");
-    }
-    if let Some(rest) = trimmed.strip_prefix("tls://") {
+        let rest = rest.trim_end_matches('/');
+        if rest.contains('/') {
+            return format!("https://{rest}");
+        }
         return format!("https://{rest}/dns-query");
     }
+    if let Some(rest) = trimmed.strip_prefix("quic://") {
+        return format!("quic+local://{}", rest.trim_end_matches('/'));
+    }
+    if let Some(rest) = trimmed.strip_prefix("tls://") {
+        let authority = rest.split('/').next().unwrap_or(rest).trim();
+        let host = authority.strip_suffix(":853").unwrap_or(authority);
+        let lower = host.to_ascii_lowercase();
+        let is_known_doh = host.parse::<IpAddr>().is_ok()
+            || matches!(
+                lower.as_str(),
+                "dns.google"
+                    | "cloudflare-dns.com"
+                    | "one.one.one.one"
+                    | "dns.alidns.com"
+                    | "doh.pub"
+                    | "dns.quad9.net"
+            );
+        if is_known_doh && !host.contains(':') {
+            return format!("https://{host}/dns-query");
+        }
+        return format!("tcp://{host}");
+    }
     trimmed.to_string()
+}
+
+fn build_xray_sniffing(sniffer: &SnifferConfig, include_quic: bool) -> Value {
+    if !sniffer.enabled {
+        return json!({ "enabled": false });
+    }
+    let mut dest_override: Vec<&str> = Vec::new();
+    if sniffer.sniff_http {
+        dest_override.push("http");
+    }
+    if sniffer.sniff_tls {
+        dest_override.push("tls");
+    }
+    if include_quic && sniffer.sniff_quic {
+        dest_override.push("quic");
+    }
+    if dest_override.is_empty() {
+        return json!({ "enabled": false });
+    }
+    let mut obj = json!({
+        "enabled": true,
+        "destOverride": dest_override,
+        "routeOnly": !sniffer.override_destination
+    });
+    if !sniffer.skip_domains.is_empty() {
+        obj["domainsExcluded"] = json!(sniffer.skip_domains);
+    }
+    obj
+}
+
+fn wildcard_domain_to_xray_regexp(pattern: &str) -> String {
+    let mut out = String::from("^");
+    let trimmed = if let Some(rest) = pattern.strip_prefix("+.") {
+        out.push_str("(?:.+\\.)?");
+        rest
+    } else {
+        pattern
+    };
+    for ch in trimmed.chars() {
+        match ch {
+            '*' => out.push_str("[^.]*"),
+            '?' => out.push('.'),
+            '.' | '+' | '^' | '$' | '(' | ')' | '[' | ']' | '{' | '}' | '|' | '\\' => {
+                out.push('\\');
+                out.push(ch);
+            }
+            _ => out.push(ch),
+        }
+    }
+    out.push('$');
+    format!("regexp:{out}")
 }
 
 fn format_host_port(host: &str, port: u16) -> String {
@@ -138,14 +215,55 @@ impl CoreCompiler for XrayCompiler {
     }
 
     fn compile(&self, bundle: &UnifiedIrBundle, opts: &CompileOptions) -> Result<CompiledArtifact> {
+        if opts.control_api_secret.trim().is_empty() {
+            return Err(AdapterError::Compile(
+                "Xray 控制 API 密钥不能为空".to_string(),
+            ));
+        }
+
         let rt = &bundle.runtime;
+        let outbound_index = OutboundIndex::from_bundle(bundle);
         let nodes_by_id: HashMap<NodeId, &StandaloneNode> =
             bundle.nodes.iter().map(|n| (n.id, n)).collect();
+        let name_index: HashMap<NodeId, &str> =
+            bundle.nodes.iter().map(|n| (n.id, n.name.as_str())).collect();
+
+        let compatible_node_ids: HashSet<NodeId> = bundle
+            .nodes
+            .iter()
+            .filter(|n| is_node_compatible_with_core(n, CoreKind::Xray))
+            .map(|n| n.id)
+            .collect();
+        let resolved_group_nodes: HashMap<GroupId, Vec<NodeId>> = bundle
+            .proxy_groups
+            .iter()
+            .map(|g| {
+                (
+                    g.id,
+                    g.resolve_matching_nodes_with_index(&bundle.nodes, &name_index),
+                )
+            })
+            .collect();
+        let blocking_nodes = collect_blocking_referenced_nodes(
+            bundle,
+            CoreKind::Xray,
+            &resolved_group_nodes,
+            &compatible_node_ids,
+        );
 
         // Xray-core always generates dynamic local SOCKS5 inbounds when AppRules exist
         // so `coreflow-divert` achieves identical per-app independent outbounds across all 3 cores.
-        let dynamic_inbounds =
-            build_dynamic_inbound_map(bundle, opts.dynamic_port_base, "direct", "block")?;
+        let dynamic_inbounds = build_dynamic_inbound_map_for_core(
+            bundle,
+            CoreKind::Xray,
+            &outbound_index,
+            opts.dynamic_port_base,
+            "direct",
+            "block",
+        )?;
+
+        let socks_sniffing = build_xray_sniffing(&rt.sniffer, true);
+        let http_sniffing = build_xray_sniffing(&rt.sniffer, false);
 
         let mut inbounds = vec![
             json!({
@@ -154,14 +272,14 @@ impl CoreCompiler for XrayCompiler {
                 "port": rt.mixed_port,
                 "protocol": "socks",
                 "settings": { "auth": "noauth", "udp": true },
-                "sniffing": { "enabled": true, "destOverride": ["http", "tls", "quic"] }
+                "sniffing": socks_sniffing.clone()
             }),
             json!({
                 "tag": "http-local",
                 "listen": "127.0.0.1",
                 "port": rt.mixed_port.saturating_add(1),
                 "protocol": "http",
-                "sniffing": { "enabled": true, "destOverride": ["http", "tls"] }
+                "sniffing": http_sniffing
             }),
             json!({
                 "tag": "api-in",
@@ -193,27 +311,8 @@ impl CoreCompiler for XrayCompiler {
                     }],
                     "udp": true
                 },
-                "sniffing": { "enabled": true, "destOverride": ["http", "tls", "quic"] }
+                "sniffing": socks_sniffing.clone()
             }));
-        }
-
-        // Outbounds (default outbound placed FIRST per Xray convention, plus standalone + dialerProxy chains)
-        let mut referenced_nodes: HashSet<NodeId> = HashSet::new();
-        if let OutboundTarget::Node(id) = rt.default_outbound {
-            referenced_nodes.insert(id);
-        }
-        for chain in &bundle.chains {
-            referenced_nodes.extend(chain.hops.iter().copied());
-        }
-        for rule in bundle.app_rules.iter().filter(|r| r.enabled) {
-            if let OutboundTarget::Node(id) = rule.target {
-                referenced_nodes.insert(id);
-            }
-        }
-        for rule in bundle.traffic_rules.iter().filter(|r| r.enabled) {
-            if let OutboundTarget::Node(id) = rule.target {
-                referenced_nodes.insert(id);
-            }
         }
 
         let outbound_iface = opts.outbound_interface.as_deref();
@@ -226,7 +325,7 @@ impl CoreCompiler for XrayCompiler {
                     outbounds.push(v);
                 }
                 Err(err) => {
-                    if referenced_nodes.contains(&node.id) {
+                    if blocking_nodes.contains(&node.id) {
                         return Err(err);
                     }
                 }
@@ -257,6 +356,7 @@ impl CoreCompiler for XrayCompiler {
                 bundle,
                 &nodes_by_id,
                 &groups_by_id,
+                &resolved_group_nodes,
                 &compiled_node_ids,
                 &mut visited,
             ) {
@@ -307,18 +407,30 @@ impl CoreCompiler for XrayCompiler {
             outbound_iface,
         ));
 
-        let default_tag = match rt.routing_mode {
+        let raw_default_tag = match rt.routing_mode {
             RoutingMode::Direct => "direct".to_string(),
-            RoutingMode::Global => {
-                resolve_outbound_tag(&rt.default_outbound, bundle, "direct", "block")
-            }
+            RoutingMode::Global => outbound_index.resolve_tag(
+                &rt.default_outbound,
+                &rt.default_outbound,
+                "direct",
+                "block",
+            ),
             RoutingMode::Rule => {
                 if rt.app_whitelist_only {
                     "direct".to_string()
                 } else {
-                    resolve_outbound_tag(&rt.default_outbound, bundle, "direct", "block")
+                    outbound_index.resolve_tag(
+                        &rt.default_outbound,
+                        &rt.default_outbound,
+                        "direct",
+                        "block",
+                    )
                 }
             }
+        };
+        let default_tag = match rt.default_outbound {
+            OutboundTarget::Node(nid) if !compiled_node_ids.contains(&nid) => "direct".to_string(),
+            _ => raw_default_tag,
         };
 
         // Ensure `default_tag` sits at `outbounds[0]` (Xray's implicit default outbound).
@@ -377,7 +489,14 @@ impl CoreCompiler for XrayCompiler {
                 if p.is_empty() {
                     continue;
                 }
-                let out_tag = resolve_outbound_tag(&tr.target, bundle, "direct", "block");
+                let raw_out =
+                    outbound_index.resolve_tag(&tr.target, &rt.default_outbound, "direct", "block");
+                let out_tag = match tr.target {
+                    OutboundTarget::Node(nid) if !compiled_node_ids.contains(&nid) => {
+                        "direct".to_string()
+                    }
+                    _ => raw_out,
+                };
                 let rule_obj = match tr.kind {
                     TrafficRuleKind::Domain => json!({
                         "type": "field",
@@ -399,11 +518,26 @@ impl CoreCompiler for XrayCompiler {
                         "domain": [format!("regexp:{p}")],
                         "outboundTag": out_tag
                     }),
-                    TrafficRuleKind::IpCidr => json!({
+                    TrafficRuleKind::DomainWildcard => json!({
                         "type": "field",
-                        "ip": [p],
+                        "domain": [wildcard_domain_to_xray_regexp(p)],
                         "outboundTag": out_tag
                     }),
+                    TrafficRuleKind::IpCidr => {
+                        if tr.source_match {
+                            json!({
+                                "type": "field",
+                                "source": [p],
+                                "outboundTag": out_tag
+                            })
+                        } else {
+                            json!({
+                                "type": "field",
+                                "ip": [p],
+                                "outboundTag": out_tag
+                            })
+                        }
+                    }
                     TrafficRuleKind::SrcIpCidr => json!({
                         "type": "field",
                         "source": [p],
@@ -420,6 +554,9 @@ impl CoreCompiler for XrayCompiler {
                         "outboundTag": out_tag
                     }),
                     TrafficRuleKind::IpAsn
+                    | TrafficRuleKind::IpSuffix
+                    | TrafficRuleKind::ProcessName
+                    | TrafficRuleKind::ProcessPath
                     | TrafficRuleKind::LogicalAnd
                     | TrafficRuleKind::LogicalOr
                     | TrafficRuleKind::LogicalNot => continue,
@@ -439,11 +576,19 @@ impl CoreCompiler for XrayCompiler {
                             .strip_prefix("geoip-")
                             .or_else(|| p.strip_prefix("GEOIP-"))
                             .unwrap_or(p);
-                        json!({
-                            "type": "field",
-                            "ip": [format!("geoip:{slug}")],
-                            "outboundTag": out_tag
-                        })
+                        if tr.source_match {
+                            json!({
+                                "type": "field",
+                                "source": [format!("geoip:{slug}")],
+                                "outboundTag": out_tag
+                            })
+                        } else {
+                            json!({
+                                "type": "field",
+                                "ip": [format!("geoip:{slug}")],
+                                "outboundTag": out_tag
+                            })
+                        }
                     }
                     TrafficRuleKind::DstPort => json!({
                         "type": "field",
@@ -451,20 +596,32 @@ impl CoreCompiler for XrayCompiler {
                         "outboundTag": out_tag
                     }),
                     TrafficRuleKind::RuleSet => {
+                        // Only map explicit `geoip-*` / `geosite-*` rule sets to Xray's built-in dat entries;
+                        // custom Clash `rule-providers` have no matching entry in `geosite.dat` and would
+                        // crash Xray-core on startup (`entry ... not found in geosite.dat`).
                         let lower = p.to_ascii_lowercase();
                         if let Some(slug) = lower.strip_prefix("geoip-") {
-                            json!({
-                                "type": "field",
-                                "ip": [format!("geoip:{slug}")],
-                                "outboundTag": out_tag
-                            })
-                        } else {
-                            let slug = lower.strip_prefix("geosite-").unwrap_or(&lower);
+                            if tr.source_match {
+                                json!({
+                                    "type": "field",
+                                    "source": [format!("geoip:{slug}")],
+                                    "outboundTag": out_tag
+                                })
+                            } else {
+                                json!({
+                                    "type": "field",
+                                    "ip": [format!("geoip:{slug}")],
+                                    "outboundTag": out_tag
+                                })
+                            }
+                        } else if let Some(slug) = lower.strip_prefix("geosite-") {
                             json!({
                                 "type": "field",
                                 "domain": [format!("geosite:{slug}")],
                                 "outboundTag": out_tag
                             })
+                        } else {
+                            continue;
                         }
                     }
                 };
@@ -561,16 +718,93 @@ impl CoreCompiler for XrayCompiler {
         if rt.config_override.js_enabled && !rt.config_override.js_script.trim().is_empty() {
             root = run_js_override(&root, &rt.config_override.js_script, "CoreFlow")?;
         }
-
-        // Security invariant: never allow overrides to enable HandlerService or expose api-in beyond loopback.
-        if let Some(api_obj) = root.get_mut("api").and_then(|v| v.as_object_mut()) {
-            api_obj.insert("services".to_string(), json!(["StatsService"]));
+        if !root.is_object() {
+            return Err(AdapterError::Compile(
+                "Xray JS 覆写返回值必须是顶层对象 ({...})".to_string(),
+            ));
         }
-        if let Some(inbs) = root.get_mut("inbounds").and_then(|v| v.as_array_mut()) {
-            for inb in inbs {
+
+        // Strip Clash-only top-level keys accidentally injected by multi-core JS scripts.
+        if let Some(obj) = root.as_object_mut() {
+            for clash_key in [
+                "proxies",
+                "proxy-groups",
+                "rules",
+                "rule-providers",
+                "mixed-port",
+                "allow-lan",
+                "external-controller",
+                "secret",
+                "tun",
+                "sniffer",
+            ] {
+                obj.remove(clash_key);
+            }
+        }
+
+        // Security invariant: never allow overrides to enable HandlerService, hijack api-in port,
+        // or expose any inbound listener beyond loopback.
+        root["api"] = json!({
+            "tag": "api",
+            "services": ["StatsService"]
+        });
+        if !root["inbounds"].is_array() {
+            root["inbounds"] = json!([]);
+        }
+        if let Some(inbs) = root["inbounds"].as_array_mut() {
+            let mut found_api_in = false;
+            for inb in inbs.iter_mut() {
                 if inb.get("tag").and_then(|t| t.as_str()) == Some("api-in") {
+                    *inb = json!({
+                        "tag": "api-in",
+                        "listen": "127.0.0.1",
+                        "port": rt.control_api_port,
+                        "protocol": "dokodemo-door",
+                        "settings": { "address": "127.0.0.1" }
+                    });
+                    found_api_in = true;
+                    continue;
+                }
+                let listen_ok = inb
+                    .get("listen")
+                    .and_then(|v| v.as_str())
+                    .is_some_and(|s| {
+                        let t = s.trim();
+                        t == "127.0.0.1" || t == "::1" || t.eq_ignore_ascii_case("localhost")
+                    });
+                if !listen_ok {
                     inb["listen"] = json!("127.0.0.1");
                 }
+            }
+            if !found_api_in {
+                inbs.push(json!({
+                    "tag": "api-in",
+                    "listen": "127.0.0.1",
+                    "port": rt.control_api_port,
+                    "protocol": "dokodemo-door",
+                    "settings": { "address": "127.0.0.1" }
+                }));
+            }
+        }
+        if !root["routing"].is_object() {
+            root["routing"] = json!({ "domainStrategy": "IPIfNonMatch", "rules": [] });
+        }
+        if let Some(rr) = root["routing"]["rules"].as_array_mut() {
+            let has_api_rule = rr.first().is_some_and(|r| {
+                r.get("outboundTag").and_then(|v| v.as_str()) == Some("api")
+                    && r.get("inboundTag")
+                        .and_then(|v| v.as_array())
+                        .is_some_and(|a| a.iter().any(|x| x.as_str() == Some("api-in")))
+            });
+            if !has_api_rule {
+                rr.insert(
+                    0,
+                    json!({
+                        "type": "field",
+                        "inboundTag": ["api-in"],
+                        "outboundTag": "api"
+                    }),
+                );
             }
         }
 
@@ -623,20 +857,32 @@ fn compile_xray_outbound(
                     }]
                 }]
             },
-            "streamSettings": build_xray_stream(&cfg.tls, &cfg.transport)
+            "streamSettings": build_xray_stream(&cfg.tls, &node.dial_opts, &cfg.transport)
         }),
-        ProtocolConfig::Shadowsocks(cfg) => json!({
-            "tag": tag,
-            "protocol": "shadowsocks",
-            "settings": {
-                "servers": [{
-                    "address": node.server,
-                    "port": node.port,
-                    "method": cfg.method,
-                    "password": cfg.password
-                }]
+        ProtocolConfig::Shadowsocks(cfg) => {
+            if let Some(plugin) = cfg.plugin.as_deref().map(str::trim).filter(|s| !s.is_empty()) {
+                return Err(AdapterError::Incompatible(format!(
+                    "Xray-core 不支持节点「{}」的 Shadowsocks SIP003 插件 `{plugin}`",
+                    node.name
+                )));
             }
-        }),
+            let mut srv = json!({
+                "address": node.server,
+                "port": node.port,
+                "method": cfg.method,
+                "password": cfg.password
+            });
+            if node.dial_opts.udp_over_tcp {
+                srv["uot"] = json!(true);
+            }
+            json!({
+                "tag": tag,
+                "protocol": "shadowsocks",
+                "settings": {
+                    "servers": [srv]
+                }
+            })
+        }
         ProtocolConfig::WireGuard(cfg) => {
             let mut peer = json!({
                 "publicKey": cfg.peer_public_key,
@@ -675,7 +921,7 @@ fn compile_xray_outbound(
                         "password": cfg.password
                     }]
                 },
-                "streamSettings": build_xray_stream(&tls, &cfg.transport)
+                "streamSettings": build_xray_stream(&tls, &node.dial_opts, &cfg.transport)
             })
         }
         ProtocolConfig::Socks5(cfg) => {
@@ -691,11 +937,18 @@ fn compile_xray_outbound(
                     "pass": cfg.password.clone().unwrap_or_default()
                 }]);
             }
-            json!({
+            let mut o = json!({
                 "tag": tag,
                 "protocol": "socks",
                 "settings": { "servers": [server] }
-            })
+            });
+            if let Some(tls) = &cfg.tls
+                && (tls.enabled || tls.reality.is_some())
+            {
+                o["streamSettings"] =
+                    build_xray_stream(tls, &node.dial_opts, &TransportSettings::Tcp);
+            }
+            o
         }
         ProtocolConfig::Vmess(cfg) => {
             let sec = if cfg.security.trim().is_empty() {
@@ -717,7 +970,7 @@ fn compile_xray_outbound(
                         }]
                     }]
                 },
-                "streamSettings": build_xray_stream(&cfg.tls, &cfg.transport)
+                "streamSettings": build_xray_stream(&cfg.tls, &node.dial_opts, &cfg.transport)
             })
         }
         ProtocolConfig::HttpProxy(cfg) => {
@@ -726,19 +979,21 @@ fn compile_xray_outbound(
                 "port": node.port
             });
             if let Some(u) = &cfg.username
-                && !u.is_empty() {
-                    server["users"] = json!([{
-                        "user": u,
-                        "pass": cfg.password.clone().unwrap_or_default()
-                    }]);
-                }
+                && !u.is_empty()
+            {
+                server["users"] = json!([{
+                    "user": u,
+                    "pass": cfg.password.clone().unwrap_or_default()
+                }]);
+            }
             let mut o = json!({
                 "tag": tag,
                 "protocol": "http",
                 "settings": { "servers": [server] }
             });
             if cfg.tls.enabled || cfg.tls.reality.is_some() {
-                o["streamSettings"] = build_xray_stream(&cfg.tls, &TransportSettings::Tcp);
+                o["streamSettings"] =
+                    build_xray_stream(&cfg.tls, &node.dial_opts, &TransportSettings::Tcp);
             }
             o
         }
@@ -757,6 +1012,16 @@ fn compile_xray_outbound(
             )));
         }
     };
+
+    if node.dial_opts.tfo {
+        if !obj["streamSettings"].is_object() {
+            obj["streamSettings"] = json!({});
+        }
+        if !obj["streamSettings"]["sockopt"].is_object() {
+            obj["streamSettings"]["sockopt"] = json!({});
+        }
+        obj["streamSettings"]["sockopt"]["tcpFastOpen"] = json!(true);
+    }
 
     let has_vless_flow = matches!(
         &node.protocol,
@@ -793,7 +1058,37 @@ fn compile_xray_outbound(
     Ok(obj)
 }
 
-fn build_xray_stream(tls: &TlsSettings, transport: &TransportSettings) -> Value {
+fn normalize_xray_sha256_pin(raw: &str) -> Option<String> {
+    let trimmed = raw
+        .trim()
+        .strip_prefix("sha256/")
+        .or_else(|| raw.trim().strip_prefix("SHA256:"))
+        .unwrap_or(raw.trim());
+    let hex_candidate: String = trimmed.chars().filter(|c| *c != ':').collect();
+    if hex_candidate.len() == 64 && hex_candidate.chars().all(|c| c.is_ascii_hexdigit()) {
+        return Some(hex_candidate.to_ascii_lowercase());
+    }
+    use base64::Engine as _;
+    for engine in [
+        &base64::engine::general_purpose::STANDARD,
+        &base64::engine::general_purpose::STANDARD_NO_PAD,
+        &base64::engine::general_purpose::URL_SAFE,
+        &base64::engine::general_purpose::URL_SAFE_NO_PAD,
+    ] {
+        if let Ok(decoded) = engine.decode(trimmed)
+            && decoded.len() == 32
+        {
+            return Some(base64::engine::general_purpose::STANDARD.encode(&decoded));
+        }
+    }
+    None
+}
+
+fn build_xray_stream(
+    tls: &TlsSettings,
+    dial_opts: &NodeDialOptions,
+    transport: &TransportSettings,
+) -> Value {
     let mut stream = json!({
         "network": match transport {
             TransportSettings::Tcp => "tcp",
@@ -814,13 +1109,57 @@ fn build_xray_stream(tls: &TlsSettings, transport: &TransportSettings) -> Value 
             "spiderX": reality.spider_x.clone().unwrap_or_else(|| "/".to_string())
         });
     } else if tls.enabled {
-        stream["security"] = json!("tls");
-        stream["tlsSettings"] = json!({
+        let normalized_pin = tls
+            .cert_sha256_pin
+            .as_deref()
+            .and_then(normalize_xray_sha256_pin);
+        let has_unusable_pin = tls
+            .cert_sha256_pin
+            .as_deref()
+            .is_some_and(|p| !p.trim().is_empty())
+            && normalized_pin.is_none();
+        let effective_insecure = tls.insecure && !has_unusable_pin;
+
+        let mut tls_obj = json!({
             "serverName": tls.server_name.clone().unwrap_or_default(),
-            "allowInsecure": tls.insecure,
+            "allowInsecure": effective_insecure,
             "alpn": tls.alpn,
             "fingerprint": tls.fingerprint.clone().unwrap_or_else(|| "chrome".to_string())
         });
+        if let Some(pin) = normalized_pin {
+            tls_obj["pinnedPeerCertSha256"] = json!(pin);
+        }
+        if let (Some(cert_pem), Some(key_pem)) = (
+            dial_opts
+                .mtls_cert_pem
+                .as_deref()
+                .map(str::trim)
+                .filter(|s| !s.is_empty()),
+            dial_opts
+                .mtls_key_pem
+                .as_deref()
+                .map(str::trim)
+                .filter(|s| !s.is_empty()),
+        ) {
+            let cert_lines: Vec<&str> = cert_pem.lines().collect();
+            let key_lines: Vec<&str> = key_pem.lines().collect();
+            tls_obj["certificates"] = json!([{
+                "certificate": cert_lines,
+                "key": key_lines,
+                "usage": "encipherment"
+            }]);
+        }
+        if dial_opts.ech_enabled {
+            let ech_val = dial_opts
+                .ech_config
+                .as_deref()
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .unwrap_or("cloudflare-ech.com");
+            tls_obj["echConfigList"] = json!(ech_val);
+        }
+        stream["security"] = json!("tls");
+        stream["tlsSettings"] = tls_obj;
     }
 
     match transport {

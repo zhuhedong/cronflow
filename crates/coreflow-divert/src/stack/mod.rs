@@ -2,20 +2,196 @@ pub mod netstack;
 
 pub use netstack::*;
 
+use std::collections::HashMap;
 #[cfg(target_os = "macos")]
 use std::ffi::CString;
 use std::net::{IpAddr, Ipv4Addr, Ipv6Addr, SocketAddr};
+use std::time::{Duration, Instant};
 
 use smoltcp::phy::ChecksumCapabilities;
 use smoltcp::wire::{
-    IpAddress, IpProtocol, Ipv4Packet, Ipv4Repr, Ipv6Packet, Ipv6Repr,
-    UdpPacket, UdpRepr,
+    IpAddress, IpProtocol, Ipv4Packet, Ipv4Repr, Ipv6Packet, Ipv6Repr, TcpControl, TcpPacket,
+    TcpRepr, TcpSeqNumber, UdpPacket, UdpRepr,
 };
 use socket2::{Domain, Protocol, Socket, Type};
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio::net::{TcpStream, UdpSocket};
 
 use crate::{DivertError, Result};
+
+const BURST_REFRESH_WINDOW: Duration = Duration::from_millis(50);
+const MAX_BURST_REFRESHES_PER_WINDOW: u32 = 32;
+
+/// Validates that `ip` is a routable public unicast VPS endpoint suitable for kernel `/32` or `/128`
+/// physical-gateway bypass routes.
+///
+/// Strictly rejects:
+/// - Unspecified (`0.0.0.0/8`, `::`)
+/// - Loopback (`127.0.0.0/8`, `::1`)
+/// - Multicast & broadcast (`224.0.0.0/4`, `240.0.0.0/4`, `255.255.255.255`, `ff00::/8`)
+/// - Link-local (`169.254.0.0/16`, `fe80::/10`)
+/// - RFC1918 private & IPv6 ULA (`10.0.0.0/8`, `172.16.0.0/12`, `192.168.0.0/16`, `fc00::/7`)
+/// - CoreFlow TUN & Fake-IP ranges (`198.18.0.0/15`, `fc00::/18`)
+/// - IPv4-mapped IPv6 addresses (`::ffff:x.x.x.x`) wrapping any of the above
+pub fn is_routable_public_vps_ip(ip: IpAddr) -> bool {
+    match ip {
+        IpAddr::V4(v4) => {
+            let octets = v4.octets();
+            if v4.is_unspecified()
+                || octets[0] == 0
+                || v4.is_loopback()
+                || v4.is_private()
+                || v4.is_link_local()
+                || v4.is_multicast()
+                || v4.is_broadcast()
+                || octets[0] >= 240
+            {
+                return false;
+            }
+            // Reject CoreFlow TUN / Fake-IP IPv4 range (`198.18.0.0/15`)
+            if octets[0] == 198 && (octets[1] & 0xfe) == 18 {
+                return false;
+            }
+            true
+        }
+        IpAddr::V6(v6) => {
+            if let Some(mapped_v4) = v6.to_ipv4_mapped() {
+                return is_routable_public_vps_ip(IpAddr::V4(mapped_v4));
+            }
+            if v6.is_unspecified() || v6.is_loopback() || v6.is_multicast() {
+                return false;
+            }
+            let seg0 = v6.segments()[0];
+            // Link-local `fe80::/10`
+            if (seg0 & 0xffc0) == 0xfe80 {
+                return false;
+            }
+            // Unique Local `fc00::/7` (covers `fc00::/18` Fake-IP and `fdfe::/16` TUN)
+            if (seg0 & 0xfe00) == 0xfc00 {
+                return false;
+            }
+            true
+        }
+    }
+}
+
+/// Bounded-staleness cache of the kernel's `local port -> owning PID` socket tables.
+///
+/// Process attribution runs inline on the `smoltcp` packet loop for new flows:
+/// - Known ports hit in O(1) within `hit_ttl`.
+/// - Newly opened ephemeral ports opened in rapid bursts (e.g. Happy Eyeballs, parallel HTTP/2,
+///   or batch TCPing) trigger an immediate refresh on cache miss up to a bounded anti-DoS cap
+///   (`MAX_BURST_REFRESHES_PER_WINDOW` per 50ms) instead of falsely returning `None`.
+pub struct PortOwnerCache {
+    hit_ttl: Duration,
+    min_refresh_interval: Duration,
+    tables: parking_lot::Mutex<[PortOwnerTable; 2]>,
+}
+
+#[derive(Default)]
+struct PortOwnerTable {
+    refreshed_at: Option<Instant>,
+    burst_window_start: Option<Instant>,
+    burst_refreshes: u32,
+    owners: HashMap<u16, u32>,
+}
+
+impl PortOwnerCache {
+    pub fn new(hit_ttl: Duration, min_refresh_interval: Duration) -> Self {
+        Self {
+            hit_ttl,
+            min_refresh_interval,
+            tables: parking_lot::Mutex::new(Default::default()),
+        }
+    }
+
+    /// Returns the PID owning `local_port`, refreshing the snapshot through `fetch` on a miss
+    /// (with bounded burst-miss allowances inside `min_refresh_interval`).
+    pub fn lookup(
+        &self,
+        local_port: u16,
+        is_tcp: bool,
+        fetch: impl FnOnce() -> Option<HashMap<u16, u32>>,
+    ) -> Option<u32> {
+        if local_port == 0 {
+            return None;
+        }
+        let mut tables = self.tables.lock();
+        let table = &mut tables[usize::from(is_tcp)];
+        let now = Instant::now();
+        let age = table.refreshed_at.map(|t| now.saturating_duration_since(t));
+        if let Some(age) = age
+            && age < self.hit_ttl
+            && let Some(&pid) = table.owners.get(&local_port)
+        {
+            return Some(pid);
+        }
+
+        let window_expired = table
+            .burst_window_start
+            .is_none_or(|ws| now.saturating_duration_since(ws) >= BURST_REFRESH_WINDOW);
+        if window_expired {
+            table.burst_window_start = Some(now);
+            table.burst_refreshes = 0;
+        }
+
+        let inside_min_interval = age.is_some_and(|a| a < self.min_refresh_interval);
+        if inside_min_interval {
+            if table.burst_refreshes >= MAX_BURST_REFRESHES_PER_WINDOW {
+                return None;
+            }
+            table.burst_refreshes += 1;
+        }
+
+        table.refreshed_at = Some(now);
+        if let Some(fresh) = fetch() {
+            table.owners = fresh;
+        }
+        table.owners.get(&local_port).copied()
+    }
+
+    /// Resolves `local_port` using a fast O(1) targeted kernel query first (e.g. Linux `NETLINK_SOCK_DIAG`)
+    /// on cache miss before falling back to a rate-limited full table snapshot.
+    pub fn lookup_with_targeted(
+        &self,
+        local_port: u16,
+        is_tcp: bool,
+        targeted: impl FnOnce(u16) -> Option<u32>,
+        full_fetch: impl FnOnce() -> Option<HashMap<u16, u32>>,
+    ) -> Option<u32> {
+        if local_port == 0 {
+            return None;
+        }
+        {
+            let tables = self.tables.lock();
+            let table = &tables[usize::from(is_tcp)];
+            let now = Instant::now();
+            if let Some(t) = table.refreshed_at
+                && now.saturating_duration_since(t) < self.hit_ttl
+                && let Some(&pid) = table.owners.get(&local_port)
+            {
+                return Some(pid);
+            }
+        }
+
+        if let Some(pid) = targeted(local_port) {
+            let mut tables = self.tables.lock();
+            let table = &mut tables[usize::from(is_tcp)];
+            let now = Instant::now();
+            if table
+                .refreshed_at
+                .is_none_or(|t| now.saturating_duration_since(t) >= self.hit_ttl)
+            {
+                table.owners.clear();
+                table.refreshed_at = Some(now);
+            }
+            table.owners.insert(local_port, pid);
+            return Some(pid);
+        }
+
+        self.lookup(local_port, is_tcp, full_fetch)
+    }
+}
 
 /// Lightweight Layer 3/4 packet header view parsed from raw `utun` IP packets.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
@@ -133,8 +309,8 @@ pub fn parse_ip_five_tuple_with_offset(packet: &[u8]) -> Option<(PacketFiveTuple
     }
 }
 
-/// Returns `Some(five_tuple)` iff `packet` is a TCP pure SYN packet (SYN=1, ACK=0).
-pub fn parse_tcp_syn_only(packet: &[u8]) -> Option<PacketFiveTuple> {
+/// Returns `Some((five_tuple, syn_seq_number))` iff `packet` is a TCP pure SYN packet (SYN=1, ACK=0).
+pub fn parse_tcp_syn_with_seq(packet: &[u8]) -> Option<(PacketFiveTuple, u32)> {
     let (tuple, l4_off) = parse_ip_five_tuple_with_offset(packet)?;
     if tuple.protocol != 6 || packet.len() < l4_off + 14 {
         return None;
@@ -143,10 +319,21 @@ pub fn parse_tcp_syn_only(packet: &[u8]) -> Option<PacketFiveTuple> {
     const TCP_SYN: u8 = 0x02;
     const TCP_ACK: u8 = 0x10;
     if (flags & TCP_SYN) != 0 && (flags & TCP_ACK) == 0 {
-        Some(tuple)
+        let seq = u32::from_be_bytes([
+            packet[l4_off + 4],
+            packet[l4_off + 5],
+            packet[l4_off + 6],
+            packet[l4_off + 7],
+        ]);
+        Some((tuple, seq))
     } else {
         None
     }
+}
+
+/// Returns `Some(five_tuple)` iff `packet` is a TCP pure SYN packet (SYN=1, ACK=0).
+pub fn parse_tcp_syn_only(packet: &[u8]) -> Option<PacketFiveTuple> {
+    parse_tcp_syn_with_seq(packet).map(|(t, _)| t)
 }
 
 /// Parses an IPv4/IPv6 UDP packet into `(five_tuple, payload_bytes)`.
@@ -163,6 +350,79 @@ pub fn parse_udp_datagram(packet: &[u8]) -> Option<(PacketFiveTuple, Vec<u8>)> {
     Some((tuple, payload))
 }
 
+/// Synthesizes a valid IPv4 or IPv6 TCP `RST+ACK` packet using `smoltcp::wire` so blocked SYNs
+/// immediately return `ECONNREFUSED` to local callers instead of hanging for 60–75s.
+pub fn build_tcp_rst_ip_packet(
+    src_ip: IpAddr,
+    src_port: u16,
+    dst_ip: IpAddr,
+    dst_port: u16,
+    ack_num: u32,
+) -> Option<Vec<u8>> {
+    let checksum_caps = ChecksumCapabilities::default();
+    let tcp_repr = TcpRepr {
+        src_port,
+        dst_port,
+        control: TcpControl::Rst,
+        seq_number: TcpSeqNumber(0),
+        ack_number: Some(TcpSeqNumber(ack_num as i32)),
+        window_len: 0,
+        window_scale: None,
+        max_seg_size: None,
+        sack_permitted: false,
+        sack_ranges: [None, None, None],
+        timestamp: None,
+        payload: &[],
+    };
+    let tcp_len = tcp_repr.buffer_len();
+
+    match (src_ip, dst_ip) {
+        (IpAddr::V4(src_v4), IpAddr::V4(dst_v4)) => {
+            let ip_repr = Ipv4Repr {
+                src_addr: src_v4,
+                dst_addr: dst_v4,
+                next_header: IpProtocol::Tcp,
+                payload_len: tcp_len,
+                hop_limit: 64,
+            };
+            let total_len = ip_repr.buffer_len() + tcp_len;
+            let mut buf = vec![0u8; total_len];
+            let mut ip_pkt = Ipv4Packet::new_unchecked(&mut buf);
+            ip_repr.emit(&mut ip_pkt, &checksum_caps);
+            let mut tcp_pkt = TcpPacket::new_unchecked(ip_pkt.payload_mut());
+            tcp_repr.emit(
+                &mut tcp_pkt,
+                &IpAddress::Ipv4(src_v4),
+                &IpAddress::Ipv4(dst_v4),
+                &checksum_caps,
+            );
+            Some(buf)
+        }
+        (IpAddr::V6(src_v6), IpAddr::V6(dst_v6)) => {
+            let ip_repr = Ipv6Repr {
+                src_addr: src_v6,
+                dst_addr: dst_v6,
+                next_header: IpProtocol::Tcp,
+                payload_len: tcp_len,
+                hop_limit: 64,
+            };
+            let total_len = ip_repr.buffer_len() + tcp_len;
+            let mut buf = vec![0u8; total_len];
+            let mut ip_pkt = Ipv6Packet::new_unchecked(&mut buf);
+            ip_repr.emit(&mut ip_pkt);
+            let mut tcp_pkt = TcpPacket::new_unchecked(ip_pkt.payload_mut());
+            tcp_repr.emit(
+                &mut tcp_pkt,
+                &IpAddress::Ipv6(src_v6),
+                &IpAddress::Ipv6(dst_v6),
+                &checksum_caps,
+            );
+            Some(buf)
+        }
+        _ => None,
+    }
+}
+
 /// Synthesizes a valid IPv4 or IPv6 + UDP packet with properly computed IP & UDP checksums
 /// using `smoltcp::wire` for injection back into `utun`.
 pub fn build_udp_ip_packet(
@@ -173,10 +433,7 @@ pub fn build_udp_ip_packet(
     payload: &[u8],
 ) -> Option<Vec<u8>> {
     let checksum_caps = ChecksumCapabilities::default();
-    let udp_repr = UdpRepr {
-        src_port,
-        dst_port,
-    };
+    let udp_repr = UdpRepr { src_port, dst_port };
     let udp_len = udp_repr.header_len().checked_add(payload.len())?;
     if udp_len > u16::MAX as usize {
         return None;
@@ -236,19 +493,164 @@ pub fn build_udp_ip_packet(
     }
 }
 
-/// Opens a direct outbound TCP stream bound to a specific physical macOS network interface (`IP_BOUND_IF`)
-/// to prevent routing loops back into `utun`.
+/// Extracts the target domain name from the initial client payload chunk of a TCP stream by
+/// inspecting either a TLS 1.2/1.3 `ClientHello` SNI extension (`0x0000`) or an HTTP/1.x `Host:` header.
+pub fn extract_stream_hostname(payload: &[u8]) -> Option<String> {
+    extract_tls_client_hello_sni(payload).or_else(|| extract_http_host_header(payload))
+}
+
+fn extract_tls_client_hello_sni(payload: &[u8]) -> Option<String> {
+    // TLS record header: ContentType=0x16 (Handshake), Version=0x03 0x00..=0x04, Length (2B)
+    if payload.len() < 44 || payload[0] != 0x16 || payload[1] != 0x03 || payload[2] > 0x04 {
+        return None;
+    }
+    let record_len = u16::from_be_bytes([payload[3], payload[4]]) as usize;
+    let rec_end = 5usize.saturating_add(record_len).min(payload.len());
+    let hs = payload.get(5..rec_end)?;
+    // HandshakeType=0x01 (ClientHello) + 3B length + 2B version + 32B random + 1B session_id_len
+    if hs.len() < 39 || hs[0] != 0x01 {
+        return None;
+    }
+    let hs_len = ((hs[1] as usize) << 16) | ((hs[2] as usize) << 8) | (hs[3] as usize);
+    let hs_end = 4usize.saturating_add(hs_len).min(hs.len());
+    let mut pos = 38usize;
+
+    let session_id_len = *hs.get(pos)? as usize;
+    pos = pos.checked_add(1)?.checked_add(session_id_len)?;
+
+    let cs_hi = *hs.get(pos)?;
+    let cs_lo = *hs.get(pos + 1)?;
+    let cipher_suites_len = u16::from_be_bytes([cs_hi, cs_lo]) as usize;
+    pos = pos.checked_add(2)?.checked_add(cipher_suites_len)?;
+
+    let comp_len = *hs.get(pos)? as usize;
+    pos = pos.checked_add(1)?.checked_add(comp_len)?;
+
+    let ext_hi = *hs.get(pos)?;
+    let ext_lo = *hs.get(pos + 1)?;
+    let ext_total_len = u16::from_be_bytes([ext_hi, ext_lo]) as usize;
+    pos = pos.checked_add(2)?;
+    let ext_end = pos.saturating_add(ext_total_len).min(hs_end);
+
+    while pos + 4 <= ext_end {
+        let ext_type = u16::from_be_bytes([hs[pos], hs[pos + 1]]);
+        let ext_len = u16::from_be_bytes([hs[pos + 2], hs[pos + 3]]) as usize;
+        pos += 4;
+        if ext_type == 0x0000 {
+            let ext_slice_end = pos.saturating_add(ext_len).min(ext_end);
+            let sni_data = hs.get(pos..ext_slice_end)?;
+            if sni_data.len() < 5 {
+                return None;
+            }
+            let list_len = u16::from_be_bytes([sni_data[0], sni_data[1]]) as usize;
+            let list_end = 2usize.saturating_add(list_len).min(sni_data.len());
+            let mut cur = 2usize;
+            while cur + 3 <= list_end {
+                let name_type = sni_data[cur];
+                let name_len = u16::from_be_bytes([sni_data[cur + 1], sni_data[cur + 2]]) as usize;
+                cur += 3;
+                let name_bytes = sni_data.get(cur..cur.checked_add(name_len)?)?;
+                if name_type == 0x00
+                    && let Some(host) = sanitize_extracted_hostname(name_bytes)
+                {
+                    return Some(host);
+                }
+                cur += name_len;
+            }
+            return None;
+        }
+        pos = pos.checked_add(ext_len)?;
+    }
+    None
+}
+
+fn extract_http_host_header(payload: &[u8]) -> Option<String> {
+    const METHODS: &[&[u8]] = &[
+        b"GET ",
+        b"POST ",
+        b"PUT ",
+        b"DELETE ",
+        b"HEAD ",
+        b"OPTIONS ",
+        b"PATCH ",
+        b"CONNECT ",
+    ];
+    if !METHODS.iter().any(|m| payload.starts_with(m)) {
+        return None;
+    }
+    let window = &payload[..payload.len().min(4096)];
+    let mut lines = window.split(|&b| b == b'\n');
+    let _request_line = lines.next()?;
+    for raw_line in lines {
+        let line = raw_line.strip_suffix(b"\r").unwrap_or(raw_line);
+        if line.is_empty() {
+            break;
+        }
+        if line.len() > 5 && line[..5].eq_ignore_ascii_case(b"host:") {
+            let val = std::str::from_utf8(&line[5..]).ok()?.trim();
+            if val.is_empty() || val.starts_with('[') {
+                return None;
+            }
+            let host_only = match val.rsplit_once(':') {
+                Some((h, port_str)) if port_str.bytes().all(|b| b.is_ascii_digit()) => h,
+                _ => val,
+            };
+            return sanitize_extracted_hostname(host_only.as_bytes());
+        }
+    }
+    None
+}
+
+fn sanitize_extracted_hostname(raw: &[u8]) -> Option<String> {
+    let s = std::str::from_utf8(raw).ok()?.trim().trim_end_matches('.');
+    if s.is_empty() || s.len() > 253 {
+        return None;
+    }
+    if s.starts_with('.') || s.starts_with('-') || s.ends_with('-') || s.contains("..") {
+        return None;
+    }
+    if !s
+        .bytes()
+        .all(|b| b.is_ascii_alphanumeric() || b == b'.' || b == b'-')
+    {
+        return None;
+    }
+    // Ignore bare IPv4 literals so `target_host` only upgrades on real domain names.
+    if s.parse::<IpAddr>().is_ok() {
+        return None;
+    }
+    Some(s.to_ascii_lowercase())
+}
+
+/// Opens a direct outbound TCP stream bound to a specific physical network interface
+/// (`IP_BOUND_IF` on macOS, `SO_BINDTODEVICE` on Linux, `IP_UNICAST_IF` / `IPV6_UNICAST_IF` on Windows)
+/// to prevent routing loops back into `utun` / Wintun / TUN.
 pub async fn dial_direct_bound_tcp(
     dst: SocketAddr,
     outbound_interface: Option<&str>,
 ) -> Result<TcpStream> {
-    #[cfg(not(unix))]
-    {
-        let _ = outbound_interface;
-        let stream = tokio::time::timeout(
-            std::time::Duration::from_secs(10),
-            TcpStream::connect(dst),
-        )
+    let domain = if dst.is_ipv4() {
+        Domain::IPV4
+    } else {
+        Domain::IPV6
+    };
+    let sock = Socket::new(domain, Type::STREAM, Some(Protocol::TCP))?;
+    sock.set_nonblocking(true)?;
+    bind_socket_to_interface(&sock, dst.is_ipv4(), outbound_interface)?;
+
+    match sock.connect(&dst.into()) {
+        Ok(()) => {}
+        Err(err) if err.kind() == std::io::ErrorKind::WouldBlock => {}
+        #[cfg(unix)]
+        Err(err) if err.raw_os_error() == Some(libc::EINPROGRESS) => {}
+        #[cfg(windows)]
+        Err(err) if matches!(err.raw_os_error(), Some(10035 | 10036)) => {}
+        Err(err) => return Err(DivertError::Io(err)),
+    }
+
+    let std_stream: std::net::TcpStream = sock.into();
+    let stream = TcpStream::from_std(std_stream)?;
+    tokio::time::timeout(Duration::from_secs(10), stream.writable())
         .await
         .map_err(|_| {
             DivertError::Io(std::io::Error::new(
@@ -256,44 +658,11 @@ pub async fn dial_direct_bound_tcp(
                 "直连 TCP 握手超时",
             ))
         })??;
-        let _ = stream.set_nodelay(true);
-        Ok(stream)
+    if let Some(err) = stream.take_error()? {
+        return Err(DivertError::Io(err));
     }
-
-    #[cfg(unix)]
-    {
-        let domain = if dst.is_ipv4() {
-            Domain::IPV4
-        } else {
-            Domain::IPV6
-        };
-        let sock = Socket::new(domain, Type::STREAM, Some(Protocol::TCP))?;
-        sock.set_nonblocking(true)?;
-        bind_socket_to_interface(&sock, dst.is_ipv4(), outbound_interface)?;
-
-        match sock.connect(&dst.into()) {
-            Ok(()) => {}
-            Err(err) if err.raw_os_error() == Some(libc::EINPROGRESS) => {}
-            Err(err) if err.kind() == std::io::ErrorKind::WouldBlock => {}
-            Err(err) => return Err(DivertError::Io(err)),
-        }
-
-        let std_stream: std::net::TcpStream = sock.into();
-        let stream = TcpStream::from_std(std_stream)?;
-        tokio::time::timeout(std::time::Duration::from_secs(10), stream.writable())
-            .await
-            .map_err(|_| {
-                DivertError::Io(std::io::Error::new(
-                    std::io::ErrorKind::TimedOut,
-                    "直连 TCP 握手超时",
-                ))
-            })??;
-        if let Some(err) = stream.take_error()? {
-            return Err(DivertError::Io(err));
-        }
-        let _ = stream.set_nodelay(true);
-        Ok(stream)
-    }
+    let _ = stream.set_nodelay(true);
+    Ok(stream)
 }
 
 /// Opens a direct outbound UDP socket bound to a specific physical network interface.
@@ -352,7 +721,19 @@ fn bind_socket_to_interface(
         Ok(())
     }
 
-    #[cfg(not(any(target_os = "macos", target_os = "linux")))]
+    #[cfg(target_os = "windows")]
+    {
+        let idx = crate::windows::win_net::interface_index(iface).ok_or_else(|| {
+            DivertError::NetworkConfig(format!(
+                "物理出站网卡不存在，拒绝未绑定直连以防路由环路: {iface}"
+            ))
+        })?;
+        crate::windows::win_net::bind_socket_unicast_if(sock, idx, is_v4).map_err(|e| {
+            DivertError::NetworkConfig(format!("绑定出站网卡 {iface} 失败（防环路中断）: {e}"))
+        })
+    }
+
+    #[cfg(not(any(target_os = "macos", target_os = "linux", target_os = "windows")))]
     {
         let _ = (sock, is_v4, iface);
         Ok(())
@@ -368,7 +749,7 @@ pub async fn dial_socks5_tcp(
     dst_host: &str,
     dst_port: u16,
 ) -> Result<TcpStream> {
-    tokio::time::timeout(std::time::Duration::from_secs(12), async {
+    tokio::time::timeout(Duration::from_secs(12), async {
         let mut stream = TcpStream::connect((proxy_addr, proxy_port)).await?;
         let _ = stream.set_nodelay(true);
         socks5_negotiate_auth(&mut stream, auth).await?;
@@ -399,7 +780,7 @@ impl Socks5UdpAssociation {
         proxy_port: u16,
         auth: Option<(&str, &str)>,
     ) -> Result<Self> {
-        tokio::time::timeout(std::time::Duration::from_secs(10), async {
+        tokio::time::timeout(Duration::from_secs(10), async {
             let mut control_stream = TcpStream::connect((proxy_addr, proxy_port)).await?;
             let _ = control_stream.set_nodelay(true);
             socks5_negotiate_auth(&mut control_stream, auth).await?;
@@ -412,9 +793,10 @@ impl Socks5UdpAssociation {
 
             // If server returned 0.0.0.0 / :: as BND.ADDR, use the proxy control host IP.
             if relay_addr.ip().is_unspecified()
-                && let Ok(peer) = control_stream.peer_addr() {
-                    relay_addr.set_ip(peer.ip());
-                }
+                && let Ok(peer) = control_stream.peer_addr()
+            {
+                relay_addr = SocketAddr::new(peer.ip(), relay_addr.port());
+            }
 
             let bind_addr: SocketAddr = if relay_addr.is_ipv4() {
                 SocketAddr::new(IpAddr::V4(Ipv4Addr::UNSPECIFIED), 0)
@@ -455,7 +837,12 @@ impl Socks5UdpAssociation {
         }
     }
 
-    pub async fn send_datagram(&self, dst_ip: IpAddr, dst_port: u16, payload: &[u8]) -> Result<usize> {
+    pub async fn send_datagram(
+        &self,
+        dst_ip: IpAddr,
+        dst_port: u16,
+        payload: &[u8],
+    ) -> Result<usize> {
         let mut frame = Vec::with_capacity(24 + payload.len());
         // RSV (2) + FRAG (1)
         frame.extend_from_slice(&[0x00, 0x00, 0x00]);
@@ -540,8 +927,8 @@ async fn socks5_negotiate_auth(stream: &mut TcpStream, auth: Option<(&str, &str)
     match method_resp[1] {
         0x00 => Ok(()),
         0x02 => {
-            let (user, pass) = auth
-                .ok_or_else(|| DivertError::Socks5("服务端要求账密鉴权但未提供".to_string()))?;
+            let (user, pass) =
+                auth.ok_or_else(|| DivertError::Socks5("服务端要求账密鉴权但未提供".to_string()))?;
             let u = user.as_bytes();
             let p = pass.as_bytes();
             if u.len() > 255 || p.len() > 255 {

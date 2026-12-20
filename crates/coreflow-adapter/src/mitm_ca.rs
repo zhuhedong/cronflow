@@ -1,15 +1,20 @@
 use std::collections::VecDeque;
 use std::fs;
 use std::io::Write;
+use std::net::SocketAddr;
 use std::path::{Path, PathBuf};
-#[cfg(target_os = "macos")]
+#[cfg(any(target_os = "macos", target_os = "windows"))]
 use std::process::Command;
+use std::sync::Arc;
+use std::time::Instant;
 
 use base64::Engine as _;
 use chrono::{DateTime, Datelike, Days, Utc};
 use parking_lot::Mutex;
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
+use tokio::io::{AsyncReadExt, AsyncWriteExt};
+use tokio::net::{TcpListener, TcpStream};
 
 pub const HTTP_CAPTURE_RING_CAP: usize = 200;
 pub const CA_CERT_FILENAME: &str = "coreflow-ca.crt";
@@ -250,20 +255,24 @@ pub fn build_macos_trust_command(cert_path: &Path) -> String {
     )
 }
 
-/// Builds the macOS System Keychain certificate removal command.
+/// Builds the macOS System Keychain certificate removal command (`|| true` on `remove-trusted-cert`
+/// so `delete-certificate` still executes even if admin trust settings were already cleared).
 pub fn build_macos_untrust_command(cert_path: &Path) -> String {
     let quoted = shell_quote_path(cert_path);
+    let safe_cn = CA_COMMON_NAME.replace('\'', "'\\''");
     format!(
-        "sudo security remove-trusted-cert -d {quoted} && sudo security delete-certificate -c '{CA_COMMON_NAME}' /Library/Keychains/System.keychain"
+        "sudo security remove-trusted-cert -d {quoted} || true; sudo security delete-certificate -c '{safe_cn}' /Library/Keychains/System.keychain"
     )
 }
 
-/// Performs a non-privileged, fast check on macOS to see if the generated Root CA is currently
-/// trusted by the system X.509 trust store (`security verify-cert -L`).
+/// Checks whether the generated Root CA is currently trusted by the host OS X.509 trust store.
 pub fn check_macos_system_keychain_trusted(cert_path: &Path) -> bool {
+    if !cert_path.exists() {
+        return false;
+    }
     #[cfg(target_os = "macos")]
     {
-        if !cert_path.exists() || !Path::new("/usr/bin/security").exists() {
+        if !Path::new("/usr/bin/security").exists() {
             return false;
         }
         Command::new("/usr/bin/security")
@@ -275,9 +284,26 @@ pub fn check_macos_system_keychain_trusted(cert_path: &Path) -> bool {
             .map(|out| out.status.success())
             .unwrap_or(false)
     }
-    #[cfg(not(target_os = "macos"))]
+    #[cfg(target_os = "linux")]
     {
-        let _ = cert_path;
+        let installed = Path::new("/usr/local/share/ca-certificates/coreflow-ca.crt");
+        if let (Ok(a), Ok(b)) = (fs::read(cert_path), fs::read(installed)) {
+            return a == b;
+        }
+        false
+    }
+    #[cfg(target_os = "windows")]
+    {
+        use std::os::windows::process::CommandExt;
+        Command::new("certutil")
+            .args(["-verifystore", "-user", "Root", CA_COMMON_NAME])
+            .creation_flags(0x0800_0000)
+            .output()
+            .map(|out| out.status.success())
+            .unwrap_or(false)
+    }
+    #[cfg(not(any(target_os = "macos", target_os = "linux", target_os = "windows")))]
+    {
         false
     }
 }
@@ -422,11 +448,16 @@ impl HttpCaptureRing {
                 let full = format!("{sch}://{h}{p}");
                 (sch, h, p, full)
             } else {
+                let redacted_raw = if let Some((base, q)) = raw_target.split_once('?') {
+                    redact_sensitive_query(base, Some(q))
+                } else {
+                    coreflow_ir::sanitize_log_line(raw_target)
+                };
                 (
                     "http".to_string(),
                     host_header.clone(),
-                    raw_target.to_string(),
-                    raw_target.to_string(),
+                    redacted_raw.clone(),
+                    redacted_raw,
                 )
             }
         } else {
@@ -496,12 +527,19 @@ fn redact_sensitive_query(path: &str, query: Option<&str>) -> String {
         .map(|pair| {
             if let Some((k, _v)) = pair.split_once('=') {
                 let kl = k.to_ascii_lowercase();
-                if kl.contains("token")
+                let is_sensitive = kl.contains("token")
                     || kl.contains("key")
                     || kl.contains("secret")
                     || kl.contains("password")
+                    || kl.contains("passwd")
                     || kl.contains("auth")
-                {
+                    || kl.contains("signature")
+                    || kl.contains("credential")
+                    || kl.contains("session")
+                    || kl.contains("ticket")
+                    || kl.contains("jwt")
+                    || matches!(kl.as_str(), "code" | "sig" | "sid" | "pwd");
+                if is_sensitive {
                     return format!("{k}=***");
                 }
             }
@@ -509,6 +547,209 @@ fn redact_sensitive_query(path: &str, query: Option<&str>) -> String {
         })
         .collect();
     format!("{path}?{}", sanitized.join("&"))
+}
+
+// ─── Local Loopback HTTP & HTTPS `CONNECT` Inspection Proxy ─────────────────
+
+/// Lightweight opt-in local HTTP / `CONNECT` inspection proxy that records sanitized HTTP
+/// request/response metadata into `HttpCaptureRing` while tunneling traffic through the active
+/// local `mixed_port` HTTP/SOCKS listener.
+pub struct MitmCaptureProxy {
+    listen_addr: SocketAddr,
+    task: Mutex<Option<tokio::task::JoinHandle<()>>>,
+}
+
+impl MitmCaptureProxy {
+    /// Binds a loopback listener (`127.0.0.1:listen_port`, or `0` for OS-assigned port) that
+    /// forwards HTTP/1.x and HTTPS `CONNECT` requests to `127.0.0.1:{upstream_mixed_port}` and
+    /// records every transaction into `ring`.
+    pub async fn start(
+        listen_port: u16,
+        upstream_mixed_port: u16,
+        ring: Arc<HttpCaptureRing>,
+    ) -> Result<Self, String> {
+        if upstream_mixed_port == 0 {
+            return Err("上游 mixed_port 不能为 0".to_string());
+        }
+        let listener = TcpListener::bind(("127.0.0.1", listen_port))
+            .await
+            .map_err(|e| format!("绑定本地 HTTP 抓包代理端口失败: {e}"))?;
+        let listen_addr = listener
+            .local_addr()
+            .map_err(|e| format!("读取本地抓包监听地址失败: {e}"))?;
+
+        let handle = tokio::spawn(async move {
+            let sem = Arc::new(tokio::sync::Semaphore::new(256));
+            while let Ok((client, _)) = listener.accept().await {
+                let Ok(permit) = Arc::clone(&sem).acquire_owned().await else {
+                    break;
+                };
+                let ring_ref = Arc::clone(&ring);
+                tokio::spawn(async move {
+                    let _permit = permit;
+                    let _ = handle_capture_connection(client, upstream_mixed_port, ring_ref).await;
+                });
+            }
+        });
+
+        Ok(Self {
+            listen_addr,
+            task: Mutex::new(Some(handle)),
+        })
+    }
+
+    pub fn listen_addr(&self) -> SocketAddr {
+        self.listen_addr
+    }
+
+    pub fn stop(&self) {
+        if let Some(handle) = self.task.lock().take() {
+            handle.abort();
+        }
+    }
+}
+
+impl Drop for MitmCaptureProxy {
+    fn drop(&mut self) {
+        self.stop();
+    }
+}
+
+async fn handle_capture_connection(
+    mut client: TcpStream,
+    upstream_port: u16,
+    ring: Arc<HttpCaptureRing>,
+) -> std::io::Result<()> {
+    let started = Instant::now();
+    let mut head_buf = Vec::with_capacity(2048);
+    let mut tmp = [0u8; 2048];
+    let header_end;
+
+    loop {
+        let n = tokio::time::timeout(std::time::Duration::from_secs(5), client.read(&mut tmp))
+            .await
+            .map_err(|_| std::io::Error::new(std::io::ErrorKind::TimedOut, "read header timeout"))??;
+        if n == 0 {
+            return Ok(());
+        }
+        head_buf.extend_from_slice(&tmp[..n]);
+        if let Some(pos) = find_double_crlf(&head_buf) {
+            header_end = pos;
+            break;
+        }
+        if head_buf.len() > 32 * 1024 {
+            return Err(std::io::Error::new(
+                std::io::ErrorKind::InvalidData,
+                "HTTP request header exceeds 32 KiB",
+            ));
+        }
+    }
+
+    let head_str = String::from_utf8_lossy(&head_buf[..header_end]).into_owned();
+    let mut upstream = TcpStream::connect(("127.0.0.1", upstream_port)).await?;
+    upstream.write_all(&head_buf).await?;
+
+    // Peek the first response packet from upstream to extract HTTP status code & Content-Type!
+    let mut resp_first = [0u8; 2048];
+    let rn = tokio::time::timeout(
+        std::time::Duration::from_secs(10),
+        upstream.read(&mut resp_first),
+    )
+    .await
+    .map_err(|_| std::io::Error::new(std::io::ErrorKind::TimedOut, "upstream response timeout"))??;
+
+    let (status_code, content_type) = parse_response_status_and_ct(&resp_first[..rn]);
+    let first_latency = started.elapsed().as_millis().min(u32::MAX as u128) as u32;
+
+    if rn > 0 {
+        client.write_all(&resp_first[..rn]).await?;
+    }
+
+    let is_connect = head_str
+        .split_whitespace()
+        .next()
+        .is_some_and(|m| m.eq_ignore_ascii_case("CONNECT"));
+
+    let (copied_req, copied_resp) = if is_connect {
+        tokio::io::copy_bidirectional(&mut client, &mut upstream)
+            .await
+            .unwrap_or((0, 0))
+    } else {
+        let (mut cr, mut cw) = client.split();
+        let (mut ur, mut uw) = upstream.split();
+        let u2c = async {
+            let v = tokio::io::copy(&mut ur, &mut cw).await.unwrap_or(0);
+            let _ = cw.shutdown().await;
+            v
+        };
+        let c2u = async {
+            let r = tokio::io::copy(&mut cr, &mut uw).await.unwrap_or(0);
+            let _ = uw.shutdown().await;
+            r
+        };
+        tokio::pin!(u2c);
+        tokio::pin!(c2u);
+        tokio::select! {
+            v = &mut u2c => {
+                let r = tokio::time::timeout(std::time::Duration::from_millis(50), &mut c2u)
+                    .await
+                    .unwrap_or(0);
+                (r, v)
+            }
+            r = &mut c2u => {
+                let v = u2c.await;
+                (r, v)
+            }
+        }
+    };
+
+    let total_req = (head_buf.len() as u64).saturating_add(copied_req);
+    let total_resp = (rn as u64).saturating_add(copied_resp);
+
+    ring.record_wire_request(
+        &head_str,
+        status_code,
+        content_type,
+        total_req,
+        total_resp,
+        Some(first_latency),
+        None,
+    );
+    Ok(())
+}
+
+fn find_double_crlf(buf: &[u8]) -> Option<usize> {
+    buf.windows(4)
+        .position(|w| w == b"\r\n\r\n")
+        .map(|p| p + 4)
+        .or_else(|| buf.windows(2).position(|w| w == b"\n\n").map(|p| p + 2))
+}
+
+fn parse_response_status_and_ct(buf: &[u8]) -> (Option<u16>, Option<String>) {
+    let text = String::from_utf8_lossy(buf);
+    let mut lines = text.lines();
+    let status = lines.next().and_then(|line| {
+        let mut parts = line.split_whitespace();
+        let proto = parts.next()?;
+        if !proto.starts_with("HTTP/") {
+            return None;
+        }
+        parts.next()?.parse::<u16>().ok()
+    });
+    let mut ct = None;
+    for line in lines {
+        let trimmed = line.trim();
+        if trimmed.is_empty() {
+            break;
+        }
+        if let Some((k, v)) = trimmed.split_once(':')
+            && k.trim().eq_ignore_ascii_case("content-type")
+        {
+            ct = Some(v.trim().to_string());
+            break;
+        }
+    }
+    (status, ct)
 }
 
 #[cfg(test)]

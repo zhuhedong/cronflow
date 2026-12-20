@@ -1,7 +1,9 @@
 use chrono::{DateTime, Utc};
 use serde::{Deserialize, Serialize};
 use uuid::Uuid;
+use zeroize::Zeroize;
 
+use crate::model::default_true;
 use crate::{
     AppRule, OnDemandRule, OutboundTarget, ProxyChain, ProxyGroup, RuleProvider, StandaloneNode,
     SubscriptionProfile, TrafficRule,
@@ -231,12 +233,33 @@ pub struct WebDavConfig {
 
 impl std::fmt::Debug for WebDavConfig {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        let safe_url = if self.url.is_empty() {
+            ""
+        } else if self.url.contains('@') || self.url.contains('?') {
+            "[REDACTED_URL]"
+        } else {
+            self.url.as_str()
+        };
         f.debug_struct("WebDavConfig")
-            .field("url", &self.url)
+            .field("url", &safe_url)
             .field("username", &self.username)
-            .field("password", &if self.password.is_empty() { "" } else { "[REDACTED]" })
+            .field(
+                "password",
+                &if self.password.is_empty() {
+                    ""
+                } else {
+                    "[REDACTED]"
+                },
+            )
             .field("remote_path", &self.remote_path)
             .finish()
+    }
+}
+
+impl Drop for WebDavConfig {
+    fn drop(&mut self) {
+        self.url.zeroize();
+        self.password.zeroize();
     }
 }
 
@@ -363,10 +386,6 @@ pub struct RuntimeConfig {
     pub webdav: WebDavConfig,
     #[serde(default)]
     pub config_override: ConfigOverride,
-}
-
-fn default_true() -> bool {
-    true
 }
 
 fn default_runtime_outbound() -> OutboundTarget {

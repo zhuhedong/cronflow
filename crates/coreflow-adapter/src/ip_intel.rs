@@ -89,8 +89,23 @@ pub fn build_intel_client(mixed_port: u16, follow_redirects: bool) -> Result<req
 }
 
 /// Runs outbound IP Geo/ASN/Risk lookup, IPv6 reachability probe, local intranet IP discovery,
-/// and 7 concurrent AI & streaming service unlock probes.
+/// and 7 concurrent AI & streaming service unlock probes strictly through `127.0.0.1:{mixed_port}`.
 pub async fn probe_ip_intel(mixed_port: u16) -> Result<RawIpIntelReport, String> {
+    if mixed_port == 0 {
+        return Err(
+            "安全拦截：代理 mixed_port 不能为 0（拒绝无代理直连探测，防止泄露真实出口 IP）"
+                .to_string(),
+        );
+    }
+    probe_ip_intel_internal(mixed_port).await
+}
+
+/// Explicitly probes host-direct exit IP & unlock status without a local proxy (opt-in only).
+pub async fn probe_ip_intel_direct() -> Result<RawIpIntelReport, String> {
+    probe_ip_intel_internal(0).await
+}
+
+async fn probe_ip_intel_internal(mixed_port: u16) -> Result<RawIpIntelReport, String> {
     let client = build_intel_client(mixed_port, true)?;
     let no_redirect_client = build_intel_client(mixed_port, false)?;
     let intranet_ips = discover_intranet_ips();
@@ -105,12 +120,17 @@ pub async fn probe_ip_intel(mixed_port: u16) -> Result<RawIpIntelReport, String>
         probe_service_boxed("TikTok", probe_tiktok(&client)),
     ];
 
-    let (geo_info, ipv6_check, ipv4_fallback, services) = tokio::join!(
+    let (geo_info, ipv6_check, services) = tokio::join!(
         fetch_geo_intel(&client),
         fetch_exit_ipv6(&client),
-        fetch_exit_ipv4_fallback(&client),
         join_all(service_futures),
     );
+
+    let ipv4_fallback = if geo_info.exit_ipv4.is_none() {
+        fetch_exit_ipv4_fallback(&client).await
+    } else {
+        None
+    };
 
     let mut exit_ipv4 = geo_info.exit_ipv4.or(ipv4_fallback);
     let mut exit_ipv6 = ipv6_check.or(geo_info.exit_ipv6);
@@ -965,9 +985,19 @@ pub fn discover_intranet_ips() -> Vec<String> {
         }
     }
 
-    // 2. Non-Unix fallback: connect-less UDP route lookup
-    #[cfg(not(unix))]
+    // 2. Windows native `GetAdaptersAddresses` enumeration + UDP route fallback
+    #[cfg(windows)]
     {
+        for ip in enumerate_windows_adapters() {
+            let s = ip.to_string();
+            if seen.insert(s.clone()) {
+                found.push(s);
+            }
+        }
+    }
+
+    #[cfg(not(unix))]
+    if found.is_empty() {
         if let Ok(sock) = UdpSocket::bind("0.0.0.0:0")
             && sock.connect("8.8.8.8:80").is_ok()
             && let Ok(local) = sock.local_addr()
@@ -1015,22 +1045,39 @@ fn enumerate_unix_ifaddrs() -> Vec<IpAddr> {
             String::new()
         };
 
-        // Skip virtual TUN/utun/awdl/llw/lo interfaces so intranet IPs reflect LAN addresses
-        if name.starts_with("utun")
-            || name.starts_with("tun")
-            || name.starts_with("llw")
-            || name.starts_with("awdl")
-            || name.starts_with("gif")
-            || name.starts_with("stf")
+        // Skip virtual TUN/utun/wintun/Meta/Mihomo/awdl/llw/lo interfaces so intranet IPs reflect LAN addresses
+        let lower_name = name.to_ascii_lowercase();
+        if lower_name.starts_with("utun")
+            || lower_name.starts_with("tun")
+            || lower_name.starts_with("tap")
+            || lower_name.starts_with("wintun")
+            || lower_name.contains("mihomo")
+            || lower_name == "meta"
+            || lower_name.starts_with("coreflow")
+            || lower_name.starts_with("llw")
+            || lower_name.starts_with("awdl")
+            || lower_name.starts_with("gif")
+            || lower_name.starts_with("stf")
         {
             continue;
         }
 
-        let sa = unsafe { std::ptr::read_unaligned(ifa.ifa_addr) };
-        let sa_family = sa.sa_family as i32;
-        #[cfg(any(target_os = "macos", target_os = "freebsd", target_os = "openbsd", target_os = "netbsd"))]
-        let sa_len = sa.sa_len as usize;
-        #[cfg(not(any(target_os = "macos", target_os = "freebsd", target_os = "openbsd", target_os = "netbsd")))]
+        // Read ONLY `sa_family` (and BSD `sa_len`) via raw field pointer BEFORE casting/reading
+        // full `sockaddr`, preventing out-of-bounds reads on short AF_LINK / Unix sockaddrs!
+        let sa_family = unsafe { (*ifa.ifa_addr).sa_family } as i32;
+        #[cfg(any(
+            target_os = "macos",
+            target_os = "freebsd",
+            target_os = "openbsd",
+            target_os = "netbsd"
+        ))]
+        let sa_len = unsafe { (*ifa.ifa_addr).sa_len } as usize;
+        #[cfg(not(any(
+            target_os = "macos",
+            target_os = "freebsd",
+            target_os = "openbsd",
+            target_os = "netbsd"
+        )))]
         let sa_len = usize::MAX;
 
         if sa_family == libc::AF_INET && sa_len >= std::mem::size_of::<libc::sockaddr_in>() {
@@ -1074,11 +1121,188 @@ fn is_usable_intranet_ip(ip: &IpAddr) -> bool {
             let s = v6.segments();
             !v6.is_loopback()
                 && !v6.is_unspecified()
-                // Skip fe80::/10 link-local and CoreFlow/sing-box TUN ULA fdfe:dcba:9876::/48
+                // Skip fe80::/10 link-local, Mihomo Fake-IPv6 fc00::/18, and CoreFlow/sing-box TUN ULA fdfe:dcba:9876::/48
                 && (s[0] & 0xffc0) != 0xfe80
+                && !(s[0] == 0xfc00 && (s[1] & 0xc000) == 0)
                 && !(s[0] == 0xfdfe && s[1] == 0xdcba && s[2] == 0x9876)
         }
     }
+}
+
+#[cfg(windows)]
+fn enumerate_windows_adapters() -> Vec<IpAddr> {
+    use std::ffi::c_void;
+    const AF_UNSPEC: u32 = 0;
+    const AF_INET: u16 = 2;
+    const AF_INET6: u16 = 23;
+    const GAA_FLAG_SKIP_ANYCAST: u32 = 0x0002;
+    const GAA_FLAG_SKIP_MULTICAST: u32 = 0x0004;
+    const GAA_FLAG_SKIP_DNS_SERVER: u32 = 0x0008;
+    const IF_OPER_STATUS_UP: i32 = 1;
+    const IF_TYPE_SOFTWARE_LOOPBACK: u32 = 24;
+    const IF_TYPE_TUNNEL: u32 = 131;
+
+    #[repr(C)]
+    struct SocketAddress {
+        lp_sockaddr: *const SockAddrHdr,
+        i_sockaddr_length: i32,
+    }
+
+    #[repr(C)]
+    struct SockAddrHdr {
+        sa_family: u16,
+    }
+
+    #[repr(C)]
+    struct SockAddrIn {
+        sin_family: u16,
+        sin_port: u16,
+        sin_addr: [u8; 4],
+        sin_zero: [u8; 8],
+    }
+
+    #[repr(C)]
+    struct SockAddrIn6 {
+        sin6_family: u16,
+        sin6_port: u16,
+        sin6_flowinfo: u32,
+        sin6_addr: [u8; 16],
+        sin6_scope_id: u32,
+    }
+
+    #[repr(C)]
+    struct IpAdapterUnicastAddress {
+        length: u32,
+        flags: u32,
+        next: *const IpAdapterUnicastAddress,
+        address: SocketAddress,
+    }
+
+    #[repr(C)]
+    struct IpAdapterAddresses {
+        length: u32,
+        if_index: u32,
+        next: *const IpAdapterAddresses,
+        adapter_name: *const i8,
+        first_unicast_address: *const IpAdapterUnicastAddress,
+        first_anycast_address: *const c_void,
+        first_multicast_address: *const c_void,
+        first_dns_server_address: *const c_void,
+        dns_suffix: *const u16,
+        description: *const u16,
+        friendly_name: *const u16,
+        physical_address: [u8; 8],
+        physical_address_length: u32,
+        flags: u32,
+        mtu: u32,
+        if_type: u32,
+        oper_status: i32,
+    }
+
+    #[link(name = "iphlpapi")]
+    unsafe extern "system" {
+        fn GetAdaptersAddresses(
+            family: u32,
+            flags: u32,
+            reserved: *mut c_void,
+            adapter_addresses: *mut IpAdapterAddresses,
+            size_pointer: *mut u32,
+        ) -> u32;
+    }
+
+    unsafe fn wide_ptr_to_lower(ptr: *const u16) -> String {
+        if ptr.is_null() {
+            return String::new();
+        }
+        let mut len = 0usize;
+        while len < 512 && unsafe { *ptr.add(len) } != 0 {
+            len += 1;
+        }
+        let slice = unsafe { std::slice::from_raw_parts(ptr, len) };
+        String::from_utf16_lossy(slice).to_ascii_lowercase()
+    }
+
+    let mut out = Vec::new();
+    let flags = GAA_FLAG_SKIP_ANYCAST | GAA_FLAG_SKIP_MULTICAST | GAA_FLAG_SKIP_DNS_SERVER;
+    let mut buf_len: u32 = 32 * 1024;
+    let mut buf: Vec<u8> = vec![0u8; buf_len as usize];
+
+    let rc = unsafe {
+        GetAdaptersAddresses(
+            AF_UNSPEC,
+            flags,
+            std::ptr::null_mut(),
+            buf.as_mut_ptr().cast(),
+            &mut buf_len,
+        )
+    };
+    let rc = if rc == 111 && buf_len <= 2 * 1024 * 1024 {
+        buf.resize(buf_len as usize, 0);
+        unsafe {
+            GetAdaptersAddresses(
+                AF_UNSPEC,
+                flags,
+                std::ptr::null_mut(),
+                buf.as_mut_ptr().cast(),
+                &mut buf_len,
+            )
+        }
+    } else {
+        rc
+    };
+    if rc != 0 {
+        return out;
+    }
+
+    let mut cur: *const IpAdapterAddresses = buf.as_ptr().cast();
+    while !cur.is_null() {
+        let adapter = unsafe { &*cur };
+        cur = adapter.next;
+
+        if adapter.oper_status != IF_OPER_STATUS_UP
+            || adapter.if_type == IF_TYPE_SOFTWARE_LOOPBACK
+            || adapter.if_type == IF_TYPE_TUNNEL
+        {
+            continue;
+        }
+        let friendly = unsafe { wide_ptr_to_lower(adapter.friendly_name) };
+        let desc = unsafe { wide_ptr_to_lower(adapter.description) };
+        if friendly.contains("wintun")
+            || friendly.contains("mihomo")
+            || friendly == "meta"
+            || friendly.contains("sing-box")
+            || friendly.contains("coreflow")
+            || desc.contains("wintun")
+        {
+            continue;
+        }
+
+        let mut ucur = adapter.first_unicast_address;
+        while !ucur.is_null() {
+            let uni = unsafe { &*ucur };
+            ucur = uni.next;
+            let sa_ptr = uni.address.lp_sockaddr;
+            let sa_len = uni.address.i_sockaddr_length as usize;
+            if sa_ptr.is_null() || sa_len < std::mem::size_of::<SockAddrHdr>() {
+                continue;
+            }
+            let fam = unsafe { (*sa_ptr).sa_family };
+            if fam == AF_INET && sa_len >= std::mem::size_of::<SockAddrIn>() {
+                let sin = unsafe { std::ptr::read_unaligned(sa_ptr.cast::<SockAddrIn>()) };
+                let ip = IpAddr::V4(Ipv4Addr::from(sin.sin_addr));
+                if is_usable_intranet_ip(&ip) {
+                    out.push(ip);
+                }
+            } else if fam == AF_INET6 && sa_len >= std::mem::size_of::<SockAddrIn6>() {
+                let sin6 = unsafe { std::ptr::read_unaligned(sa_ptr.cast::<SockAddrIn6>()) };
+                let ip = IpAddr::V6(Ipv6Addr::from(sin6.sin6_addr));
+                if is_usable_intranet_ip(&ip) {
+                    out.push(ip);
+                }
+            }
+        }
+    }
+    out
 }
 
 // ─── Parsing Helpers ────────────────────────────────────────────────────────

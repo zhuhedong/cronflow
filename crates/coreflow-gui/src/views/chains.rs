@@ -12,11 +12,11 @@ use gpui_kit::prelude::FluentBuilder as _;
 use gpui_kit::*;
 
 use crate::app::CoreFlowApp;
-use crate::i18n::{strings, tr};
+use crate::i18n::{UiLang, strings, tr};
 use crate::kubai::{KubaiHoverExt as _, KubaiIcon, KubaiIconName};
 use crate::views::{
-    btn_icon, btn_icon_muted, btn_icon_primary, empty_state_row, list_container, list_row,
-    live_dot, mono_tag, page_header_with_icon, section_bar_with_icon, status_pill,
+    btn_icon, btn_icon_muted, btn_icon_primary, empty_state_row, latency_text, list_container,
+    list_row, live_dot, mono_tag, page_header_with_icon, section_bar_with_icon, status_pill,
 };
 
 const CHAIN_PICKER_COLS: usize = 3;
@@ -29,13 +29,27 @@ pub fn render_chains(app: &CoreFlowApp, cx: &mut Context<CoreFlowApp>) -> impl I
     let dict = strings(lang);
 
     let core_mechanism = match store.bundle.runtime.active_core {
-        CoreKind::SingBox => "sing-box 使用 detour 串联多跳出站",
-        CoreKind::Mihomo => "Mihomo 使用 dialer-proxy 串联多跳出站",
-        CoreKind::Xray => "Xray-core 使用 streamSettings.sockopt.dialerProxy 串联多跳出站",
+        CoreKind::SingBox => tr(
+            lang,
+            "sing-box 使用 detour 串联多跳出站",
+            "sing-box uses `detour` for multi-hop outbounds",
+        ),
+        CoreKind::Mihomo => tr(
+            lang,
+            "Mihomo 使用 dialer-proxy 串联多跳出站",
+            "Mihomo uses `dialer-proxy` for multi-hop outbounds",
+        ),
+        CoreKind::Xray => tr(
+            lang,
+            "Xray-core 使用 streamSettings.sockopt.dialerProxy 串联多跳出站",
+            "Xray-core uses `sockopt.dialerProxy` for multi-hop outbounds",
+        ),
     };
 
     let has_draft = !store.selected_chain_draft.is_empty();
     let can_reverse = store.selected_chain_draft.len() >= 2;
+    let is_editing = store.editing_chain_id.is_some();
+    let has_saved_chains = !store.bundle.chains.is_empty();
 
     // 1. Standard Page Header
     let header = page_header_with_icon(
@@ -46,6 +60,20 @@ pub fn render_chains(app: &CoreFlowApp, cx: &mut Context<CoreFlowApp>) -> impl I
         h_flex()
             .items_center()
             .gap_2()
+            .when(has_saved_chains, |el| {
+                el.child(
+                    Button::new("chain-probe-all")
+                        .small()
+                        .outline()
+                        .child(btn_icon("ico-chain-probe", KubaiIconName::Gauge, cx))
+                        .child(tr(lang, "端到端延迟测速", "Probe Chains"))
+                        .on_click(cx.listener(|this, _, _, cx| {
+                            this.store.trigger_chain_url_test_all();
+                            cx.notify();
+                        }))
+                        .with_kubai_hover(),
+                )
+            })
             .when(can_reverse, |el| {
                 el.child(
                     Button::new("chain-reverse-draft")
@@ -64,15 +92,22 @@ pub fn render_chains(app: &CoreFlowApp, cx: &mut Context<CoreFlowApp>) -> impl I
                         .with_kubai_hover(),
                 )
             })
-            .when(has_draft, |el| {
+            .when(has_draft || is_editing, |el| {
                 el.child(
                     Button::new("chain-clear-draft")
                         .small()
                         .outline()
                         .child(btn_icon("ico-chain-clear", KubaiIconName::Trash, cx))
-                        .child(tr(lang, "清空草稿", "Clear"))
-                        .on_click(cx.listener(|this, _, _, cx| {
-                            this.store.selected_chain_draft.clear();
+                        .child(if is_editing {
+                            tr(lang, "取消编辑", "Cancel Edit")
+                        } else {
+                            tr(lang, "清空草稿", "Clear")
+                        })
+                        .on_click(cx.listener(|this, _, window, cx| {
+                            this.store.cancel_edit_chain();
+                            this.chain_name_input.update(cx, |s, cx| {
+                                s.set_value("", window, cx);
+                            });
                             cx.notify();
                         }))
                         .with_kubai_hover(),
@@ -103,12 +138,22 @@ pub fn render_chains(app: &CoreFlowApp, cx: &mut Context<CoreFlowApp>) -> impl I
                         .flex_wrap()
                         .items_center()
                         .gap_2()
+                        .when(is_editing, |el| {
+                            el.child(status_pill(
+                                tr(lang, "编辑模式", "Editing"),
+                                theme.warning,
+                            ))
+                        })
                         .when(!has_draft, |el| {
                             el.child(
                                 div()
                                     .text_xs()
                                     .text_color(theme.muted_foreground)
-                                    .child("在下方依次点击至少 2 个节点（第 1 跳为入口中转，末跳为落地出口）"),
+                                    .child(tr(
+                                        lang,
+                                        "在下方依次点击至少 2 个节点（第 1 跳为入口中转，末跳为落地出口）",
+                                        "Click at least 2 nodes below in order (1st = entry relay, last = exit node)",
+                                    )),
                             )
                         })
                         .children(
@@ -123,13 +168,15 @@ pub fn render_chains(app: &CoreFlowApp, cx: &mut Context<CoreFlowApp>) -> impl I
                                         .iter()
                                         .find(|n| n.id == *nid)
                                         .map(|n| n.name.clone())
-                                        .unwrap_or_else(|| "未知节点".to_string());
+                                        .unwrap_or_else(|| {
+                                            tr(lang, "未知节点", "Missing Node").to_string()
+                                        });
                                     let role = if idx == 0 {
-                                        "入口"
+                                        tr(lang, "入口", "Entry")
                                     } else if idx + 1 == store.selected_chain_draft.len() {
-                                        "落地"
+                                        tr(lang, "落地", "Exit")
                                     } else {
-                                        "中转"
+                                        tr(lang, "中转", "Relay")
                                     };
                                     h_flex()
                                         .items_center()
@@ -181,7 +228,11 @@ pub fn render_chains(app: &CoreFlowApp, cx: &mut Context<CoreFlowApp>) -> impl I
                                     KubaiIconName::Save,
                                     cx,
                                 ))
-                                .child("保存链路")
+                                .child(if is_editing {
+                                    tr(lang, "更新链路", "Update Chain")
+                                } else {
+                                    tr(lang, "保存链路", "Save Chain")
+                                })
                                 .on_click(cx.listener(|this, _, window, cx| {
                                     let name =
                                         this.chain_name_input.read(cx).value().to_string();
@@ -203,7 +254,11 @@ pub fn render_chains(app: &CoreFlowApp, cx: &mut Context<CoreFlowApp>) -> impl I
                 .py_3()
                 .text_xs()
                 .text_color(theme.muted_foreground)
-                .child("请先在「节点池」添加至少 2 个节点")
+                .child(tr(
+                    lang,
+                    "请先在「节点池」添加至少 2 个节点",
+                    "Add at least 2 nodes in Nodes pool first",
+                ))
                 .into_any_element()
         } else {
             let row_count = store.bundle.nodes.len().div_ceil(CHAIN_PICKER_COLS);
@@ -283,19 +338,29 @@ pub fn render_chains(app: &CoreFlowApp, cx: &mut Context<CoreFlowApp>) -> impl I
         .collect();
     let mut chains_list = list_container(cx);
     if store.bundle.chains.is_empty() {
-        chains_list = chains_list.child(empty_state_row("暂无已保存的链式代理", cx));
+        chains_list = chains_list.child(empty_state_row(
+            tr(lang, "暂无已保存的链式代理", "No saved proxy chains"),
+            cx,
+        ));
     } else {
         chains_list = chains_list.children(store.bundle.chains.iter().enumerate().map(
             |(idx, chain)| {
                 let cid = chain.id;
                 let is_default =
                     store.bundle.runtime.default_outbound == OutboundTarget::Chain(cid);
+                let is_this_editing = store.editing_chain_id == Some(cid);
+                let chain_ms = store.chain_latencies.get(&cid).copied().flatten();
+                let missing_lbl = tr(lang, "缺失节点", "Missing Node");
                 let hop_path = chain
                     .hops
                     .iter()
-                    .map(|hid| node_names.get(hid).copied().unwrap_or("缺失节点"))
+                    .map(|hid| node_names.get(hid).copied().unwrap_or(missing_lbl))
                     .collect::<Vec<_>>()
                     .join("  →  ");
+                let hop_badge = match lang {
+                    UiLang::ZhCn => format!("{} 跳", chain.hops.len()),
+                    UiLang::EnUs => format!("{} hops", chain.hops.len()),
+                };
 
                 list_row(idx, cx)
                     .child(
@@ -326,12 +391,19 @@ pub fn render_chains(app: &CoreFlowApp, cx: &mut Context<CoreFlowApp>) -> impl I
                                                     .text_color(theme.foreground)
                                                     .child(chain.name.clone()),
                                             )
-                                            .child(mono_tag(
-                                                format!("{} 跳", chain.hops.len()),
-                                                cx,
-                                            ))
+                                            .child(mono_tag(hop_badge, cx))
+                                            .child(latency_text(chain_ms, cx))
+                                            .when(is_this_editing, |el| {
+                                                el.child(status_pill(
+                                                    tr(lang, "编辑中", "Editing"),
+                                                    theme.warning,
+                                                ))
+                                            })
                                             .when(is_default, |el| {
-                                                el.child(status_pill("默认出口", theme.success))
+                                                el.child(status_pill(
+                                                    tr(lang, "默认出口", "Default"),
+                                                    theme.success,
+                                                ))
                                             }),
                                     )
                                     .child(
@@ -347,6 +419,42 @@ pub fn render_chains(app: &CoreFlowApp, cx: &mut Context<CoreFlowApp>) -> impl I
                             .flex_wrap()
                             .items_center()
                             .gap_1p5()
+                            .child(
+                                Button::new(SharedString::from(format!("chain-probe-{cid}")))
+                                    .xsmall()
+                                    .ghost()
+                                    .child(btn_icon_muted(
+                                        SharedString::from(format!("ico-chain-prb-{cid}")),
+                                        KubaiIconName::Gauge,
+                                        cx,
+                                    ))
+                                    .child(tr(lang, "测速", "Probe"))
+                                    .on_click(cx.listener(move |this, _, _, cx| {
+                                        this.store.trigger_chain_url_test(vec![cid]);
+                                        cx.notify();
+                                    }))
+                                    .with_kubai_hover(),
+                            )
+                            .child(
+                                Button::new(SharedString::from(format!("chain-edit-{cid}")))
+                                    .xsmall()
+                                    .ghost()
+                                    .child(btn_icon_muted(
+                                        SharedString::from(format!("ico-chain-ed-{cid}")),
+                                        KubaiIconName::Pencil,
+                                        cx,
+                                    ))
+                                    .child(tr(lang, "编辑", "Edit"))
+                                    .on_click(cx.listener(move |this, _, window, cx| {
+                                        if let Some(cname) = this.store.start_edit_chain(cid) {
+                                            this.chain_name_input.update(cx, |s, cx| {
+                                                s.set_value(cname, window, cx);
+                                            });
+                                        }
+                                        cx.notify();
+                                    }))
+                                    .with_kubai_hover(),
+                            )
                             .when(!is_default, |el| {
                                 el.child(
                                     Button::new(SharedString::from(format!(
@@ -359,7 +467,7 @@ pub fn render_chains(app: &CoreFlowApp, cx: &mut Context<CoreFlowApp>) -> impl I
                                         KubaiIconName::CircleCheck,
                                         cx,
                                     ))
-                                    .child("设为默认")
+                                    .child(tr(lang, "设为默认", "Set Default"))
                                     .on_click(cx.listener(move |this, _, _, cx| {
                                         this.store
                                             .set_default_outbound(OutboundTarget::Chain(cid));
@@ -377,7 +485,7 @@ pub fn render_chains(app: &CoreFlowApp, cx: &mut Context<CoreFlowApp>) -> impl I
                                         KubaiIconName::Trash,
                                         cx,
                                     ))
-                                    .child("删除")
+                                    .child(tr(lang, "删除", "Delete"))
                                     .on_click(cx.listener(move |this, _, _, cx| {
                                         this.store.delete_chain(cid);
                                         cx.notify();
@@ -396,7 +504,7 @@ pub fn render_chains(app: &CoreFlowApp, cx: &mut Context<CoreFlowApp>) -> impl I
         .child(section_bar_with_icon(
             "sec-ico-saved-chains",
             KubaiIconName::Route,
-            "已保存链路",
+            tr(lang, "已保存链路", "Saved Proxy Chains"),
             Some(SharedString::from(store.bundle.chains.len().to_string())),
             None,
             cx,

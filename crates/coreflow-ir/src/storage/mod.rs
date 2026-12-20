@@ -1,22 +1,25 @@
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::fs;
+use std::net::Ipv6Addr;
 use std::path::{Path, PathBuf};
 use std::sync::OnceLock;
 
 use chrono::{DateTime, Utc};
 use parking_lot::Mutex;
 use regex::Regex;
-use rusqlite::{Connection, OptionalExtension, params};
+use rusqlite::{Connection, OpenFlags, OptionalExtension, params};
 use uuid::Uuid;
 
 use crate::{
     AppRule, ChainId, CoreBinary, GroupId, IrError, NodeId, NodeSecretPayload, OnDemandRule,
-    ProxyChain, ProxyGroup, Result, RuleId, RuleProvider, RuntimeConfig, SecretVault,
-    StandaloneNode, SubId, SubscriptionProfile, TrafficRule, TrafficRuleId, UnifiedIrBundle,
+    OutboundTarget, ProxyChain, ProxyGroup, Result, RuleId, RuleProvider, RuntimeConfig,
+    SecretVault, StandaloneNode, SubId, SubscriptionProfile, TrafficRule, TrafficRuleId,
+    UnifiedIrBundle,
 };
 
 pub struct CoreFlowStore {
     conn: Mutex<Connection>,
+    read_conn: Option<Mutex<Connection>>,
     vault: SecretVault,
     db_path: PathBuf,
 }
@@ -28,12 +31,26 @@ fn harden_unix_mode(path: &Path, mode: u32) {
     #[cfg(unix)]
     {
         use std::os::unix::fs::PermissionsExt;
-        if path.exists() {
+        if path.symlink_metadata().is_ok_and(|m| !m.file_type().is_symlink()) {
             let _ = fs::set_permissions(path, fs::Permissions::from_mode(mode));
         }
     }
     #[cfg(not(unix))]
     let _ = (path, mode);
+}
+
+fn target_is_deleted(
+    target: &OutboundTarget,
+    deleted_nodes: &HashSet<NodeId>,
+    deleted_groups: &HashSet<GroupId>,
+    deleted_chains: &HashSet<ChainId>,
+) -> bool {
+    match target {
+        OutboundTarget::Node(nid) => deleted_nodes.contains(nid),
+        OutboundTarget::Group(gid) => deleted_groups.contains(gid),
+        OutboundTarget::Chain(cid) => deleted_chains.contains(cid),
+        _ => false,
+    }
 }
 
 impl CoreFlowStore {
@@ -54,7 +71,11 @@ impl CoreFlowStore {
 
     pub fn open_with_vault(db_path: impl Into<PathBuf>, vault: SecretVault) -> Result<Self> {
         let db_path = db_path.into();
-        if let Some(parent) = db_path.parent() {
+        let is_memory = db_path.as_os_str() == ":memory:";
+        if !is_memory
+            && let Some(parent) = db_path.parent()
+            && !parent.as_os_str().is_empty()
+        {
             fs::create_dir_all(parent)
                 .map_err(|e| IrError::Storage(format!("创建数据库目录失败: {e}")))?;
             harden_unix_mode(parent, 0o700);
@@ -68,23 +89,55 @@ impl CoreFlowStore {
              PRAGMA foreign_keys = ON;",
         )
         .map_err(|e| IrError::Storage(format!("配置 SQLite WAL 失败: {e}")))?;
-        harden_unix_mode(&db_path, 0o600);
-        if let Some(name) = db_path.file_name().and_then(|s| s.to_str()) {
-            harden_unix_mode(&db_path.with_file_name(format!("{name}-wal")), 0o600);
-            harden_unix_mode(&db_path.with_file_name(format!("{name}-shm")), 0o600);
+        if !is_memory {
+            harden_unix_mode(&db_path, 0o600);
+            if let Some(name) = db_path.file_name().and_then(|s| s.to_str()) {
+                harden_unix_mode(&db_path.with_file_name(format!("{name}-wal")), 0o600);
+                harden_unix_mode(&db_path.with_file_name(format!("{name}-shm")), 0o600);
+            }
         }
 
-        let store = Self {
+        let mut store = Self {
             conn: Mutex::new(conn),
+            read_conn: None,
             vault,
-            db_path,
+            db_path: db_path.clone(),
         };
         store.migrate()?;
+
+        if !is_memory
+            && let Ok(rconn) = Connection::open_with_flags(
+                &db_path,
+                OpenFlags::SQLITE_OPEN_READ_ONLY | OpenFlags::SQLITE_OPEN_NO_MUTEX,
+            )
+            && rconn
+                .execute_batch(
+                    "PRAGMA busy_timeout = 5000;
+                     PRAGMA query_only = ON;",
+                )
+                .is_ok()
+        {
+            store.read_conn = Some(Mutex::new(rconn));
+        }
+
         Ok(store)
     }
 
     pub fn db_path(&self) -> &Path {
         &self.db_path
+    }
+
+    fn with_read_conn<T, F>(&self, f: F) -> Result<T>
+    where
+        F: FnOnce(&mut Connection) -> Result<T>,
+    {
+        if let Some(rmux) = &self.read_conn {
+            let mut rconn = rmux.lock();
+            f(&mut rconn)
+        } else {
+            let mut wconn = self.conn.lock();
+            f(&mut wconn)
+        }
     }
 
     fn migrate(&self) -> Result<()> {
@@ -218,6 +271,152 @@ impl CoreFlowStore {
         Ok(())
     }
 
+    /// Cascades cleanup of deleted `NodeId`, `GroupId`, and `ChainId` references across
+    /// `proxy_groups`, `app_rules`, `traffic_rules`, `subscriptions`, and `runtime_settings`.
+    fn cascade_cleanup_deleted_targets_in_tx(
+        &self,
+        tx: &Connection,
+        deleted_nodes: &HashSet<NodeId>,
+        deleted_groups: &HashSet<GroupId>,
+        deleted_chains: &HashSet<ChainId>,
+    ) -> Result<()> {
+        if deleted_nodes.is_empty() && deleted_groups.is_empty() && deleted_chains.is_empty() {
+            return Ok(());
+        }
+        let now = Utc::now().to_rfc3339();
+
+        // 1. Clean `proxy_groups` (`members`, `sub_groups`, `selected`)
+        let groups = Self::read_proxy_groups_with_conn(tx)?;
+        {
+            let mut upd = tx
+                .prepare_cached("UPDATE proxy_groups SET group_json = ?1, updated_at = ?2 WHERE id = ?3")
+                .map_err(|e| IrError::Storage(e.to_string()))?;
+            for mut g in groups {
+                let mut changed = false;
+                if !deleted_nodes.is_empty() {
+                    let before = g.members.len();
+                    g.members.retain(|nid| !deleted_nodes.contains(nid));
+                    changed |= g.members.len() != before;
+                }
+                if !deleted_groups.is_empty() {
+                    let before = g.sub_groups.len();
+                    g.sub_groups.retain(|gid| !deleted_groups.contains(gid));
+                    changed |= g.sub_groups.len() != before;
+                }
+                if let Some(sel) = &g.selected
+                    && target_is_deleted(sel, deleted_nodes, deleted_groups, deleted_chains)
+                {
+                    g.selected = None;
+                    changed = true;
+                }
+                if changed {
+                    let json = serde_json::to_string(&g)
+                        .map_err(|e| IrError::Serialization(e.to_string()))?;
+                    upd.execute(params![json, &now, g.id.to_string()])
+                        .map_err(|e| IrError::Storage(e.to_string()))?;
+                }
+            }
+        }
+
+        // 2. Clean `app_rules` (reset dangling target to `DefaultOutbound` so user app rules stay intact)
+        let app_rules = Self::read_app_rules_with_conn(tx)?;
+        {
+            let mut upd = tx
+                .prepare_cached("UPDATE app_rules SET rule_json = ?1, updated_at = ?2 WHERE id = ?3")
+                .map_err(|e| IrError::Storage(e.to_string()))?;
+            for mut r in app_rules {
+                if target_is_deleted(&r.target, deleted_nodes, deleted_groups, deleted_chains) {
+                    r.target = OutboundTarget::DefaultOutbound;
+                    let json = serde_json::to_string(&r)
+                        .map_err(|e| IrError::Serialization(e.to_string()))?;
+                    upd.execute(params![json, &now, r.id.to_string()])
+                        .map_err(|e| IrError::Storage(e.to_string()))?;
+                }
+            }
+        }
+
+        // 3. Clean `traffic_rules` (remove rules explicitly targeting deleted nodes/groups/chains)
+        let mut deleted_rule_ids: HashSet<Uuid> = HashSet::new();
+        let traffic_rules = Self::read_traffic_rules_with_conn(tx)?;
+        {
+            let mut del = tx
+                .prepare_cached("DELETE FROM traffic_rules WHERE id = ?1")
+                .map_err(|e| IrError::Storage(e.to_string()))?;
+            for tr in traffic_rules {
+                if target_is_deleted(&tr.target, deleted_nodes, deleted_groups, deleted_chains) {
+                    deleted_rule_ids.insert(tr.id);
+                    del.execute(params![tr.id.to_string()])
+                        .map_err(|e| IrError::Storage(e.to_string()))?;
+                }
+            }
+        }
+
+        // 4. Clean `subscriptions` (`node_ids`, `group_ids`, `rule_ids`)
+        if !deleted_nodes.is_empty() || !deleted_groups.is_empty() || !deleted_rule_ids.is_empty() {
+            let mut stmt = tx
+                .prepare("SELECT id, sub_json FROM subscriptions")
+                .map_err(|e| IrError::Storage(e.to_string()))?;
+            let rows: Vec<(String, String)> = stmt
+                .query_map([], |r| Ok((r.get(0)?, r.get(1)?)))
+                .map_err(|e| IrError::Storage(e.to_string()))?
+                .collect::<std::result::Result<Vec<_>, _>>()
+                .map_err(|e| IrError::Storage(e.to_string()))?;
+            let mut upd = tx
+                .prepare_cached("UPDATE subscriptions SET sub_json = ?1, updated_at = ?2 WHERE id = ?3")
+                .map_err(|e| IrError::Storage(e.to_string()))?;
+            for (id_str, raw_json) in rows {
+                let mut sub: SubscriptionProfile = serde_json::from_str(&raw_json)
+                    .map_err(|e| IrError::Serialization(e.to_string()))?;
+                let b_n = sub.node_ids.len();
+                let b_g = sub.group_ids.len();
+                let b_r = sub.rule_ids.len();
+                sub.node_ids.retain(|id| !deleted_nodes.contains(id));
+                sub.group_ids.retain(|id| !deleted_groups.contains(id));
+                sub.rule_ids.retain(|id| !deleted_rule_ids.contains(id));
+                if sub.node_ids.len() != b_n
+                    || sub.group_ids.len() != b_g
+                    || sub.rule_ids.len() != b_r
+                {
+                    let new_json = serde_json::to_string(&sub)
+                        .map_err(|e| IrError::Serialization(e.to_string()))?;
+                    upd.execute(params![new_json, &now, id_str])
+                        .map_err(|e| IrError::Storage(e.to_string()))?;
+                }
+            }
+        }
+
+        // 5. Clean `runtime_settings.default_outbound` if it pointed to a deleted entity
+        let val: Option<String> = tx
+            .query_row(
+                "SELECT value_json FROM runtime_settings WHERE key = 'runtime_config'",
+                [],
+                |row| row.get(0),
+            )
+            .optional()
+            .map_err(|e| IrError::Storage(e.to_string()))?;
+        if let Some(raw_json) = val {
+            let mut rt: RuntimeConfig = serde_json::from_str(&raw_json)
+                .map_err(|e| IrError::Serialization(e.to_string()))?;
+            if target_is_deleted(
+                &rt.default_outbound,
+                deleted_nodes,
+                deleted_groups,
+                deleted_chains,
+            ) {
+                rt.default_outbound = OutboundTarget::Direct;
+                let updated_json = serde_json::to_string(&rt)
+                    .map_err(|e| IrError::Serialization(e.to_string()))?;
+                tx.execute(
+                    "UPDATE runtime_settings SET value_json = ?1, updated_at = ?2 WHERE key = 'runtime_config'",
+                    params![updated_json, &now],
+                )
+                .map_err(|e| IrError::Storage(e.to_string()))?;
+            }
+        }
+
+        Ok(())
+    }
+
     // ---- Nodes ----
 
     pub fn upsert_node(&self, node: &StandaloneNode) -> Result<()> {
@@ -254,31 +453,7 @@ impl CoreFlowStore {
     }
 
     pub fn list_nodes(&self) -> Result<Vec<StandaloneNode>> {
-        let conn = self.conn.lock();
-        let mut stmt = conn
-            .prepare("SELECT id, public_json, secret_blob FROM nodes ORDER BY created_at ASC")
-            .map_err(|e| IrError::Storage(e.to_string()))?;
-        let rows = stmt
-            .query_map([], |row| {
-                let id: String = row.get(0)?;
-                let public_json: String = row.get(1)?;
-                let secret_blob: Vec<u8> = row.get(2)?;
-                Ok((id, public_json, secret_blob))
-            })
-            .map_err(|e| IrError::Storage(e.to_string()))?;
-
-        let mut nodes = Vec::new();
-        for row in rows {
-            let (id, public_json, secret_blob) =
-                row.map_err(|e| IrError::Storage(e.to_string()))?;
-            let mut node: StandaloneNode = serde_json::from_str(&public_json)
-                .map_err(|e| IrError::Serialization(e.to_string()))?;
-            let aad = format!("node:{id}:v1");
-            let secrets: NodeSecretPayload = self.vault.decrypt_json(&aad, &secret_blob)?;
-            node.rehydrate_secrets(secrets);
-            nodes.push(node);
-        }
-        Ok(nodes)
+        self.with_read_conn(|conn| self.read_nodes_with_conn(conn))
     }
 
     pub fn delete_node(&self, node_id: NodeId) -> Result<()> {
@@ -300,6 +475,16 @@ impl CoreFlowStore {
             params![node_id.to_string()],
         )
         .map_err(|e| IrError::Storage(e.to_string()))?;
+
+        let mut deleted_nodes = HashSet::with_capacity(1);
+        deleted_nodes.insert(node_id);
+        self.cascade_cleanup_deleted_targets_in_tx(
+            &tx,
+            &deleted_nodes,
+            &HashSet::new(),
+            &HashSet::new(),
+        )?;
+
         tx.commit()
             .map_err(|e| IrError::Storage(format!("提交删除节点事务失败: {e}")))?;
         Ok(())
@@ -357,17 +542,21 @@ impl CoreFlowStore {
         Ok(())
     }
 
-    pub fn delete_nodes_batch(&self, node_ids: &[NodeId]) -> Result<()> {
+    /// Deletes all requested nodes not currently referenced by an active `ProxyChain`, cascading
+    /// cleanup across groups/rules/subscriptions/runtime, and returns any skipped chain-referenced `NodeId`s.
+    pub fn delete_nodes_batch(&self, node_ids: &[NodeId]) -> Result<Vec<NodeId>> {
         if node_ids.is_empty() {
-            return Ok(());
+            return Ok(Vec::new());
         }
         let mut conn = self.conn.lock();
         let tx = conn
             .transaction()
             .map_err(|e| IrError::Storage(format!("开启节点批量删除事务失败: {e}")))?;
         let chains = Self::read_chains_with_conn(&tx)?;
-        let chain_hops: std::collections::HashSet<NodeId> =
+        let chain_hops: HashSet<NodeId> =
             chains.iter().flat_map(|c| c.hops.iter().copied()).collect();
+        let mut deleted_nodes: HashSet<NodeId> = HashSet::with_capacity(node_ids.len());
+        let mut skipped_chain_nodes: Vec<NodeId> = Vec::new();
         {
             let mut stmt = tx
                 .prepare_cached("DELETE FROM nodes WHERE id = ?1")
@@ -375,20 +564,29 @@ impl CoreFlowStore {
             let mut hist_stmt = tx
                 .prepare_cached("DELETE FROM latency_history WHERE node_id = ?1")
                 .map_err(|e| IrError::Storage(e.to_string()))?;
-            for nid in node_ids {
-                if !chain_hops.contains(nid) {
+            for &nid in node_ids {
+                if chain_hops.contains(&nid) {
+                    skipped_chain_nodes.push(nid);
+                } else {
                     let id_str = nid.to_string();
                     stmt.execute(params![&id_str])
                         .map_err(|e| IrError::Storage(e.to_string()))?;
                     hist_stmt
                         .execute(params![&id_str])
                         .map_err(|e| IrError::Storage(e.to_string()))?;
+                    deleted_nodes.insert(nid);
                 }
             }
         }
+        self.cascade_cleanup_deleted_targets_in_tx(
+            &tx,
+            &deleted_nodes,
+            &HashSet::new(),
+            &HashSet::new(),
+        )?;
         tx.commit()
             .map_err(|e| IrError::Storage(format!("提交节点批量删除事务失败: {e}")))?;
-        Ok(())
+        Ok(skipped_chain_nodes)
     }
 
     /// Updates `public_json` probe cache and appends `latency_history` rows in a single SQLite
@@ -438,16 +636,23 @@ impl CoreFlowStore {
                     ])
                     .map_err(|e| IrError::Storage(e.to_string()))?;
             }
-            tx.execute(
-                "DELETE FROM latency_history WHERE id NOT IN (
-                    SELECT id FROM latency_history ORDER BY id DESC LIMIT ?1
-                 )",
-                params![MAX_LATENCY_HISTORY_ROWS],
-            )
-            .map_err(|e| IrError::Storage(e.to_string()))?;
+            Self::prune_latency_history_in_tx(&tx)?;
         }
         tx.commit()
             .map_err(|e| IrError::Storage(format!("提交测速回写事务失败: {e}")))?;
+        Ok(())
+    }
+
+    fn prune_latency_history_in_tx(tx: &Connection) -> Result<()> {
+        tx.execute(
+            "DELETE FROM latency_history
+             WHERE id <= COALESCE(
+                 (SELECT id FROM latency_history ORDER BY id DESC LIMIT 1 OFFSET ?1),
+                 0
+             )",
+            params![MAX_LATENCY_HISTORY_ROWS],
+        )
+        .map_err(|e| IrError::Storage(e.to_string()))?;
         Ok(())
     }
 
@@ -480,6 +685,32 @@ impl CoreFlowStore {
         Ok(nodes)
     }
 
+    /// Reads only `public_json` for specific `NodeId`s (zero full-table scan, zero AES-256-GCM decryption).
+    fn read_public_nodes_by_ids_with_conn(
+        conn: &Connection,
+        ids: &HashSet<NodeId>,
+    ) -> Result<HashMap<NodeId, StandaloneNode>> {
+        let mut out = HashMap::with_capacity(ids.len());
+        if ids.is_empty() {
+            return Ok(out);
+        }
+        let mut stmt = conn
+            .prepare_cached("SELECT public_json FROM nodes WHERE id = ?1")
+            .map_err(|e| IrError::Storage(e.to_string()))?;
+        for &id in ids {
+            let raw_opt: Option<String> = stmt
+                .query_row(params![id.to_string()], |row| row.get(0))
+                .optional()
+                .map_err(|e| IrError::Storage(e.to_string()))?;
+            if let Some(public_json) = raw_opt {
+                let node: StandaloneNode = serde_json::from_str(&public_json)
+                    .map_err(|e| IrError::Serialization(e.to_string()))?;
+                out.insert(id, node);
+            }
+        }
+        Ok(out)
+    }
+
     fn read_chains_with_conn(conn: &Connection) -> Result<Vec<ProxyChain>> {
         let mut stmt = conn
             .prepare("SELECT chain_json FROM proxy_chains ORDER BY created_at ASC")
@@ -500,16 +731,13 @@ impl CoreFlowStore {
     pub fn upsert_chain(&self, chain: &ProxyChain) -> Result<()> {
         let json =
             serde_json::to_string(chain).map_err(|e| IrError::Serialization(e.to_string()))?;
+        let hop_ids: HashSet<NodeId> = chain.hops.iter().copied().collect();
         let mut conn = self.conn.lock();
         let tx = conn
             .transaction()
             .map_err(|e| IrError::Storage(format!("开启链式代理事务失败: {e}")))?;
-        let nodes: HashMap<NodeId, StandaloneNode> = self
-            .read_nodes_with_conn(&tx)?
-            .into_iter()
-            .map(|n| (n.id, n))
-            .collect();
-        chain.validate(&nodes)?;
+        let hop_nodes = Self::read_public_nodes_by_ids_with_conn(&tx, &hop_ids)?;
+        chain.validate(&hop_nodes)?;
         tx.execute(
             "INSERT INTO proxy_chains (id, name, chain_json, created_at, updated_at)
              VALUES (?1, ?2, ?3, ?4, ?5)
@@ -532,35 +760,50 @@ impl CoreFlowStore {
     }
 
     pub fn list_chains(&self) -> Result<Vec<ProxyChain>> {
-        let conn = self.conn.lock();
-        let mut stmt = conn
-            .prepare("SELECT chain_json FROM proxy_chains ORDER BY created_at ASC")
-            .map_err(|e| IrError::Storage(e.to_string()))?;
-        let rows = stmt
-            .query_map([], |row| row.get::<_, String>(0))
-            .map_err(|e| IrError::Storage(e.to_string()))?;
-
-        let mut chains = Vec::new();
-        for row in rows {
-            let json = row.map_err(|e| IrError::Storage(e.to_string()))?;
-            let chain: ProxyChain =
-                serde_json::from_str(&json).map_err(|e| IrError::Serialization(e.to_string()))?;
-            chains.push(chain);
-        }
-        Ok(chains)
+        self.with_read_conn(|conn| Self::read_chains_with_conn(conn))
     }
 
     pub fn delete_chain(&self, chain_id: ChainId) -> Result<()> {
-        let conn = self.conn.lock();
-        conn.execute(
+        let mut conn = self.conn.lock();
+        let tx = conn
+            .transaction()
+            .map_err(|e| IrError::Storage(format!("开启删除链路事务失败: {e}")))?;
+        tx.execute(
             "DELETE FROM proxy_chains WHERE id = ?1",
             params![chain_id.to_string()],
         )
         .map_err(|e| IrError::Storage(e.to_string()))?;
+        let mut deleted_chains = HashSet::with_capacity(1);
+        deleted_chains.insert(chain_id);
+        self.cascade_cleanup_deleted_targets_in_tx(
+            &tx,
+            &HashSet::new(),
+            &HashSet::new(),
+            &deleted_chains,
+        )?;
+        tx.commit()
+            .map_err(|e| IrError::Storage(format!("提交删除链路事务失败: {e}")))?;
         Ok(())
     }
 
     // ---- App Rules ----
+
+    fn read_app_rules_with_conn(conn: &Connection) -> Result<Vec<AppRule>> {
+        let mut stmt = conn
+            .prepare("SELECT rule_json FROM app_rules ORDER BY priority ASC, created_at ASC")
+            .map_err(|e| IrError::Storage(e.to_string()))?;
+        let rows = stmt
+            .query_map([], |row| row.get::<_, String>(0))
+            .map_err(|e| IrError::Storage(e.to_string()))?;
+        let mut rules = Vec::new();
+        for row in rows {
+            let json = row.map_err(|e| IrError::Storage(e.to_string()))?;
+            let rule: AppRule =
+                serde_json::from_str(&json).map_err(|e| IrError::Serialization(e.to_string()))?;
+            rules.push(rule);
+        }
+        Ok(rules)
+    }
 
     pub fn upsert_app_rule(&self, rule: &AppRule) -> Result<()> {
         let json = serde_json::to_string(rule).map_err(|e| IrError::Serialization(e.to_string()))?;
@@ -587,22 +830,7 @@ impl CoreFlowStore {
     }
 
     pub fn list_app_rules(&self) -> Result<Vec<AppRule>> {
-        let conn = self.conn.lock();
-        let mut stmt = conn
-            .prepare("SELECT rule_json FROM app_rules ORDER BY priority ASC, created_at ASC")
-            .map_err(|e| IrError::Storage(e.to_string()))?;
-        let rows = stmt
-            .query_map([], |row| row.get::<_, String>(0))
-            .map_err(|e| IrError::Storage(e.to_string()))?;
-
-        let mut rules = Vec::new();
-        for row in rows {
-            let json = row.map_err(|e| IrError::Storage(e.to_string()))?;
-            let rule: AppRule =
-                serde_json::from_str(&json).map_err(|e| IrError::Serialization(e.to_string()))?;
-            rules.push(rule);
-        }
-        Ok(rules)
+        self.with_read_conn(|conn| Self::read_app_rules_with_conn(conn))
     }
 
     pub fn delete_app_rule(&self, rule_id: RuleId) -> Result<()> {
@@ -618,9 +846,41 @@ impl CoreFlowStore {
     // ---- Core Binaries ----
 
     pub fn upsert_core_binary(&self, binary: &CoreBinary) -> Result<()> {
-        let json = serde_json::to_string(binary).map_err(|e| IrError::Serialization(e.to_string()))?;
-        let conn = self.conn.lock();
-        conn.execute(
+        let json =
+            serde_json::to_string(binary).map_err(|e| IrError::Serialization(e.to_string()))?;
+        let kind_str = binary.kind.binary_name();
+        let id_str = binary.id.to_string();
+        let mut conn = self.conn.lock();
+        let tx = conn
+            .transaction()
+            .map_err(|e| IrError::Storage(format!("开启内核资产事务失败: {e}")))?;
+
+        if binary.is_active {
+            let siblings: Vec<(String, String)> = {
+                let mut stmt = tx
+                    .prepare("SELECT id, binary_json FROM core_binaries WHERE kind = ?1 AND id != ?2 AND is_active != 0")
+                    .map_err(|e| IrError::Storage(e.to_string()))?;
+                let rows = stmt
+                    .query_map(params![kind_str, &id_str], |r| Ok((r.get(0)?, r.get(1)?)))
+                    .map_err(|e| IrError::Storage(e.to_string()))?;
+                rows.collect::<std::result::Result<Vec<_>, _>>()
+                    .map_err(|e| IrError::Storage(e.to_string()))?
+            };
+            for (sib_id, sib_json) in siblings {
+                let mut sib: CoreBinary = serde_json::from_str(&sib_json)
+                    .map_err(|e| IrError::Serialization(e.to_string()))?;
+                sib.is_active = false;
+                let updated = serde_json::to_string(&sib)
+                    .map_err(|e| IrError::Serialization(e.to_string()))?;
+                tx.execute(
+                    "UPDATE core_binaries SET is_active = 0, binary_json = ?1 WHERE id = ?2",
+                    params![updated, sib_id],
+                )
+                .map_err(|e| IrError::Storage(e.to_string()))?;
+            }
+        }
+
+        tx.execute(
             "INSERT INTO core_binaries (id, kind, version, binary_json, is_active)
              VALUES (?1, ?2, ?3, ?4, ?5)
              ON CONFLICT(id) DO UPDATE SET
@@ -628,33 +888,37 @@ impl CoreFlowStore {
                 binary_json = excluded.binary_json,
                 is_active = excluded.is_active",
             params![
-                binary.id.to_string(),
-                binary.kind.binary_name(),
+                id_str,
+                kind_str,
                 binary.version,
                 json,
                 i32::from(binary.is_active),
             ],
         )
         .map_err(|e| IrError::Storage(e.to_string()))?;
+        tx.commit()
+            .map_err(|e| IrError::Storage(format!("提交内核资产事务失败: {e}")))?;
         Ok(())
     }
 
     pub fn list_core_binaries(&self) -> Result<Vec<CoreBinary>> {
-        let conn = self.conn.lock();
-        let mut stmt = conn
-            .prepare("SELECT binary_json FROM core_binaries ORDER BY kind ASC, version DESC")
-            .map_err(|e| IrError::Storage(e.to_string()))?;
-        let rows = stmt
-            .query_map([], |row| row.get::<_, String>(0))
-            .map_err(|e| IrError::Storage(e.to_string()))?;
-        let mut out = Vec::new();
-        for row in rows {
-            let json = row.map_err(|e| IrError::Storage(e.to_string()))?;
-            out.push(
-                serde_json::from_str(&json).map_err(|e| IrError::Serialization(e.to_string()))?,
-            );
-        }
-        Ok(out)
+        self.with_read_conn(|conn| {
+            let mut stmt = conn
+                .prepare("SELECT binary_json FROM core_binaries ORDER BY kind ASC, version DESC")
+                .map_err(|e| IrError::Storage(e.to_string()))?;
+            let rows = stmt
+                .query_map([], |row| row.get::<_, String>(0))
+                .map_err(|e| IrError::Storage(e.to_string()))?;
+            let mut out = Vec::new();
+            for row in rows {
+                let json = row.map_err(|e| IrError::Storage(e.to_string()))?;
+                out.push(
+                    serde_json::from_str(&json)
+                        .map_err(|e| IrError::Serialization(e.to_string()))?,
+                );
+            }
+            Ok(out)
+        })
     }
 
     pub fn delete_core_binary(&self, id: Uuid) -> Result<()> {
@@ -716,25 +980,25 @@ impl CoreFlowStore {
 
     fn read_subscriptions_with_conn(&self, conn: &Connection) -> Result<Vec<SubscriptionProfile>> {
         let mut stmt = conn
-            .prepare("SELECT sub_json FROM subscriptions ORDER BY rowid ASC")
+            .prepare(
+                "SELECT s.sub_json, kv.secret_blob
+                 FROM subscriptions s
+                 LEFT JOIN secret_kv kv ON kv.key = ('sub_url:' || s.id)
+                 ORDER BY s.rowid ASC",
+            )
             .map_err(|e| IrError::Storage(e.to_string()))?;
         let rows = stmt
-            .query_map([], |row| row.get::<_, String>(0))
+            .query_map([], |row| {
+                let json: String = row.get(0)?;
+                let secret_blob: Option<Vec<u8>> = row.get(1)?;
+                Ok((json, secret_blob))
+            })
             .map_err(|e| IrError::Storage(e.to_string()))?;
         let mut out = Vec::new();
         for row in rows {
-            let json = row.map_err(|e| IrError::Storage(e.to_string()))?;
+            let (json, secret_blob) = row.map_err(|e| IrError::Storage(e.to_string()))?;
             let mut sub: SubscriptionProfile =
                 serde_json::from_str(&json).map_err(|e| IrError::Serialization(e.to_string()))?;
-            let secret_key = format!("sub_url:{}", sub.id);
-            let secret_blob: Option<Vec<u8>> = conn
-                .query_row(
-                    "SELECT secret_blob FROM secret_kv WHERE key = ?1",
-                    params![secret_key],
-                    |row| row.get(0),
-                )
-                .optional()
-                .map_err(|e| IrError::Storage(e.to_string()))?;
             if let Some(blob) = secret_blob {
                 let aad = format!("sub:url:{}:v1", sub.id);
                 sub.url = self.vault.decrypt_json(&aad, &blob)?;
@@ -745,15 +1009,41 @@ impl CoreFlowStore {
     }
 
     pub fn list_subscriptions(&self) -> Result<Vec<SubscriptionProfile>> {
-        let conn = self.conn.lock();
-        self.read_subscriptions_with_conn(&conn)
+        self.with_read_conn(|conn| self.read_subscriptions_with_conn(conn))
     }
 
     pub fn delete_subscription(&self, sub_id: SubId) -> Result<()> {
+        let _ = self.delete_subscription_with_children(sub_id, false)?;
+        Ok(())
+    }
+
+    /// Atomically deletes a subscription profile; when `remove_children` is true, also cascades
+    /// deletion of its owned `proxy_groups`, `traffic_rules`, `rule_providers`, and non-chain `nodes`
+    /// (returning any chain-referenced `NodeId`s that were detached rather than deleted).
+    /// When `remove_children` is false, detaches child entities (`source_sub_id = None`) so no dangling
+    /// `SubId` references remain in SQLite.
+    pub fn delete_subscription_with_children(
+        &self,
+        sub_id: SubId,
+        remove_children: bool,
+    ) -> Result<Vec<NodeId>> {
+        let now = Utc::now().to_rfc3339();
         let mut conn = self.conn.lock();
         let tx = conn
             .transaction()
             .map_err(|e| IrError::Storage(format!("开启订阅删除事务失败: {e}")))?;
+
+        let sub_opt: Option<SubscriptionProfile> = tx
+            .query_row(
+                "SELECT sub_json FROM subscriptions WHERE id = ?1",
+                params![sub_id.to_string()],
+                |r| r.get::<_, String>(0),
+            )
+            .optional()
+            .map_err(|e| IrError::Storage(e.to_string()))?
+            .map(|j| serde_json::from_str(&j).map_err(|e| IrError::Serialization(e.to_string())))
+            .transpose()?;
+
         tx.execute(
             "DELETE FROM subscriptions WHERE id = ?1",
             params![sub_id.to_string()],
@@ -764,9 +1054,184 @@ impl CoreFlowStore {
             params![format!("sub_url:{sub_id}")],
         )
         .map_err(|e| IrError::Storage(e.to_string()))?;
+
+        let mut skipped_chain_nodes = Vec::new();
+        let mut deleted_nodes = HashSet::new();
+        let mut deleted_groups = HashSet::new();
+
+        // Nodes
+        {
+            let chains = Self::read_chains_with_conn(&tx)?;
+            let chain_hops: HashSet<NodeId> =
+                chains.iter().flat_map(|c| c.hops.iter().copied()).collect();
+            let sub_node_ids: HashSet<NodeId> = sub_opt
+                .as_ref()
+                .map(|s| s.node_ids.iter().copied().collect())
+                .unwrap_or_default();
+
+            let node_rows: Vec<(String, String)> = {
+                let mut stmt = tx
+                    .prepare("SELECT id, public_json FROM nodes")
+                    .map_err(|e| IrError::Storage(e.to_string()))?;
+                let mapped = stmt
+                    .query_map([], |r| Ok((r.get(0)?, r.get(1)?)))
+                    .map_err(|e| IrError::Storage(e.to_string()))?;
+                mapped
+                    .collect::<std::result::Result<Vec<_>, _>>()
+                    .map_err(|e| IrError::Storage(e.to_string()))?
+            };
+
+            let mut del_node = tx
+                .prepare_cached("DELETE FROM nodes WHERE id = ?1")
+                .map_err(|e| IrError::Storage(e.to_string()))?;
+            let mut del_hist = tx
+                .prepare_cached("DELETE FROM latency_history WHERE node_id = ?1")
+                .map_err(|e| IrError::Storage(e.to_string()))?;
+            let mut upd_node = tx
+                .prepare_cached("UPDATE nodes SET public_json = ?1, updated_at = ?2 WHERE id = ?3")
+                .map_err(|e| IrError::Storage(e.to_string()))?;
+
+            for (id_str, pub_json) in node_rows {
+                let mut node: StandaloneNode = serde_json::from_str(&pub_json)
+                    .map_err(|e| IrError::Serialization(e.to_string()))?;
+                if node.source_sub_id == Some(sub_id) || sub_node_ids.contains(&node.id) {
+                    if remove_children && !chain_hops.contains(&node.id) {
+                        del_node
+                            .execute(params![&id_str])
+                            .map_err(|e| IrError::Storage(e.to_string()))?;
+                        del_hist
+                            .execute(params![&id_str])
+                            .map_err(|e| IrError::Storage(e.to_string()))?;
+                        deleted_nodes.insert(node.id);
+                    } else {
+                        if remove_children {
+                            skipped_chain_nodes.push(node.id);
+                        }
+                        if node.source_sub_id == Some(sub_id) {
+                            node.source_sub_id = None;
+                            let new_json = serde_json::to_string(&node)
+                                .map_err(|e| IrError::Serialization(e.to_string()))?;
+                            upd_node
+                                .execute(params![new_json, &now, &id_str])
+                                .map_err(|e| IrError::Storage(e.to_string()))?;
+                        }
+                    }
+                }
+            }
+        }
+
+        // Proxy Groups
+        {
+            let sub_group_ids: HashSet<GroupId> = sub_opt
+                .as_ref()
+                .map(|s| s.group_ids.iter().copied().collect())
+                .unwrap_or_default();
+            let groups = Self::read_proxy_groups_with_conn(&tx)?;
+            let mut del_grp = tx
+                .prepare_cached("DELETE FROM proxy_groups WHERE id = ?1")
+                .map_err(|e| IrError::Storage(e.to_string()))?;
+            let mut upd_grp = tx
+                .prepare_cached(
+                    "UPDATE proxy_groups SET group_json = ?1, updated_at = ?2 WHERE id = ?3",
+                )
+                .map_err(|e| IrError::Storage(e.to_string()))?;
+            for mut g in groups {
+                if g.source_sub_id == Some(sub_id) || sub_group_ids.contains(&g.id) {
+                    if remove_children {
+                        del_grp
+                            .execute(params![g.id.to_string()])
+                            .map_err(|e| IrError::Storage(e.to_string()))?;
+                        deleted_groups.insert(g.id);
+                    } else if g.source_sub_id == Some(sub_id) {
+                        g.source_sub_id = None;
+                        let new_json = serde_json::to_string(&g)
+                            .map_err(|e| IrError::Serialization(e.to_string()))?;
+                        upd_grp
+                            .execute(params![new_json, &now, g.id.to_string()])
+                            .map_err(|e| IrError::Storage(e.to_string()))?;
+                    }
+                }
+            }
+        }
+
+        // Traffic Rules
+        {
+            let sub_rule_ids: HashSet<Uuid> = sub_opt
+                .as_ref()
+                .map(|s| s.rule_ids.iter().copied().collect())
+                .unwrap_or_default();
+            let rules = Self::read_traffic_rules_with_conn(&tx)?;
+            let mut del_tr = tx
+                .prepare_cached("DELETE FROM traffic_rules WHERE id = ?1")
+                .map_err(|e| IrError::Storage(e.to_string()))?;
+            let mut upd_tr = tx
+                .prepare_cached(
+                    "UPDATE traffic_rules SET rule_json = ?1, updated_at = ?2 WHERE id = ?3",
+                )
+                .map_err(|e| IrError::Storage(e.to_string()))?;
+            for mut r in rules {
+                if r.source_sub_id == Some(sub_id) || sub_rule_ids.contains(&r.id) {
+                    if remove_children {
+                        del_tr
+                            .execute(params![r.id.to_string()])
+                            .map_err(|e| IrError::Storage(e.to_string()))?;
+                    } else if r.source_sub_id == Some(sub_id) {
+                        r.source_sub_id = None;
+                        let new_json = serde_json::to_string(&r)
+                            .map_err(|e| IrError::Serialization(e.to_string()))?;
+                        upd_tr
+                            .execute(params![new_json, &now, r.id.to_string()])
+                            .map_err(|e| IrError::Storage(e.to_string()))?;
+                    }
+                }
+            }
+        }
+
+        // Rule Providers
+        {
+            let sub_prov_names: HashSet<&str> = sub_opt
+                .as_ref()
+                .map(|s| s.provider_names.iter().map(String::as_str).collect())
+                .unwrap_or_default();
+            let providers = Self::read_rule_providers_with_conn(&tx)?;
+            let mut del_rp = tx
+                .prepare_cached("DELETE FROM rule_providers WHERE name = ?1")
+                .map_err(|e| IrError::Storage(e.to_string()))?;
+            let mut upd_rp = tx
+                .prepare_cached(
+                    "UPDATE rule_providers SET provider_json = ?1, updated_at = ?2 WHERE name = ?3",
+                )
+                .map_err(|e| IrError::Storage(e.to_string()))?;
+            for mut p in providers {
+                if p.source_sub_id == Some(sub_id) || sub_prov_names.contains(p.name.as_str()) {
+                    if remove_children {
+                        del_rp
+                            .execute(params![&p.name])
+                            .map_err(|e| IrError::Storage(e.to_string()))?;
+                    } else if p.source_sub_id == Some(sub_id) {
+                        p.source_sub_id = None;
+                        let new_json = serde_json::to_string(&p)
+                            .map_err(|e| IrError::Serialization(e.to_string()))?;
+                        upd_rp
+                            .execute(params![new_json, &now, &p.name])
+                            .map_err(|e| IrError::Storage(e.to_string()))?;
+                    }
+                }
+            }
+        }
+
+        if remove_children {
+            self.cascade_cleanup_deleted_targets_in_tx(
+                &tx,
+                &deleted_nodes,
+                &deleted_groups,
+                &HashSet::new(),
+            )?;
+        }
+
         tx.commit()
             .map_err(|e| IrError::Storage(format!("提交订阅删除事务失败: {e}")))?;
-        Ok(())
+        Ok(skipped_chain_nodes)
     }
 
     // ---- Proxy Groups ----
@@ -820,18 +1285,11 @@ impl CoreFlowStore {
     }
 
     pub fn list_proxy_groups(&self) -> Result<Vec<ProxyGroup>> {
-        let conn = self.conn.lock();
-        Self::read_proxy_groups_with_conn(&conn)
+        self.with_read_conn(|conn| Self::read_proxy_groups_with_conn(conn))
     }
 
     pub fn delete_proxy_group(&self, group_id: GroupId) -> Result<()> {
-        let conn = self.conn.lock();
-        conn.execute(
-            "DELETE FROM proxy_groups WHERE id = ?1",
-            params![group_id.to_string()],
-        )
-        .map_err(|e| IrError::Storage(e.to_string()))?;
-        Ok(())
+        self.delete_proxy_groups_batch(&[group_id])
     }
 
     pub fn upsert_proxy_groups_batch(&self, groups: &[ProxyGroup]) -> Result<()> {
@@ -849,8 +1307,7 @@ impl CoreFlowStore {
         let tx = conn
             .transaction()
             .map_err(|e| IrError::Storage(format!("开启策略组批量事务失败: {e}")))?;
-        let incoming_ids: std::collections::HashSet<GroupId> =
-            groups.iter().map(|g| g.id).collect();
+        let incoming_ids: HashSet<GroupId> = groups.iter().map(|g| g.id).collect();
         let mut merged = Self::read_proxy_groups_with_conn(&tx)?;
         merged.retain(|g| !incoming_ids.contains(&g.id));
         merged.extend(groups.iter().cloned());
@@ -884,21 +1341,46 @@ impl CoreFlowStore {
         let tx = conn
             .transaction()
             .map_err(|e| IrError::Storage(format!("开启策略组批量删除事务失败: {e}")))?;
+        let mut deleted_groups = HashSet::with_capacity(group_ids.len());
         {
             let mut stmt = tx
                 .prepare_cached("DELETE FROM proxy_groups WHERE id = ?1")
                 .map_err(|e| IrError::Storage(e.to_string()))?;
-            for gid in group_ids {
+            for &gid in group_ids {
                 stmt.execute(params![gid.to_string()])
                     .map_err(|e| IrError::Storage(e.to_string()))?;
+                deleted_groups.insert(gid);
             }
         }
+        self.cascade_cleanup_deleted_targets_in_tx(
+            &tx,
+            &HashSet::new(),
+            &deleted_groups,
+            &HashSet::new(),
+        )?;
         tx.commit()
             .map_err(|e| IrError::Storage(format!("提交策略组批量删除事务失败: {e}")))?;
         Ok(())
     }
 
     // ---- Traffic & Geo Rules ----
+
+    fn read_traffic_rules_with_conn(conn: &Connection) -> Result<Vec<TrafficRule>> {
+        let mut stmt = conn
+            .prepare("SELECT rule_json FROM traffic_rules ORDER BY priority ASC, rowid ASC")
+            .map_err(|e| IrError::Storage(e.to_string()))?;
+        let rows = stmt
+            .query_map([], |row| row.get::<_, String>(0))
+            .map_err(|e| IrError::Storage(e.to_string()))?;
+        let mut out = Vec::new();
+        for row in rows {
+            let json = row.map_err(|e| IrError::Storage(e.to_string()))?;
+            out.push(
+                serde_json::from_str(&json).map_err(|e| IrError::Serialization(e.to_string()))?,
+            );
+        }
+        Ok(out)
+    }
 
     pub fn upsert_traffic_rule(&self, rule: &TrafficRule) -> Result<()> {
         let json =
@@ -925,21 +1407,7 @@ impl CoreFlowStore {
     }
 
     pub fn list_traffic_rules(&self) -> Result<Vec<TrafficRule>> {
-        let conn = self.conn.lock();
-        let mut stmt = conn
-            .prepare("SELECT rule_json FROM traffic_rules ORDER BY priority ASC, rowid ASC")
-            .map_err(|e| IrError::Storage(e.to_string()))?;
-        let rows = stmt
-            .query_map([], |row| row.get::<_, String>(0))
-            .map_err(|e| IrError::Storage(e.to_string()))?;
-        let mut out = Vec::new();
-        for row in rows {
-            let json = row.map_err(|e| IrError::Storage(e.to_string()))?;
-            out.push(
-                serde_json::from_str(&json).map_err(|e| IrError::Serialization(e.to_string()))?,
-            );
-        }
-        Ok(out)
+        self.with_read_conn(|conn| Self::read_traffic_rules_with_conn(conn))
     }
 
     pub fn delete_traffic_rule(&self, rule_id: TrafficRuleId) -> Result<()> {
@@ -1019,6 +1487,23 @@ impl CoreFlowStore {
 
     // ---- Rule Providers ----
 
+    fn read_rule_providers_with_conn(conn: &Connection) -> Result<Vec<RuleProvider>> {
+        let mut stmt = conn
+            .prepare("SELECT provider_json FROM rule_providers ORDER BY rowid ASC")
+            .map_err(|e| IrError::Storage(e.to_string()))?;
+        let rows = stmt
+            .query_map([], |row| row.get::<_, String>(0))
+            .map_err(|e| IrError::Storage(e.to_string()))?;
+        let mut out = Vec::new();
+        for row in rows {
+            let json = row.map_err(|e| IrError::Storage(e.to_string()))?;
+            out.push(
+                serde_json::from_str(&json).map_err(|e| IrError::Serialization(e.to_string()))?,
+            );
+        }
+        Ok(out)
+    }
+
     pub fn upsert_rule_provider(&self, provider: &RuleProvider) -> Result<()> {
         let json =
             serde_json::to_string(provider).map_err(|e| IrError::Serialization(e.to_string()))?;
@@ -1042,21 +1527,7 @@ impl CoreFlowStore {
     }
 
     pub fn list_rule_providers(&self) -> Result<Vec<RuleProvider>> {
-        let conn = self.conn.lock();
-        let mut stmt = conn
-            .prepare("SELECT provider_json FROM rule_providers ORDER BY rowid ASC")
-            .map_err(|e| IrError::Storage(e.to_string()))?;
-        let rows = stmt
-            .query_map([], |row| row.get::<_, String>(0))
-            .map_err(|e| IrError::Storage(e.to_string()))?;
-        let mut out = Vec::new();
-        for row in rows {
-            let json = row.map_err(|e| IrError::Storage(e.to_string()))?;
-            out.push(
-                serde_json::from_str(&json).map_err(|e| IrError::Serialization(e.to_string()))?,
-            );
-        }
-        Ok(out)
+        self.with_read_conn(|conn| Self::read_rule_providers_with_conn(conn))
     }
 
     pub fn delete_rule_provider(&self, name: &str) -> Result<()> {
@@ -1131,6 +1602,23 @@ impl CoreFlowStore {
 
     // ---- On-Demand Rules ----
 
+    fn read_on_demand_rules_with_conn(conn: &Connection) -> Result<Vec<OnDemandRule>> {
+        let mut stmt = conn
+            .prepare("SELECT rule_json FROM on_demand_rules ORDER BY rowid ASC")
+            .map_err(|e| IrError::Storage(e.to_string()))?;
+        let rows = stmt
+            .query_map([], |row| row.get::<_, String>(0))
+            .map_err(|e| IrError::Storage(e.to_string()))?;
+        let mut out = Vec::new();
+        for row in rows {
+            let json = row.map_err(|e| IrError::Storage(e.to_string()))?;
+            out.push(
+                serde_json::from_str(&json).map_err(|e| IrError::Serialization(e.to_string()))?,
+            );
+        }
+        Ok(out)
+    }
+
     pub fn upsert_on_demand_rule(&self, rule: &OnDemandRule) -> Result<()> {
         let json =
             serde_json::to_string(rule).map_err(|e| IrError::Serialization(e.to_string()))?;
@@ -1156,21 +1644,7 @@ impl CoreFlowStore {
     }
 
     pub fn list_on_demand_rules(&self) -> Result<Vec<OnDemandRule>> {
-        let conn = self.conn.lock();
-        let mut stmt = conn
-            .prepare("SELECT rule_json FROM on_demand_rules ORDER BY rowid ASC")
-            .map_err(|e| IrError::Storage(e.to_string()))?;
-        let rows = stmt
-            .query_map([], |row| row.get::<_, String>(0))
-            .map_err(|e| IrError::Storage(e.to_string()))?;
-        let mut out = Vec::new();
-        for row in rows {
-            let json = row.map_err(|e| IrError::Storage(e.to_string()))?;
-            out.push(
-                serde_json::from_str(&json).map_err(|e| IrError::Serialization(e.to_string()))?,
-            );
-        }
-        Ok(out)
+        self.with_read_conn(|conn| Self::read_on_demand_rules_with_conn(conn))
     }
 
     pub fn delete_on_demand_rule(&self, rule_id: Uuid) -> Result<()> {
@@ -1193,11 +1667,10 @@ impl CoreFlowStore {
     ) -> Result<()> {
         let mut scrubbed = cfg.clone();
         let webdav_pw = std::mem::take(&mut scrubbed.webdav.password);
-        let webdav_url_has_creds = scrubbed.webdav.url.contains('@');
-        let webdav_url_secret = if webdav_url_has_creds {
-            Some(std::mem::take(&mut scrubbed.webdav.url))
-        } else {
+        let webdav_url_secret = if scrubbed.webdav.url.is_empty() {
             None
+        } else {
+            Some(std::mem::take(&mut scrubbed.webdav.url))
         };
         let json =
             serde_json::to_string(&scrubbed).map_err(|e| IrError::Serialization(e.to_string()))?;
@@ -1305,8 +1778,7 @@ impl CoreFlowStore {
     }
 
     pub fn load_runtime_config(&self) -> Result<RuntimeConfig> {
-        let conn = self.conn.lock();
-        self.read_runtime_config_with_conn(&conn)
+        self.with_read_conn(|conn| self.read_runtime_config_with_conn(conn))
     }
 
     pub fn record_latency(
@@ -1331,108 +1803,38 @@ impl CoreFlowStore {
             ],
         )
         .map_err(|e| IrError::Storage(e.to_string()))?;
-        tx.execute(
-            "DELETE FROM latency_history WHERE id NOT IN (
-                SELECT id FROM latency_history ORDER BY id DESC LIMIT ?1
-             )",
-            params![MAX_LATENCY_HISTORY_ROWS],
-        )
-        .map_err(|e| IrError::Storage(e.to_string()))?;
+        Self::prune_latency_history_in_tx(&tx)?;
         tx.commit().map_err(|e| IrError::Storage(e.to_string()))?;
         Ok(())
     }
 
     pub fn load_bundle(&self) -> Result<UnifiedIrBundle> {
-        let mut conn = self.conn.lock();
-        let tx = conn
-            .transaction()
-            .map_err(|e| IrError::Storage(format!("开启快照读取事务失败: {e}")))?;
+        self.with_read_conn(|conn| {
+            let tx = conn
+                .transaction()
+                .map_err(|e| IrError::Storage(format!("开启快照读取事务失败: {e}")))?;
 
-        let nodes = self.read_nodes_with_conn(&tx)?;
-        let chains = Self::read_chains_with_conn(&tx)?;
+            let nodes = self.read_nodes_with_conn(&tx)?;
+            let chains = Self::read_chains_with_conn(&tx)?;
+            let app_rules = Self::read_app_rules_with_conn(&tx)?;
+            let runtime = self.read_runtime_config_with_conn(&tx)?;
+            let subscriptions = self.read_subscriptions_with_conn(&tx)?;
+            let proxy_groups = Self::read_proxy_groups_with_conn(&tx)?;
+            let traffic_rules = Self::read_traffic_rules_with_conn(&tx)?;
+            let rule_providers = Self::read_rule_providers_with_conn(&tx)?;
+            let on_demand_rules = Self::read_on_demand_rules_with_conn(&tx)?;
 
-        let app_rules = {
-            let mut stmt = tx
-                .prepare("SELECT rule_json FROM app_rules ORDER BY priority ASC, created_at ASC")
-                .map_err(|e| IrError::Storage(e.to_string()))?;
-            let rows = stmt
-                .query_map([], |row| row.get::<_, String>(0))
-                .map_err(|e| IrError::Storage(e.to_string()))?;
-            let mut out = Vec::new();
-            for row in rows {
-                let json = row.map_err(|e| IrError::Storage(e.to_string()))?;
-                out.push(
-                    serde_json::from_str(&json).map_err(|e| IrError::Serialization(e.to_string()))?,
-                );
-            }
-            out
-        };
-
-        let runtime = self.read_runtime_config_with_conn(&tx)?;
-        let subscriptions = self.read_subscriptions_with_conn(&tx)?;
-        let proxy_groups = Self::read_proxy_groups_with_conn(&tx)?;
-
-        let traffic_rules = {
-            let mut stmt = tx
-                .prepare("SELECT rule_json FROM traffic_rules ORDER BY priority ASC, rowid ASC")
-                .map_err(|e| IrError::Storage(e.to_string()))?;
-            let rows = stmt
-                .query_map([], |row| row.get::<_, String>(0))
-                .map_err(|e| IrError::Storage(e.to_string()))?;
-            let mut out = Vec::new();
-            for row in rows {
-                let json = row.map_err(|e| IrError::Storage(e.to_string()))?;
-                out.push(
-                    serde_json::from_str(&json).map_err(|e| IrError::Serialization(e.to_string()))?,
-                );
-            }
-            out
-        };
-
-        let rule_providers = {
-            let mut stmt = tx
-                .prepare("SELECT provider_json FROM rule_providers ORDER BY rowid ASC")
-                .map_err(|e| IrError::Storage(e.to_string()))?;
-            let rows = stmt
-                .query_map([], |row| row.get::<_, String>(0))
-                .map_err(|e| IrError::Storage(e.to_string()))?;
-            let mut out = Vec::new();
-            for row in rows {
-                let json = row.map_err(|e| IrError::Storage(e.to_string()))?;
-                out.push(
-                    serde_json::from_str(&json).map_err(|e| IrError::Serialization(e.to_string()))?,
-                );
-            }
-            out
-        };
-
-        let on_demand_rules = {
-            let mut stmt = tx
-                .prepare("SELECT rule_json FROM on_demand_rules ORDER BY rowid ASC")
-                .map_err(|e| IrError::Storage(e.to_string()))?;
-            let rows = stmt
-                .query_map([], |row| row.get::<_, String>(0))
-                .map_err(|e| IrError::Storage(e.to_string()))?;
-            let mut out = Vec::new();
-            for row in rows {
-                let json = row.map_err(|e| IrError::Storage(e.to_string()))?;
-                out.push(
-                    serde_json::from_str(&json).map_err(|e| IrError::Serialization(e.to_string()))?,
-                );
-            }
-            out
-        };
-
-        Ok(UnifiedIrBundle {
-            nodes,
-            chains,
-            app_rules,
-            runtime,
-            subscriptions,
-            proxy_groups,
-            traffic_rules,
-            rule_providers,
-            on_demand_rules,
+            Ok(UnifiedIrBundle {
+                nodes,
+                chains,
+                app_rules,
+                runtime,
+                subscriptions,
+                proxy_groups,
+                traffic_rules,
+                rule_providers,
+                on_demand_rules,
+            })
         })
     }
 
@@ -1605,6 +2007,9 @@ impl CoreFlowStore {
                         updated_at = excluded.updated_at",
                 )
                 .map_err(|e| IrError::Storage(e.to_string()))?;
+            let mut kv_del_stmt = tx
+                .prepare_cached("DELETE FROM secret_kv WHERE key = ?1")
+                .map_err(|e| IrError::Storage(e.to_string()))?;
             for (sub, json, url_blob) in prepared_subs {
                 sub_stmt
                     .execute(params![
@@ -1620,6 +2025,10 @@ impl CoreFlowStore {
                     kv_stmt
                         .execute(params![secret_key, blob, &now])
                         .map_err(|e| IrError::Storage(format!("写入订阅加密地址失败: {e}")))?;
+                } else {
+                    kv_del_stmt
+                        .execute(params![secret_key])
+                        .map_err(|e| IrError::Storage(e.to_string()))?;
                 }
             }
         }
@@ -1712,20 +2121,31 @@ impl CoreFlowStore {
 
     pub fn import_bundle(&self, bundle: &UnifiedIrBundle) -> Result<()> {
         ProxyGroup::validate_dag(&bundle.proxy_groups)?;
+        let bundle_node_map: HashMap<NodeId, &StandaloneNode> =
+            bundle.nodes.iter().map(|n| (n.id, n)).collect();
+        let missing_hop_ids: HashSet<NodeId> = bundle
+            .chains
+            .iter()
+            .flat_map(|c| c.hops.iter().copied())
+            .filter(|id| !bundle_node_map.contains_key(id))
+            .collect();
+
         let mut conn = self.conn.lock();
         let tx = conn
             .transaction()
             .map_err(|e| IrError::Storage(format!("开启导入事务失败: {e}")))?;
 
-        let mut nodes_map: HashMap<NodeId, StandaloneNode> = self
-            .read_nodes_with_conn(&tx)?
-            .into_iter()
-            .map(|n| (n.id, n))
-            .collect();
-        for n in &bundle.nodes {
-            nodes_map.insert(n.id, n.clone());
-        }
-        ProxyChain::validate_all(&bundle.chains, &nodes_map)?;
+        let mut merged_groups = Self::read_proxy_groups_with_conn(&tx)?;
+        let incoming_gids: HashSet<GroupId> = bundle.proxy_groups.iter().map(|g| g.id).collect();
+        merged_groups.retain(|g| !incoming_gids.contains(&g.id));
+        merged_groups.extend(bundle.proxy_groups.iter().cloned());
+        ProxyGroup::validate_dag(&merged_groups)?;
+
+        let db_hop_nodes = Self::read_public_nodes_by_ids_with_conn(&tx, &missing_hop_ids)?;
+        let mut combined_refs: HashMap<NodeId, &StandaloneNode> =
+            db_hop_nodes.iter().map(|(&k, v)| (k, v)).collect();
+        combined_refs.extend(bundle_node_map);
+        ProxyChain::validate_all_ref(&bundle.chains, &combined_refs)?;
 
         self.write_bundle_in_tx(&tx, bundle)?;
         tx.commit()
@@ -1736,9 +2156,9 @@ impl CoreFlowStore {
     /// Atomically replaces all stored IR entities with `bundle` (for `.cfbak` or WebDAV full restore)
     /// inside a single SQLite transaction so any failure rolls back completely without data loss.
     pub fn restore_bundle(&self, bundle: &UnifiedIrBundle) -> Result<()> {
-        let nodes_map: HashMap<NodeId, StandaloneNode> =
-            bundle.nodes.iter().map(|n| (n.id, n.clone())).collect();
-        ProxyChain::validate_all(&bundle.chains, &nodes_map)?;
+        let nodes_ref_map: HashMap<NodeId, &StandaloneNode> =
+            bundle.nodes.iter().map(|n| (n.id, n)).collect();
+        ProxyChain::validate_all_ref(&bundle.chains, &nodes_ref_map)?;
         ProxyGroup::validate_dag(&bundle.proxy_groups)?;
 
         let mut conn = self.conn.lock();
@@ -1783,15 +2203,81 @@ pub fn mask_host(host: &str) -> String {
     "***".to_string()
 }
 
-/// Redacts IPs (IPv4 & IPv6), UUIDs, URI userinfo, Bearer tokens, JSON/quoted key-value secrets,
-/// and key parameters from diagnostic logs before display or export.
+fn is_preserved_ipv6(ip: &Ipv6Addr) -> bool {
+    if ip.is_loopback() || ip.is_unspecified() {
+        return true;
+    }
+    let segs = ip.segments();
+    // Preserve link-local `fe80::/10` and Fake-IP `fc00::/18`
+    let is_link_local = (segs[0] & 0xffc0) == 0xfe80;
+    let is_fake_ip_v6 = segs[0] == 0xfc00 && (segs[1] & 0xc000) == 0;
+    is_link_local || is_fake_ip_v6
+}
+
+/// Scans `input` for valid IPv6 literals (including leading `::`, trailing `::`, IPv4-mapped `::ffff:x.x.x.x`,
+/// and multi-segment compressed addresses like `2001:db8::1:2`) without regex word-boundary truncation.
+fn redact_ipv6_tokens(input: &str) -> String {
+    let bytes = input.as_bytes();
+    let mut out = String::with_capacity(input.len());
+    let mut i = 0usize;
+
+    let is_v6_char = |b: u8| b.is_ascii_hexdigit() || b == b':' || b == b'.';
+
+    while i < bytes.len() {
+        if !is_v6_char(bytes[i]) {
+            let ch = input[i..].chars().next().unwrap();
+            out.push(ch);
+            i += ch.len_utf8();
+            continue;
+        }
+        let start = i;
+        let mut colon_count = 0usize;
+        while i < bytes.len() && is_v6_char(bytes[i]) {
+            if bytes[i] == b':' {
+                colon_count += 1;
+            }
+            i += 1;
+        }
+        let candidate = &input[start..i];
+        if colon_count < 2 {
+            out.push_str(candidate);
+            continue;
+        }
+        if let Ok(ip) = candidate.parse::<Ipv6Addr>() {
+            if is_preserved_ipv6(&ip) {
+                out.push_str(candidate);
+            } else {
+                out.push_str("[REDACTED_IP]");
+            }
+            continue;
+        }
+        // Handle unbracketed `ipv6:port` where stripping the final `:port` yields a valid IPv6 literal
+        if let Some((ip_part, port_part)) = candidate.rsplit_once(':')
+            && !port_part.is_empty()
+            && port_part.parse::<u16>().is_ok()
+            && let Ok(ip) = ip_part.parse::<Ipv6Addr>()
+        {
+            if is_preserved_ipv6(&ip) {
+                out.push_str(candidate);
+            } else {
+                out.push_str("[REDACTED_IP]:");
+                out.push_str(port_part);
+            }
+            continue;
+        }
+        out.push_str(candidate);
+    }
+    out
+}
+
+/// Redacts IPs (IPv4 & IPv6), UUIDs, URI userinfo, Bearer tokens, Rust `Debug` `Some("...")` secrets,
+/// JSON/quoted key-value secrets, and key parameters from diagnostic logs before display or export.
 pub fn sanitize_log_line(line: &str) -> String {
     static RE_UUID: OnceLock<Regex> = OnceLock::new();
     static RE_URI_CREDS: OnceLock<Regex> = OnceLock::new();
     static RE_BEARER: OnceLock<Regex> = OnceLock::new();
     static RE_SECRET: OnceLock<Regex> = OnceLock::new();
     static RE_IPV4: OnceLock<Regex> = OnceLock::new();
-    static RE_IPV6: OnceLock<Regex> = OnceLock::new();
 
     let re_uuid = RE_UUID.get_or_init(|| {
         Regex::new(r"(?i)\b[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}\b")
@@ -1806,42 +2292,39 @@ pub fn sanitize_log_line(line: &str) -> String {
     });
     let re_secret = RE_SECRET.get_or_init(|| {
         Regex::new(
-            r#"(?i)(["']?(?:password|passwd|psk|pbk|private_key|public_key|secret|token|authorization|auth_str|api_key|cookie|short_id|sid)["']?\s*[:=]\s*)(?:["']([^"'\r\n]+)["']|([^\s,&"'\}\]]+))"#,
+            r#"(?i)(["']?(?:password|passwd|psk|pbk|private_key_passphrase|private_key|private-key|public_key|public-key|preshared_key|pre_shared_key|secret|dev_token|token|authorization|auth_str|auth-str|auth|api_key|cookie|short_id|short-id|sid|mtls_key_pem|mtls_private_key|ech_config|obfs_param|obfs-password|protocol_param)["']?\s*[:=]\s*)(?:Some\(\s*"(?:\\.|[^"\\])*"\s*\)|"(?:\\.|[^"\\\r\n])*"|'(?:\\.|[^'\\\r\n])*'|([^\s,&"'\}\]\)]+))"#,
         )
         .expect("valid secret regex")
     });
     let re_ipv4 = RE_IPV4.get_or_init(|| {
-        Regex::new(r"\b(?:(?:25[0-5]|2[0-4]\d|1\d\d|[1-9]?\d)\.){3}(?:25[0-5]|2[0-4]\d|1\d\d|[1-9]?\d)\b")
-            .expect("valid ipv4 regex")
-    });
-    let re_ipv6 = RE_IPV6.get_or_init(|| {
         Regex::new(
-            r"(?i)\b(?:[0-9a-f]{1,4}:){2,7}[0-9a-f]{1,4}\b|\b(?:[0-9a-f]{1,4}:){1,6}:[0-9a-f]{0,4}\b",
+            r"\b(?:(?:25[0-5]|2[0-4]\d|1\d\d|[1-9]?\d)\.){3}(?:25[0-5]|2[0-4]\d|1\d\d|[1-9]?\d)\b",
         )
-        .expect("valid ipv6 regex")
+        .expect("valid ipv4 regex")
     });
 
     let step1 = re_uuid.replace_all(line, "[REDACTED_UUID]");
     let step2 = re_uri_creds.replace_all(&step1, "${1}[REDACTED_SECRET]${3}");
     let step3 = re_bearer.replace_all(&step2, "${1} [REDACTED_SECRET]");
-    let step4 = re_secret.replace_all(&step3, "${1}[REDACTED_SECRET]");
-    let step5 = re_ipv4.replace_all(&step4, |caps: &regex::Captures<'_>| {
-        let ip = &caps[0];
-        if ip.starts_with("127.") || ip.starts_with("198.18.") || ip == "0.0.0.0" {
-            ip.to_string()
+    let step4 = re_secret.replace_all(&step3, |caps: &regex::Captures<'_>| {
+        if caps.get(2).is_some_and(|m| m.as_str() == "None") {
+            caps[0].to_string()
         } else {
-            "[REDACTED_IP]".to_string()
+            format!("{}[REDACTED_SECRET]", &caps[1])
         }
     });
-    let step6 = re_ipv6.replace_all(&step5, |caps: &regex::Captures<'_>| {
+    // Redact IPv6 before IPv4 so IPv4-mapped IPv6 (`::ffff:203.0.113.5`) is parsed & redacted intact.
+    let step5 = redact_ipv6_tokens(&step4);
+    let step6 = re_ipv4.replace_all(&step5, |caps: &regex::Captures<'_>| {
         let ip = &caps[0];
-        let lower = ip.to_ascii_lowercase();
-        if lower == "::1" || lower.starts_with("fc00:") || lower.starts_with("fe80:") {
+        if ip.starts_with("127.")
+            || ip.starts_with("198.18.")
+            || ip.starts_with("198.19.")
+            || ip == "0.0.0.0"
+        {
             ip.to_string()
-        } else if ip.parse::<std::net::Ipv6Addr>().is_ok() {
-            "[REDACTED_IP]".to_string()
         } else {
-            ip.to_string()
+            "[REDACTED_IP]".to_string()
         }
     });
     step6.into_owned()

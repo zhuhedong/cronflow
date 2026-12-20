@@ -1,13 +1,15 @@
+use std::collections::HashMap;
 use std::fs;
 use std::io::{Read, Write};
 use std::path::{Path, PathBuf};
 use std::process::Command;
-use std::time::Duration;
+use std::time::{Duration, SystemTime};
 
 use chrono::Utc;
 use coreflow_adapter::candidate_github_urls;
 use coreflow_ir::{AppUpdateStatus, CoreBinary, CoreKind};
 use flate2::read::{DeflateDecoder, GzDecoder};
+use parking_lot::Mutex;
 use sha2::{Digest, Sha256};
 use uuid::Uuid;
 
@@ -15,21 +17,20 @@ const MAX_BINARY_VERIFY_BYTES: u64 = 256 * 1024 * 1024;
 const MAX_DOWNLOAD_ARCHIVE_BYTES: u64 = 256 * 1024 * 1024;
 const MAX_DECOMPRESSED_BINARY_BYTES: u64 = 256 * 1024 * 1024;
 
-fn is_running_as_root() -> bool {
-    #[cfg(unix)]
-    {
-        unsafe { libc::geteuid() == 0 }
-    }
-    #[cfg(not(unix))]
-    {
-        false
-    }
-}
+use crate::platform::is_privileged_process;
 
-/// Validates that `path` is a regular file <= 256 MiB, and when `require_root` is true on Unix,
-/// verifies the canonical binary and every ancestor directory up to `/` are root-owned (`uid == 0`)
-/// and not group/world-writable (`mode & 0o022 == 0`).
-pub fn is_trusted_binary_path(path: &Path, require_root: bool) -> bool {
+/// Validates that `path` is a regular file <= 256 MiB, and when `require_privileged` is true:
+/// - **Unix**: verifies the canonical binary and every ancestor directory up to `/` are root-owned
+///   (`uid == 0`) and not group/world-writable (`mode & 0o022 == 0`).
+/// - **Windows**: requires the canonical binary to reside under `%ProgramData%\CoreFlow` or
+///   `%ProgramFiles%\CoreFlow` (never inside `%APPDATA%`, `%LOCALAPPDATA%`, `%USERPROFILE%`, or `%TEMP%`).
+pub fn is_trusted_binary_path(path: &Path, require_privileged: bool) -> bool {
+    if let Ok(smeta) = fs::symlink_metadata(path)
+        && smeta.file_type().is_symlink()
+        && require_privileged
+    {
+        return false;
+    }
     let Ok(canon) = fs::canonicalize(path) else {
         return false;
     };
@@ -41,7 +42,7 @@ pub fn is_trusted_binary_path(path: &Path, require_root: bool) -> bool {
     }
 
     #[cfg(unix)]
-    if require_root {
+    if require_privileged {
         use std::os::unix::fs::MetadataExt;
         if meta.uid() != 0 || (meta.mode() & 0o022) != 0 {
             return false;
@@ -57,10 +58,56 @@ pub fn is_trusted_binary_path(path: &Path, require_root: bool) -> bool {
             cur = dir.parent();
         }
     }
-    #[cfg(not(unix))]
-    let _ = require_root;
+
+    #[cfg(windows)]
+    if require_privileged {
+        let canon_lower = canon
+            .to_string_lossy()
+            .trim_start_matches(r"\\?\")
+            .to_ascii_lowercase();
+        for untrusted_var in ["APPDATA", "LOCALAPPDATA", "USERPROFILE", "TEMP", "TMP"] {
+            if let Ok(val) = std::env::var(untrusted_var) {
+                let prefix = val.trim_end_matches(['\\', '/']).to_ascii_lowercase();
+                if !prefix.is_empty() && canon_lower.starts_with(&prefix) {
+                    return false;
+                }
+            }
+        }
+        let mut trusted_roots = Vec::new();
+        if let Ok(pd) = std::env::var("ProgramData") {
+            trusted_roots.push(
+                PathBuf::from(pd)
+                    .join("CoreFlow")
+                    .to_string_lossy()
+                    .to_ascii_lowercase(),
+            );
+        } else {
+            trusted_roots.push(r"c:\programdata\coreflow".to_string());
+        }
+        for pf_var in ["ProgramFiles", "ProgramFiles(x86)"] {
+            if let Ok(pf) = std::env::var(pf_var) {
+                trusted_roots.push(
+                    PathBuf::from(pf)
+                        .join("CoreFlow")
+                        .to_string_lossy()
+                        .to_ascii_lowercase(),
+                );
+            }
+        }
+        if !trusted_roots.iter().any(|root| canon_lower.starts_with(root)) {
+            return false;
+        }
+    }
 
     true
+}
+
+#[derive(Clone)]
+struct CachedBinaryMeta {
+    len: u64,
+    modified: Option<SystemTime>,
+    sha256: String,
+    version: Option<String>,
 }
 
 /// Manages proxy core Sidecar binaries (`sing-box`, `mihomo`, `xray`), SHA-256 integrity checks,
@@ -68,18 +115,65 @@ pub fn is_trusted_binary_path(path: &Path, require_root: bool) -> bool {
 /// and mirror-accelerated GitHub Release downloads across macOS, Windows, and Linux.
 pub struct CoreBinaryManager {
     cores_dir: PathBuf,
+    meta_cache: Mutex<HashMap<PathBuf, CachedBinaryMeta>>,
 }
 
 impl CoreBinaryManager {
     pub fn new(base_dir: &Path) -> Self {
         let cores_dir = base_dir.join("cores");
-        let _ = fs::create_dir_all(&cores_dir);
-        Self { cores_dir }
+        if is_privileged_process() {
+            #[cfg(unix)]
+            {
+                let _ = crate::launchd::ensure_root_owned_dir(&cores_dir, 0o755);
+            }
+            #[cfg(windows)]
+            {
+                let _ = crate::platform::harden_windows_service_dirs(base_dir);
+            }
+        } else {
+            let _ = fs::create_dir_all(&cores_dir);
+        }
+        Self {
+            cores_dir,
+            meta_cache: Mutex::new(HashMap::new()),
+        }
     }
 
     #[allow(dead_code)]
     pub fn cores_dir(&self) -> &Path {
         &self.cores_dir
+    }
+
+    /// Returns the SHA-256 digest of `path`, reusing the cached digest when canonical path,
+    /// file size, and modification timestamp are unchanged (eliminates repeated 75 MiB reads
+    /// across `start_proxy` / `reload_proxy` / `CoreList`).
+    pub fn cached_sha256(&self, path: &Path) -> anyhow::Result<String> {
+        let canon = fs::canonicalize(path)?;
+        let meta = fs::metadata(&canon)?;
+        let len = meta.len();
+        let modified = meta.modified().ok();
+        if let Some(hit) = self.meta_cache.lock().get(&canon)
+            && hit.len == len
+            && hit.modified == modified
+        {
+            return Ok(hit.sha256.clone());
+        }
+        let sha256 = Self::compute_sha256(&canon)?;
+        let mut guard = self.meta_cache.lock();
+        let prev_ver = guard
+            .get(&canon)
+            .filter(|h| h.len == len && h.modified == modified)
+            .and_then(|h| h.version.clone());
+        guard.insert(
+            canon,
+            CachedBinaryMeta {
+                len,
+                modified,
+                sha256: sha256.clone(),
+                version: prev_ver,
+            },
+        );
+        Ok(sha256)
     }
 
     /// Computes SHA-256 hex digest of a regular file using bounded streaming reads (max 256 MiB).
@@ -129,10 +223,27 @@ impl CoreBinaryManager {
     }
 
     pub fn candidate_search_dirs(&self) -> Vec<PathBuf> {
-        let privileged = is_running_as_root();
+        let privileged = is_privileged_process();
         let mut search_dirs = vec![self.cores_dir.clone()];
 
-        // 1. Out-of-the-box bundled cores inside `CoreFlow.app/Contents/Resources/cores` or sibling `cores/`
+        #[cfg(target_os = "macos")]
+        search_dirs.push(PathBuf::from("/Library/Application Support/CoreFlow/cores"));
+        #[cfg(target_os = "linux")]
+        {
+            search_dirs.push(PathBuf::from("/var/lib/coreflow/cores"));
+            search_dirs.push(PathBuf::from("/opt/coreflow/cores"));
+        }
+        #[cfg(target_os = "windows")]
+        {
+            let prog_data =
+                std::env::var("ProgramData").unwrap_or_else(|_| r"C:\ProgramData".to_string());
+            search_dirs.push(PathBuf::from(prog_data).join("CoreFlow").join("cores"));
+            let prog_files =
+                std::env::var("ProgramFiles").unwrap_or_else(|_| r"C:\Program Files".to_string());
+            search_dirs.push(PathBuf::from(prog_files).join("CoreFlow").join("cores"));
+        }
+
+        // Bundled cores inside `CoreFlow.app/Contents/Resources/cores` or sibling `cores/`
         if let Ok(exe) = std::env::current_exe()
             && let Some(exe_dir) = exe.parent()
         {
@@ -141,32 +252,32 @@ impl CoreBinaryManager {
                 search_dirs.push(contents_dir.join("Resources").join("cores"));
             }
         }
+        #[cfg(target_os = "macos")]
         search_dirs.push(PathBuf::from(
             "/Applications/CoreFlow.app/Contents/Resources/cores",
         ));
-        search_dirs.push(PathBuf::from("/Library/Application Support/CoreFlow/cores"));
 
-        // Never search user-writable directories (`$HOME`, Apple Silicon `/opt/homebrew/bin`) when root!
+        // Never search user-writable directories (`$HOME`, `%APPDATA%`, `/opt/homebrew/bin`) when privileged!
         if !privileged {
             if let Some(data_dir) = dirs::data_dir() {
                 search_dirs.push(data_dir.join("CoreFlow/cores"));
                 search_dirs.push(data_dir.join("CoreFlow/service/cores"));
             }
+            #[cfg(target_os = "macos")]
             search_dirs.push(PathBuf::from("/opt/homebrew/bin"));
         }
-        search_dirs.push(PathBuf::from("/usr/local/bin"));
-        search_dirs.push(PathBuf::from("/usr/bin"));
-        #[cfg(target_os = "windows")]
+        #[cfg(unix)]
         {
-            search_dirs.push(PathBuf::from(r"C:\Program Files\CoreFlow\cores"));
+            search_dirs.push(PathBuf::from("/usr/local/bin"));
+            search_dirs.push(PathBuf::from("/usr/bin"));
         }
         search_dirs
     }
 
     /// Discovers installed core binaries in bundled app resources, CoreFlow's managed dir, and system PATH.
-    /// When running as root, strictly verifies root ownership and non-writable permissions BEFORE executing.
+    /// When running privileged, strictly verifies root/admin ownership and non-writable permissions BEFORE executing.
     pub fn discover_binaries(&self) -> Vec<CoreBinary> {
-        let require_root = is_running_as_root();
+        let require_privileged = is_privileged_process();
         let mut results = Vec::new();
         let search_dirs = self.candidate_search_dirs();
 
@@ -174,12 +285,10 @@ impl CoreBinaryManager {
             let bin_name = platform_binary_filename(kind);
             for dir in &search_dirs {
                 let candidate = dir.join(&bin_name);
-                if !is_trusted_binary_path(&candidate, require_root) {
+                if !is_trusted_binary_path(&candidate, require_privileged) {
                     continue;
                 }
-                let sha256 = Self::compute_sha256(&candidate).unwrap_or_default();
-                let version = probe_core_version(kind, &candidate)
-                    .unwrap_or_else(|| "unknown".to_string());
+                let (sha256, version) = self.cached_sha256_and_version(kind, &candidate);
                 results.push(CoreBinary {
                     id: Uuid::now_v7(),
                     kind,
@@ -196,13 +305,46 @@ impl CoreBinaryManager {
         results
     }
 
-    /// Resolves the executable path for the requested core kind.
-    /// When running as root, untrusted client `override_path` values are ignored.
+    fn cached_sha256_and_version(&self, kind: CoreKind, candidate: &Path) -> (String, String) {
+        let Ok(canon) = fs::canonicalize(candidate) else {
+            return (
+                Self::compute_sha256(candidate).unwrap_or_default(),
+                probe_core_version(kind, candidate).unwrap_or_else(|| "unknown".to_string()),
+            );
+        };
+        let Ok(meta) = fs::metadata(&canon) else {
+            return (String::new(), "unknown".to_string());
+        };
+        let len = meta.len();
+        let modified = meta.modified().ok();
+        if let Some(hit) = self.meta_cache.lock().get(&canon)
+            && hit.len == len
+            && hit.modified == modified
+            && let Some(ver) = &hit.version
+        {
+            return (hit.sha256.clone(), ver.clone());
+        }
+        let sha256 = Self::compute_sha256(&canon).unwrap_or_default();
+        let version = probe_core_version(kind, &canon).unwrap_or_else(|| "unknown".to_string());
+        self.meta_cache.lock().insert(
+            canon,
+            CachedBinaryMeta {
+                len,
+                modified,
+                sha256: sha256.clone(),
+                version: Some(version.clone()),
+            },
+        );
+        (sha256, version)
+    }
+
+    /// Resolves the executable path for the requested core kind without hashing or spawning
+    /// unrelated core binaries. When running as root, untrusted client `override_path` values are ignored.
     pub fn resolve_binary(&self, kind: CoreKind, override_path: Option<&str>) -> Option<PathBuf> {
-        let require_root = is_running_as_root();
+        let require_privileged = is_privileged_process();
         if let Some(p) = override_path {
-            if require_root {
-                tracing::warn!("运行于 root 提权模式，已忽略客户端传入的自定义内核路径");
+            if require_privileged {
+                tracing::warn!("运行于系统提权模式，已忽略客户端传入的自定义内核路径");
             } else {
                 let pb = PathBuf::from(p);
                 if is_trusted_binary_path(&pb, false) {
@@ -210,10 +352,14 @@ impl CoreBinaryManager {
                 }
             }
         }
-        self.discover_binaries()
-            .into_iter()
-            .find(|b| b.kind == kind)
-            .map(|b| PathBuf::from(b.binary_path))
+        let bin_name = platform_binary_filename(kind);
+        for dir in self.candidate_search_dirs() {
+            let candidate = dir.join(&bin_name);
+            if is_trusted_binary_path(&candidate, require_privileged) {
+                return Some(candidate);
+            }
+        }
+        None
     }
 
     /// Queries GitHub release metadata and downloads the matching core binary archive,
@@ -241,7 +387,10 @@ impl CoreBinaryManager {
             _ => format!("https://api.github.com/repos/{repo}/releases/latest"),
         };
 
-        let release = fetch_json_with_fallback(&api_url, clean_mirror, proxy_port).await?;
+        // Security invariant: release metadata (which supplies the authoritative SHA-256 digest)
+        // MUST come directly from `https://api.github.com` over TLS — NEVER via `clean_mirror`,
+        // otherwise a compromised mirror could serve both a poisoned binary and a matching digest.
+        let release = fetch_json_with_fallback(&api_url, None, proxy_port).await?;
         let tag = release["tag_name"]
             .as_str()
             .unwrap_or("latest")
@@ -273,16 +422,30 @@ impl CoreBinaryManager {
         let ext_suffix = archive_extension(asset_name)
             .ok_or_else(|| anyhow::anyhow!("不支持的归档格式: {asset_name}"))?;
 
-        // Resolve expected SHA-256 from GitHub release metadata (`digest`) or official checksum assets.
+        // Mandatory SHA-256 verification from official GitHub release `digest` or official checksum asset.
         let expected_archive_sha256 =
-            resolve_expected_asset_sha256(asset, assets, asset_name, proxy_port).await;
-        if clean_mirror.is_some() && expected_archive_sha256.is_none() {
-            anyhow::bail!(
-                "安全拒绝：使用第三方下载镜像时必须具备官方 SHA-256 校验值，但该 Release 未提供可用摘要"
-            );
-        }
+            resolve_expected_asset_sha256(asset, assets, asset_name, proxy_port)
+                .await
+                .ok_or_else(|| {
+                    anyhow::anyhow!(
+                        "安全拒绝：官方 GitHub Release 未提供可用的 SHA-256 校验摘要 ({asset_name})"
+                    )
+                })?;
 
-        fs::create_dir_all(&self.cores_dir)?;
+        if is_privileged_process() {
+            #[cfg(unix)]
+            crate::launchd::ensure_root_owned_dir(&self.cores_dir, 0o755)?;
+            #[cfg(windows)]
+            {
+                fs::create_dir_all(&self.cores_dir)?;
+                crate::platform::apply_windows_path_sddl(
+                    &self.cores_dir,
+                    crate::platform::windows_cores_dir_sddl(),
+                )?;
+            }
+        } else {
+            fs::create_dir_all(&self.cores_dir)?;
+        }
         let bytes =
             download_bytes_with_mirrors(raw_download_url, clean_mirror, proxy_port).await?;
         let actual_archive_sha = {
@@ -290,14 +453,12 @@ impl CoreBinaryManager {
             h.update(&bytes);
             hex::encode(h.finalize())
         };
-        if let Some(expected) = &expected_archive_sha256 {
-            if !expected.eq_ignore_ascii_case(&actual_archive_sha) {
-                anyhow::bail!(
-                    "官方发布包 SHA-256 校验失败！预期 {expected}，实际 {actual_archive_sha}"
-                );
-            }
-            tracing::info!("已通过官方 SHA-256 校验 ({asset_name}): {actual_archive_sha}");
+        if !expected_archive_sha256.eq_ignore_ascii_case(&actual_archive_sha) {
+            anyhow::bail!(
+                "官方发布包 SHA-256 校验失败！预期 {expected_archive_sha256}，实际 {actual_archive_sha}"
+            );
         }
+        tracing::info!("已通过官方 SHA-256 校验 ({asset_name}): {actual_archive_sha}");
 
         // Write archive using a UUID filename (never trust remote asset_name as a path component).
         let archive_path = self
@@ -324,14 +485,11 @@ impl CoreBinaryManager {
 
         #[cfg(unix)]
         {
-            use std::os::unix::fs::PermissionsExt;
-            fs::set_permissions(&tmp_bin, fs::Permissions::from_mode(0o755))?;
-            if is_running_as_root() {
-                use std::ffi::CString;
-                use std::os::unix::ffi::OsStrExt;
-                if let Ok(c_path) = CString::new(tmp_bin.as_os_str().as_bytes()) {
-                    let _ = unsafe { libc::lchown(c_path.as_ptr(), 0, 0) };
-                }
+            if is_privileged_process() {
+                crate::launchd::chown_root_and_chmod(&tmp_bin, 0o755)?;
+            } else {
+                use std::os::unix::fs::PermissionsExt;
+                fs::set_permissions(&tmp_bin, fs::Permissions::from_mode(0o755))?;
             }
         }
 
@@ -415,6 +573,7 @@ async fn resolve_expected_asset_sha256(
             || name == "checksums.txt"
             || name == "sha256sums.txt"
             || name == "sha256sums"
+            || ((name.contains("checksum") || name.contains("sha256")) && name.ends_with(".txt"))
     })?;
 
     let url = checksum_asset["browser_download_url"].as_str()?;
@@ -428,45 +587,100 @@ async fn resolve_expected_asset_sha256(
 }
 
 pub fn parse_sha256_from_checksum_text(text: &str, asset_name: &str) -> Option<String> {
-    let target_lower = asset_name.to_ascii_lowercase();
-    // Format A: Xray `.dgst` (`SHA2-256= <hex>` or `SHA256= <hex>`)
+    let target_lower = asset_name
+        .rsplit(['/', '\\'])
+        .next()
+        .unwrap_or(asset_name)
+        .to_ascii_lowercase();
+
+    // Pass 1: Explicit filename-paired formats:
+    // - GNU `sha256sum`: `<64hex>  <filename>` or `<64hex> *<filename>`
+    // - BSD `shasum` / `openssl`: `SHA256 (<filename>) = <64hex>`
+    let mut single_unnamed_hash: Option<String> = None;
+    let mut unnamed_hash_count = 0usize;
+    let mut saw_any_named_entry = false;
+
     for line in text.lines() {
         let trimmed = line.trim();
-        for prefix in ["SHA2-256=", "SHA256=", "SHA256:"] {
-            if let Some(rest) = trimmed.strip_prefix(prefix) {
-                let candidate = rest.trim();
-                if is_valid_sha256_hex(candidate) {
-                    return Some(candidate.to_ascii_lowercase());
+        if trimmed.is_empty() || trimmed.starts_with('#') {
+            continue;
+        }
+        let lower_line = trimmed.to_ascii_lowercase();
+        if let Some(rest) = lower_line.strip_prefix("sha256 (")
+            && let Some((fname_part, eq_part)) = rest.rsplit_once(") =")
+        {
+            let clean_fname = fname_part.trim().rsplit(['/', '\\']).next().unwrap_or("");
+            let cand = eq_part.trim();
+            if is_valid_sha256_hex(cand) {
+                saw_any_named_entry = true;
+                if clean_fname == target_lower {
+                    return Some(cand.to_string());
                 }
+            }
+            continue;
+        }
+
+        let mut parts = trimmed.split_whitespace();
+        if let Some(first) = parts.next()
+            && is_valid_sha256_hex(first)
+        {
+            if let Some(fname) = parts.next() {
+                saw_any_named_entry = true;
+                let clean_fname = fname
+                    .trim_start_matches('*')
+                    .rsplit(['/', '\\'])
+                    .next()
+                    .unwrap_or("")
+                    .to_ascii_lowercase();
+                if clean_fname == target_lower {
+                    return Some(first.to_ascii_lowercase());
+                }
+            } else {
+                unnamed_hash_count += 1;
+                single_unnamed_hash = Some(first.to_ascii_lowercase());
             }
         }
     }
-    // Format B: GNU `sha256sum` (`<64hex>  <filename>`)
-    let mut single_hash = None;
-    let mut non_empty_lines = 0usize;
+
+    if !saw_any_named_entry && unnamed_hash_count == 1 {
+        return single_unnamed_hash;
+    }
+
+    // Pass 2: Xray `.dgst` format (`SHA2-256= <hex>` / `SHA256= <hex>`), honoring optional `File:` headers
+    let mut section_matches: Option<bool> = None;
+    let mut unheaded_dgst_hash: Option<String> = None;
+    let mut unheaded_dgst_count = 0usize;
+
     for line in text.lines() {
         let trimmed = line.trim();
         if trimmed.is_empty() {
             continue;
         }
-        non_empty_lines += 1;
-        let mut parts = trimmed.split_whitespace();
-        let Some(first) = parts.next() else {
+        let lower_line = trimmed.to_ascii_lowercase();
+        if let Some(file_hdr) = lower_line.strip_prefix("file:") {
+            let fname = file_hdr.trim().rsplit(['/', '\\']).next().unwrap_or("");
+            section_matches = Some(fname == target_lower);
             continue;
-        };
-        if is_valid_sha256_hex(first) {
-            single_hash = Some(first.to_ascii_lowercase());
-            if let Some(fname) = parts.next() {
-                let clean_fname = fname.trim_start_matches('*').to_ascii_lowercase();
-                if clean_fname == target_lower || clean_fname.ends_with(&format!("/{target_lower}"))
-                {
-                    return Some(first.to_ascii_lowercase());
+        }
+        for prefix in ["SHA2-256=", "SHA256=", "SHA256:"] {
+            if let Some(rest) = trimmed.strip_prefix(prefix) {
+                let candidate = rest.trim();
+                if is_valid_sha256_hex(candidate) {
+                    match section_matches {
+                        Some(true) => return Some(candidate.to_ascii_lowercase()),
+                        Some(false) => {}
+                        None => {
+                            unheaded_dgst_count += 1;
+                            unheaded_dgst_hash = Some(candidate.to_ascii_lowercase());
+                        }
+                    }
                 }
             }
         }
     }
-    if non_empty_lines == 1 {
-        return single_hash;
+
+    if !saw_any_named_entry && section_matches.is_none() && unheaded_dgst_count == 1 {
+        return unheaded_dgst_hash;
     }
     None
 }
@@ -475,49 +689,41 @@ fn is_valid_sha256_hex(s: &str) -> bool {
     s.len() == 64 && s.bytes().all(|b| b.is_ascii_hexdigit())
 }
 
-/// Checks GitHub Releases for newer versions of `CoreFlow`.
+/// Checks GitHub Releases for newer versions of `CoreFlow`, propagating HTTP / network errors
+/// rather than silently reporting that the current build is up to date.
 pub async fn check_app_update(
     current_version: &str,
     mirror_prefix: Option<&str>,
     proxy_port: Option<u16>,
-) -> AppUpdateStatus {
+) -> anyhow::Result<AppUpdateStatus> {
     let api_url = "https://api.github.com/repos/coreflow-proxy/coreflow/releases/latest";
-    let clean_mirror = validate_mirror_prefix(mirror_prefix).ok().flatten();
-    match fetch_json_with_fallback(api_url, clean_mirror, proxy_port).await {
-        Ok(json) => {
-            let latest_tag = json["tag_name"]
-                .as_str()
-                .unwrap_or(current_version)
-                .trim_start_matches(['v', 'V'])
-                .to_string();
-            let cur_clean = current_version.trim().trim_start_matches(['v', 'V']);
-            let update_available = is_semver_newer(&latest_tag, cur_clean);
-            let release_url = json["html_url"]
-                .as_str()
-                .unwrap_or("https://github.com/coreflow-proxy/coreflow/releases")
-                .to_string();
-            let release_notes = json["body"]
-                .as_str()
-                .unwrap_or("已是最新版本")
-                .chars()
-                .take(400)
-                .collect();
-            AppUpdateStatus {
-                current_version: cur_clean.to_string(),
-                latest_version: latest_tag,
-                update_available,
-                release_url,
-                release_notes,
-            }
-        }
-        Err(_) => AppUpdateStatus {
-            current_version: current_version.to_string(),
-            latest_version: current_version.to_string(),
-            update_available: false,
-            release_url: "https://github.com/coreflow-proxy/coreflow/releases".to_string(),
-            release_notes: "当前版本已是最新本地构建版本".to_string(),
-        },
-    }
+    let clean_mirror = validate_mirror_prefix(mirror_prefix)?;
+    let json = fetch_json_with_fallback(api_url, clean_mirror, proxy_port).await?;
+    let raw_tag = json["tag_name"]
+        .as_str()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .ok_or_else(|| anyhow::anyhow!("GitHub Release 响应缺少有效的 tag_name 版本号"))?;
+    let latest_tag = raw_tag.trim_start_matches(['v', 'V']).to_string();
+    let cur_clean = current_version.trim().trim_start_matches(['v', 'V']);
+    let update_available = is_semver_newer(&latest_tag, cur_clean);
+    let release_url = json["html_url"]
+        .as_str()
+        .unwrap_or("https://github.com/coreflow-proxy/coreflow/releases")
+        .to_string();
+    let release_notes = json["body"]
+        .as_str()
+        .unwrap_or("")
+        .chars()
+        .take(400)
+        .collect();
+    Ok(AppUpdateStatus {
+        current_version: cur_clean.to_string(),
+        latest_version: latest_tag,
+        update_available,
+        release_url,
+        release_notes,
+    })
 }
 
 /// SemVer 2.0 comparison supporting prerelease ordering (`1.0.0 > 1.0.0-rc.1 > 1.0.0-beta.2`).
@@ -741,19 +947,36 @@ async fn download_bytes_with_mirrors(
     Err(last_err)
 }
 
-fn is_matching_core_binary_name(filename: &str, core_name: &str) -> bool {
+fn is_exact_core_binary_name(filename: &str, core_name: &str) -> bool {
     let lower = filename.to_ascii_lowercase();
     let core_lower = core_name.to_ascii_lowercase();
-    lower == core_lower
-        || lower == format!("{core_lower}.exe")
-        || (lower.starts_with(&core_lower)
-            && !lower.ends_with(".gz")
-            && !lower.ends_with(".zip")
-            && !lower.ends_with(".txt")
-            && !lower.ends_with(".md")
-            && !lower.ends_with(".dat")
-            && !lower.ends_with(".json")
-            && !lower.ends_with(".yaml"))
+    lower == core_lower || lower == format!("{core_lower}.exe")
+}
+
+fn is_matching_core_binary_name(filename: &str, core_name: &str) -> bool {
+    if is_exact_core_binary_name(filename, core_name) {
+        return true;
+    }
+    let lower = filename.to_ascii_lowercase();
+    let core_lower = core_name.to_ascii_lowercase();
+    // Only allow platform-suffixed binaries (`mihomo-darwin-arm64`, `mihomo-windows-amd64.exe`),
+    // strictly rejecting `sing-box.bash`, `sing-box.fish`, `sing-box.service`, `sing-box.sig`, etc.
+    let Some(rest) = lower
+        .strip_prefix(&format!("{core_lower}-"))
+        .or_else(|| lower.strip_prefix(&format!("{core_lower}_")))
+    else {
+        return false;
+    };
+    if rest.is_empty() {
+        return false;
+    }
+    const FORBIDDEN_SUFFIXES: &[&str] = &[
+        ".gz", ".zip", ".tar", ".deb", ".rpm", ".apk", ".txt", ".md", ".dat", ".db", ".mmdb",
+        ".srs", ".mrs", ".json", ".yaml", ".yml", ".toml", ".conf", ".bash", ".zsh", ".fish",
+        ".sh", ".ps1", ".bat", ".cmd", ".service", ".plist", ".sig", ".asc", ".dgst", ".sha256",
+        ".1", ".8",
+    ];
+    !FORBIDDEN_SUFFIXES.iter().any(|ext| lower.ends_with(ext))
 }
 
 fn is_safe_archive_entry_path(entry_path: &str) -> bool {
@@ -1165,19 +1388,42 @@ mod tests {
         assert!(validate_mirror_prefix(Some("http://insecure.example.com")).is_err());
 
         let sha = "a".repeat(64);
+        let other_sha = "b".repeat(64);
         assert_eq!(
             parse_sha256_from_checksum_text(&format!("SHA2-256= {sha}\n"), "Xray-macos-arm64-v8a.zip")
                 .as_deref(),
             Some(sha.as_str())
         );
+        // Multi-file checksums must match exact `asset_name` and reject mismatched entries
+        let multi = format!(
+            "{other_sha}  sing-box-1.14.6-linux-amd64.tar.gz\n{sha}  sing-box-1.14.6-darwin-arm64.tar.gz\n"
+        );
         assert_eq!(
-            parse_sha256_from_checksum_text(
-                &format!("{sha}  sing-box-1.14.6-darwin-arm64.tar.gz\n"),
-                "sing-box-1.14.6-darwin-arm64.tar.gz"
-            )
-            .as_deref(),
+            parse_sha256_from_checksum_text(&multi, "sing-box-1.14.6-darwin-arm64.tar.gz")
+                .as_deref(),
             Some(sha.as_str())
         );
+        assert!(
+            parse_sha256_from_checksum_text(&multi, "sing-box-1.14.6-windows-amd64.zip").is_none()
+        );
+        // BSD `SHA256 (file) = hex` format
+        let bsd = format!("SHA256 (mihomo-darwin-arm64.gz) = {sha}\n");
+        assert_eq!(
+            parse_sha256_from_checksum_text(&bsd, "mihomo-darwin-arm64.gz").as_deref(),
+            Some(sha.as_str())
+        );
+
+        // `is_matching_core_binary_name` must reject shell completions, units, and signatures
+        assert!(is_matching_core_binary_name("sing-box", "sing-box"));
+        assert!(is_matching_core_binary_name("sing-box.exe", "sing-box"));
+        assert!(is_matching_core_binary_name(
+            "mihomo-darwin-arm64-v1.19.0",
+            "mihomo"
+        ));
+        assert!(!is_matching_core_binary_name("sing-box.bash", "sing-box"));
+        assert!(!is_matching_core_binary_name("sing-box.fish", "sing-box"));
+        assert!(!is_matching_core_binary_name("sing-box.service", "sing-box"));
+        assert!(!is_matching_core_binary_name("sing-box.sig", "sing-box"));
 
         // Build an in-memory .tar.gz containing a traversal entry (../evil) + legitimate sing-box binary
         let dir = tempfile::tempdir().unwrap();
@@ -1195,6 +1441,7 @@ mod tests {
             buf.extend(std::iter::repeat_n(0u8, pad));
         };
         append_entry(&mut tar_bytes, "../sing-box", b'0', b"MALICIOUS");
+        append_entry(&mut tar_bytes, "sing-box-1.14.6/sing-box.bash", b'0', b"COMPLETION");
         append_entry(&mut tar_bytes, "sing-box-1.14.6/sing-box", b'2', b"SYMLINK");
         append_entry(&mut tar_bytes, "sing-box-1.14.6/sing-box", b'0', b"GOOD_BIN");
         tar_bytes.extend(std::iter::repeat_n(0u8, 1024));

@@ -759,9 +759,18 @@ pub fn render_nodes(
     if let Some((_qr_node_id, qr_name, qr_link, svg_bytes)) = &store.qr_preview {
         let link_for_copy = qr_link.clone();
         let qr_link_display = if store.bundle.runtime.privacy_mask_hosts {
-            "••••••••（隐私遮罩已开启，请扫码或点击「复制分享链接」）".to_string()
+            tr(
+                lang,
+                "••••••••（隐私遮罩已开启，请扫码或点击「复制分享链接」）",
+                "•••••••• (Privacy mask active — scan QR or click Copy Link)",
+            )
+            .to_string()
         } else {
             qr_link.clone()
+        };
+        let qr_title = match lang {
+            crate::i18n::UiLang::ZhCn => format!("节点分享二维码 · {qr_name}"),
+            crate::i18n::UiLang::EnUs => format!("Share QR Code · {qr_name}"),
         };
         let qr_card = surface_card(cx).child(
             h_flex()
@@ -807,8 +816,12 @@ pub fn render_nodes(
                                                 .surface(theme.background),
                                         )
                                         .child(section_heading(
-                                            format!("节点分享二维码 · {qr_name}"),
-                                            "使用移动端代理客户端扫描二维码即可导入该节点（离线生成，零网络请求）",
+                                            qr_title,
+                                            tr(
+                                                lang,
+                                                "使用移动端代理客户端扫描二维码即可导入该节点（离线生成，零网络请求）",
+                                                "Scan with a mobile client to import this node (100% offline SVG)",
+                                            ),
                                             cx,
                                         ))
                                         .with_kubai_hover(),
@@ -818,6 +831,22 @@ pub fn render_nodes(
                                         .items_center()
                                         .gap_2()
                                         .child(
+                                            Button::new("qr-save-svg")
+                                                .xsmall()
+                                                .outline()
+                                                .child(btn_icon(
+                                                    "ico-qr-save-svg",
+                                                    KubaiIconName::Download,
+                                                    cx,
+                                                ))
+                                                .child(tr(lang, "导出 SVG", "Save SVG"))
+                                                .on_click(cx.listener(|this, _, _, cx| {
+                                                    this.store.export_qr_svg_to_file();
+                                                    cx.notify();
+                                                }))
+                                                .with_kubai_hover(),
+                                        )
+                                        .child(
                                             Button::new("qr-copy-share-link")
                                                 .xsmall()
                                                 .outline()
@@ -826,15 +855,19 @@ pub fn render_nodes(
                                                     KubaiIconName::Copy,
                                                     cx,
                                                 ))
-                                                .child("复制分享链接")
+                                                .child(tr(lang, "复制分享链接", "Copy Link"))
                                                 .on_click(cx.listener(move |this, _, _, cx| {
                                                     cx.write_to_clipboard(
                                                         ClipboardItem::new_string(
                                                             link_for_copy.clone(),
                                                         ),
                                                     );
-                                                    this.store
-                                                        .set_notice("已复制节点分享链接", false);
+                                                    let msg = tr(
+                                                        this.store.ui_lang,
+                                                        "已复制节点分享链接",
+                                                        "Copied node share link",
+                                                    );
+                                                    this.store.set_notice(msg, false);
                                                     cx.notify();
                                                 }))
                                                 .with_kubai_hover(),
@@ -848,7 +881,7 @@ pub fn render_nodes(
                                                     KubaiIconName::CircleX,
                                                     cx,
                                                 ))
-                                                .child("关闭")
+                                                .child(tr(lang, "关闭", "Close"))
                                                 .on_click(cx.listener(|this, _, _, cx| {
                                                     this.store.qr_preview = None;
                                                     cx.notify();
@@ -878,18 +911,28 @@ pub fn render_nodes(
 
     root = root.child(nodes_container);
 
-    // 3. VPS Server Config Reverse Export Panel with Segmented TabBar
+    // 3. VPS Server Config Reverse Export Panel with Segmented TabBar & Default Key Masking
     if let Some((node_id, bundle)) = &store.vps_preview {
         let export_node_id = *node_id;
         let current_target = bundle.target;
-        let config_text = bundle.server_config.clone();
+        let raw_config_text = bundle.server_config.clone();
+        let mask_secrets = store.vps_mask_secrets;
+        let displayed_config = if mask_secrets {
+            crate::store::mask_sensitive_config_preview(&raw_config_text)
+        } else {
+            raw_config_text.clone()
+        };
         let fw_cmds = bundle.firewall_commands.join("\n");
         let docker_text = bundle.docker_compose.clone();
         let warnings = bundle.warnings.clone();
-        let kp_notice = bundle
-            .generated_reality_keypair
-            .as_ref()
-            .map(|kp| format!("已生成新 Reality 密钥对 · PublicKey: {}", kp.public_key));
+        let kp_notice = bundle.generated_reality_keypair.as_ref().map(|kp| match lang {
+            crate::i18n::UiLang::ZhCn => {
+                format!("已生成新 Reality 密钥对 · PublicKey: {}", kp.public_key)
+            }
+            crate::i18n::UiLang::EnUs => {
+                format!("Generated Reality keypair · PublicKey: {}", kp.public_key)
+            }
+        });
 
         let targets = [
             (ServerExportTarget::SingBoxJson, "sing-box"),
@@ -900,6 +943,11 @@ pub fn render_nodes(
             .iter()
             .position(|(t, _)| *t == current_target)
             .unwrap_or(0);
+
+        let vps_hdr_title = match lang {
+            crate::i18n::UiLang::ZhCn => format!("服务端部署配置 · {}", bundle.filename),
+            crate::i18n::UiLang::EnUs => format!("VPS Server Config · {}", bundle.filename),
+        };
 
         let preview = surface_card(cx)
             .child(
@@ -921,8 +969,12 @@ pub fn render_nodes(
                                     .surface(theme.background),
                             )
                             .child(section_heading(
-                                format!("服务端部署配置 · {}", bundle.filename),
-                                "服务端私钥仅在本地导出视图中使用，不会进入客户端配置",
+                                vps_hdr_title,
+                                tr(
+                                    lang,
+                                    "默认已对私钥与口令脱敏预览；点击「导出到本地文件」或「复制配置」获取完整部署配置",
+                                    "Private keys are masked in preview by default; use Save File or Copy Config for deployment",
+                                ),
                                 cx,
                             ))
                             .with_kubai_hover(),
@@ -950,18 +1002,59 @@ pub fn render_nodes(
                                     ),
                             )
                             .child(
+                                Button::new("vps-toggle-mask")
+                                    .xsmall()
+                                    .ghost()
+                                    .child(btn_icon_muted(
+                                        "ico-vps-mask",
+                                        KubaiIconName::Shield,
+                                        cx,
+                                    ))
+                                    .child(if mask_secrets {
+                                        tr(lang, "显示明文密钥", "Show Secrets")
+                                    } else {
+                                        tr(lang, "隐藏敏感密钥", "Mask Secrets")
+                                    })
+                                    .on_click(cx.listener(|this, _, _, cx| {
+                                        this.store.toggle_vps_mask_secrets();
+                                        cx.notify();
+                                    }))
+                                    .with_kubai_hover(),
+                            )
+                            .child(
+                                Button::new("vps-export-file")
+                                    .xsmall()
+                                    .outline()
+                                    .child(btn_icon(
+                                        "ico-vps-save-file",
+                                        KubaiIconName::Download,
+                                        cx,
+                                    ))
+                                    .child(tr(lang, "导出到本地文件", "Save File"))
+                                    .on_click(cx.listener(|this, _, _, cx| {
+                                        this.store.export_vps_config_to_file();
+                                        cx.notify();
+                                    }))
+                                    .with_kubai_hover(),
+                            )
+                            .child(
                                 Button::new("vps-copy-cfg")
                                     .xsmall()
                                     .outline()
                                     .child(btn_icon("ico-vps-copy-cfg", KubaiIconName::Copy, cx))
-                                    .child("复制配置")
+                                    .child(tr(lang, "复制配置", "Copy Config"))
                                     .on_click(cx.listener({
-                                        let copy_text = config_text.clone();
+                                        let copy_text = raw_config_text.clone();
                                         move |this, _, _, cx| {
                                             cx.write_to_clipboard(ClipboardItem::new_string(
                                                 copy_text.clone(),
                                             ));
-                                            this.store.set_notice("已复制服务端配置", false);
+                                            let msg = tr(
+                                                this.store.ui_lang,
+                                                "已复制完整服务端配置",
+                                                "Copied full server configuration",
+                                            );
+                                            this.store.set_notice(msg, false);
                                             cx.notify();
                                         }
                                     }))
@@ -983,8 +1076,12 @@ pub fn render_nodes(
                                             cx.write_to_clipboard(ClipboardItem::new_string(
                                                 copy_text.clone(),
                                             ));
-                                            this.store
-                                                .set_notice("已复制 Docker Compose 模板", false);
+                                            let msg = tr(
+                                                this.store.ui_lang,
+                                                "已复制 Docker Compose 模板",
+                                                "Copied Docker Compose template",
+                                            );
+                                            this.store.set_notice(msg, false);
                                             cx.notify();
                                         }
                                     }))
@@ -999,7 +1096,7 @@ pub fn render_nodes(
                                         KubaiIconName::CircleX,
                                         cx,
                                     ))
-                                    .child("关闭")
+                                    .child(tr(lang, "关闭", "Close"))
                                     .on_click(cx.listener(|this, _, _, cx| {
                                         this.store.vps_preview = None;
                                         cx.notify();
@@ -1032,7 +1129,7 @@ pub fn render_nodes(
                     .font_family(MONO_FONT)
                     .text_xs()
                     .text_color(theme.foreground)
-                    .child(config_text),
+                    .child(displayed_config),
             )
             .when(!fw_cmds.is_empty(), |el| {
                 el.child(
@@ -1044,7 +1141,7 @@ pub fn render_nodes(
                             div()
                                 .text_xs()
                                 .text_color(theme.muted_foreground)
-                                .child("防火墙放行参考"),
+                                .child(tr(lang, "防火墙放行参考", "Firewall Reference")),
                         )
                         .child(
                             div()

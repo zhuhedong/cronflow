@@ -13,12 +13,16 @@ const SYSTEM_EXT_BUNDLE_PATH: &str =
 
 /// Plan B (macOS signed release): Zero-utun per-process passthrough via Apple Network Extension
 /// (`NETransparentProxyProvider` / `NEAppProxyProvider`).
-/// In unsigned open-source local builds, reports unavailability cleanly so UI directs users to Plan A.
+/// Until the signed System Extension XPC flow bridge is bundled and activated, `start()` fails
+/// closed with `DivertError::Unsupported` rather than silently succeeding as a no-op.
 pub struct MacNeAppProxyBackend;
 
 impl MacNeAppProxyBackend {
     pub fn is_extension_available() -> bool {
-        Path::new(SYSTEM_EXT_BUNDLE_PATH).exists()
+        Path::new(SYSTEM_EXT_BUNDLE_PATH).is_dir()
+            && Path::new(SYSTEM_EXT_BUNDLE_PATH)
+                .join("Contents/Info.plist")
+                .is_file()
     }
 }
 
@@ -31,23 +35,29 @@ impl TrafficInterceptor for MacNeAppProxyBackend {
             supports_bundle_id: true,
             supports_process_matching: true,
             creates_virtual_nic: false,
-            description: "方案 B · macOS Network Extension 零虚拟网卡单进程直通（需 Apple Developer ID 签名版）"
-                .to_string(),
+            description:
+                "方案 B · macOS Network Extension 零虚拟网卡单进程直通（需 Apple Developer ID 签名版）"
+                    .to_string(),
         }
     }
 
     async fn start(&self, _plan: InterceptionPlan) -> Result<()> {
         if !Self::is_extension_available() {
-            return Err(DivertError::Unavailable(
-                "未检测到已签名的 CoreFlow Network Extension System Extension，当前开源构建请使用「方案 A · macOS utun 应用分流」或「系统代理」模式。"
+            return Err(DivertError::Unsupported(
+                "未检测到已签名的 CoreFlow Network Extension System Extension，请使用「方案 A · macOS utun 应用分流」或「系统代理」模式。"
                     .to_string(),
             ));
         }
-        Ok(())
+        Err(DivertError::Unsupported(
+            "macOS Network Extension (NEAppProxyProvider) XPC 桥接尚未在此构建中启用，请切换至「方案 A · macOS utun 应用分流」或「系统代理」模式。"
+                .to_string(),
+        ))
     }
 
     async fn reload_rules(&self, _plan: InterceptionPlan) -> Result<()> {
-        Ok(())
+        Err(DivertError::Unsupported(
+            "macOS Network Extension 后端尚未启用".to_string(),
+        ))
     }
 
     async fn stop(&self) -> Result<()> {

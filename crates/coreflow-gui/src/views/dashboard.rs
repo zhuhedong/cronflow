@@ -39,7 +39,9 @@ pub fn render_dashboard(app: &CoreFlowApp, cx: &mut Context<CoreFlowApp>) -> imp
     let up_rate = latest_tick.map(|t| t.up_bytes_per_sec).unwrap_or(0);
     let total_down = latest_tick.map(|t| t.total_down_bytes).unwrap_or(0);
     let total_up = latest_tick.map(|t| t.total_up_bytes).unwrap_or(0);
-    let active_conns = store.connections.len();
+    let active_conns = latest_tick
+        .map(|t| t.active_connections as usize)
+        .unwrap_or(store.connections.len());
 
     let iface_label = store
         .network_guard
@@ -85,8 +87,14 @@ pub fn render_dashboard(app: &CoreFlowApp, cx: &mut Context<CoreFlowApp>) -> imp
             .child(tr(lang, "恢复宿主网络", "Recover Network"))
             .on_click(cx.listener(|this, _, _, cx| {
                 this.store.bridge.send(GuiCommand::NetworkRecover);
-                this.store
-                    .set_notice("正在执行宿主机网络快照还原...", false);
+                this.store.set_notice(
+                    tr(
+                        this.store.ui_lang,
+                        "正在执行宿主机网络快照还原...",
+                        "Restoring host network snapshot...",
+                    ),
+                    false,
+                );
                 cx.notify();
             }))
             .with_kubai_hover(),

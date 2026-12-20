@@ -292,6 +292,22 @@ pub fn mono_tag(label: impl Into<SharedString>, cx: &App) -> Div {
         .child(label.into())
 }
 
+/// Compact monospace latency indicator (`204 / <ms> ms` or `—`).
+pub fn latency_text(ms: Option<u32>, cx: &App) -> Div {
+    let theme = cx.theme();
+    let (label, color) = match ms {
+        Some(v) if v < 180 => (format!("204 / {v} ms"), theme.success),
+        Some(v) => (format!("204 / {v} ms"), theme.warning),
+        None => ("—".to_string(), theme.muted_foreground),
+    };
+    div()
+        .font_family(MONO_FONT)
+        .text_xs()
+        .text_color(color)
+        .whitespace_nowrap()
+        .child(label)
+}
+
 /// Toned-down semantic badge reserved only for active selection or warnings/errors.
 pub fn status_pill(label: impl Into<SharedString>, color: Hsla) -> Div {
     h_flex()

@@ -1,0 +1,341 @@
+name: Build & Release macOS
+
+on:
+  workflow_dispatch:
+    inputs:
+      bundle_cores:
+        description: "Bundle official macOS proxy cores (sing-box, mihomo, xray)"
+        required: false
+        default: true
+        type: boolean
+  push:
+    branches:
+      - main
+    tags:
+      - "v*"
+  pull_request:
+    branches:
+      - main
+
+permissions:
+  contents: write
+
+concurrency:
+  group: macos-release-${{ github.ref }}
+  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
+
+env:
+  CARGO_TERM_COLOR: always
+  RUST_BACKTRACE: "1"
+
+jobs:
+  build-macos:
+    name: macOS (${{ matrix.label }})
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - label: arm64
+            runner: macos-14
+            target: aarch64-apple-darwin
+            core_arch: arm64
+            xray_arch: arm64-v8a
+          - label: x86_64
+            runner: macos-14
+            target: x86_64-apple-darwin
+            core_arch: amd64
+            xray_arch: "64"
+    runs-on: ${{ matrix.runner }}
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Install Rust stable toolchain
+        uses: dtolnay/rust-toolchain@stable
+        with:
+          targets: ${{ matrix.target }}
+          components: clippy
+
+      - name: Cache Cargo artifacts
+        uses: Swatinem/rust-cache@v2
+
+      - name: Run Clippy (deny warnings)
+        run: cargo clippy --workspace --all-targets --target ${{ matrix.target }} -- -D warnings
+
+      - name: Run workspace tests
+        if: matrix.target == 'aarch64-apple-darwin'
+        run: cargo test --workspace
+
+      - name: Download and verify official macOS proxy cores
+        if: ${{ github.event_name != 'workflow_dispatch' || inputs.bundle_cores }}
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          CORE_ARCH: ${{ matrix.core_arch }}
+          XRAY_ARCH: ${{ matrix.xray_arch }}
+        run: |
+          python3 - <<'PY'
+          import gzip
+          import hashlib
+          import json
+          import os
+          import pathlib
+          import re
+          import shutil
+          import struct
+          import tempfile
+          import tarfile
+          import urllib.request
+          import zipfile
+
+          core_arch = os.environ["CORE_ARCH"]
+          xray_arch = os.environ["XRAY_ARCH"]
+          expected_cputype = 0x0100000C if core_arch == "arm64" else 0x01000007
+
+          cores_dir = pathlib.Path.cwd() / "cores"
+          cores_dir.mkdir(parents=True, exist_ok=True)
+          tmp_dir = pathlib.Path(tempfile.mkdtemp(prefix="coreflow-macos-cores-"))
+
+          headers = {
+              "User-Agent": "CoreFlow-CI",
+              "Accept": "application/vnd.github+json",
+          }
+          gh_token = os.environ.get("GH_TOKEN", "").strip()
+          if gh_token:
+              headers["Authorization"] = f"Bearer {gh_token}"
+
+          def http_get_bytes(url: str) -> bytes:
+              req = urllib.request.Request(url, headers=headers)
+              with urllib.request.urlopen(req, timeout=120) as resp:
+                  return resp.read()
+
+          def resolve_expected_sha256(asset: dict, all_assets: list[dict]) -> str:
+              digest = asset.get("digest") or ""
+              m = re.match(r"^sha256:([0-9a-fA-F]{64})$", digest)
+              if m:
+                  return m.group(1).lower()
+
+              asset_name = asset["name"]
+              for item in all_assets:
+                  if item["name"] == f"{asset_name}.dgst":
+                      txt = http_get_bytes(item["browser_download_url"]).decode("utf-8", errors="replace")
+                      m = re.search(r"SHA2-256\s*=\s*([0-9a-fA-F]{64})", txt)
+                      if m:
+                          return m.group(1).lower()
+
+              for item in all_assets:
+                  if re.search(r"(?i)(checksum|sha256).*\.txt$", item["name"]):
+                      txt = http_get_bytes(item["browser_download_url"]).decode("utf-8", errors="replace")
+                      m = re.search(rf"(?m)([0-9a-fA-F]{{64}})\s+\*?{re.escape(asset_name)}\b", txt)
+                      if m:
+                          return m.group(1).lower()
+
+              raise RuntimeError(f"Official SHA-256 digest missing for {asset_name}")
+
+          def verify_macho_arch(path: pathlib.Path) -> None:
+              data = path.read_bytes()[:4096]
+              if len(data) < 8:
+                  raise RuntimeError(f"{path.name} is too small to be a Mach-O binary")
+              magic = data[:4]
+              if magic == b"\xcf\xfa\xed\xfe":
+                  (cpu,) = struct.unpack("<I", data[4:8])
+                  if cpu != expected_cputype:
+                      raise RuntimeError(f"{path.name} cputype={hex(cpu)} != expected {hex(expected_cputype)}")
+                  return
+              if magic in (b"\xca\xfe\xba\xbe", b"\xca\xfe\xba\xbf"):
+                  stride = 32 if magic[3] == 0xBF else 20
+                  (nfat,) = struct.unpack(">I", data[4:8])
+                  if 1 <= nfat <= 32 and len(data) >= 8 + nfat * stride:
+                      cpus = [struct.unpack(">I", data[8 + i * stride : 12 + i * stride])[0] for i in range(nfat)]
+                      if expected_cputype in cpus:
+                          return
+              raise RuntimeError(f"{path.name} is not a valid Mach-O binary for {core_arch}")
+
+          def install_core(repo: str, asset_regexes: list[str], bin_regex: str, out_name: str) -> None:
+              print(f"Fetching latest release metadata from {repo}...")
+              rel = json.loads(http_get_bytes(f"https://api.github.com/repos/{repo}/releases/latest").decode("utf-8"))
+              assets = rel.get("assets") or []
+              asset = None
+              for rx in asset_regexes:
+                  for cand in assets:
+                      if re.match(rx, cand["name"]):
+                          asset = cand
+                          break
+                  if asset:
+                      break
+              if not asset:
+                  raise RuntimeError(f"No matching darwin/{core_arch} asset in {repo} ({rel.get('tag_name')})")
+
+              dl_url = asset["browser_download_url"]
+              if not dl_url.startswith("https://github.com/"):
+                  raise RuntimeError(f"Untrusted download URL: {dl_url}")
+
+              expected_sha = resolve_expected_sha256(asset, assets)
+              archive_bytes = http_get_bytes(dl_url)
+              actual_sha = hashlib.sha256(archive_bytes).hexdigest().lower()
+              if actual_sha != expected_sha:
+                  raise RuntimeError(f"SHA-256 mismatch for {asset['name']}: expected {expected_sha}, got {actual_sha}")
+              print(f"Verified SHA-256 for {asset['name']} ({rel.get('tag_name')}): {actual_sha}")
+
+              archive_path = tmp_dir / asset["name"]
+              archive_path.write_bytes(archive_bytes)
+              dst_path = cores_dir / out_name
+
+              name_lower = asset["name"].lower()
+              if name_lower.endswith(".tar.gz"):
+                  with tarfile.open(archive_path, "r:gz") as tf:
+                      matched = None
+                      for member in tf.getmembers():
+                          parts = pathlib.PurePosixPath(member.name).parts
+                          if member.isfile() and ".." not in parts and re.match(bin_regex, pathlib.PurePosixPath(member.name).name):
+                              matched = member
+                              break
+                      if not matched:
+                          raise RuntimeError(f"Binary {bin_regex} not found inside {asset['name']}")
+                      src_f = tf.extractfile(matched)
+                      assert src_f is not None
+                      dst_path.write_bytes(src_f.read())
+              elif name_lower.endswith(".zip"):
+                  with zipfile.ZipFile(archive_path, "r") as zf:
+                      matched_name = None
+                      for info in zf.infolist():
+                          parts = pathlib.PurePosixPath(info.filename).parts
+                          if not info.is_dir() and ".." not in parts and re.match(bin_regex, pathlib.PurePosixPath(info.filename).name):
+                              matched_name = info.filename
+                              break
+                      if not matched_name:
+                          raise RuntimeError(f"Binary {bin_regex} not found inside {asset['name']}")
+                      dst_path.write_bytes(zf.read(matched_name))
+              elif name_lower.endswith(".gz"):
+                  with gzip.open(archive_path, "rb") as gf:
+                      dst_path.write_bytes(gf.read())
+              else:
+                  raise RuntimeError(f"Unsupported archive format: {asset['name']}")
+
+              os.chmod(dst_path, 0o755)
+              verify_macho_arch(dst_path)
+              bin_sha = hashlib.sha256(dst_path.read_bytes()).hexdigest()
+              size_mb = dst_path.stat().st_size / (1024 * 1024)
+              print(f"Staged {out_name} ({size_mb:.2f} MiB, sha256={bin_sha})")
+
+          try:
+              install_core(
+                  "SagerNet/sing-box",
+                  [rf"^sing-box-[0-9.]+-darwin-{re.escape(core_arch)}\.tar\.gz$"],
+                  r"^sing-box$",
+                  "sing-box",
+              )
+              install_core(
+                  "MetaCubeX/mihomo",
+                  [
+                      rf"^mihomo-darwin-{re.escape(core_arch)}-compatible-v[0-9.]+\.gz$",
+                      rf"^mihomo-darwin-{re.escape(core_arch)}-v[0-9.]+\.gz$",
+                  ],
+                  r"^mihomo.*$",
+                  "mihomo",
+              )
+              install_core(
+                  "XTLS/Xray-core",
+                  [rf"^Xray-macos-{re.escape(xray_arch)}\.zip$"],
+                  r"^xray$",
+                  "xray",
+              )
+          finally:
+              shutil.rmtree(tmp_dir, ignore_errors=True)
+          PY
+
+      - name: Package CoreFlow.app, arch-specific DMG & SHA-256 checksum
+        env:
+          BUNDLE_CORES_ENABLED: ${{ github.event_name != 'workflow_dispatch' || inputs.bundle_cores }}
+          ARCH_LABEL: ${{ matrix.label }}
+          TARGET_TRIPLE: ${{ matrix.target }}
+        run: |
+          set -euo pipefail
+          if [ -d "./cores" ]; then
+            cargo run -p xtask -- bundle-macos --release --dmg --target "${TARGET_TRIPLE}" --cores-dir ./cores
+          else
+            cargo run -p xtask -- bundle-macos --release --dmg --target "${TARGET_TRIPLE}"
+          fi
+
+          if [ "${BUNDLE_CORES_ENABLED}" = "true" ]; then
+            for bin in sing-box mihomo xray; do
+              test -x "target/bundle/CoreFlow.app/Contents/Resources/cores/${bin}"
+            done
+          fi
+
+          CRATE_VER=$(sed -n 's/^version = "\([^"]*\)"/\1/p' Cargo.toml | head -n 1)
+          VERSION_TAG="${CRATE_VER:+v${CRATE_VER}}"
+          if [ "${GITHUB_REF_TYPE:-}" = "tag" ]; then
+            VERSION_TAG="${GITHUB_REF_NAME}"
+          fi
+
+          mkdir -p dist
+          DMG_NAME="CoreFlow-${VERSION_TAG}-macos-${ARCH_LABEL}.dmg"
+          cp "target/bundle/CoreFlow.dmg" "dist/${DMG_NAME}"
+          HASH=$(shasum -a 256 "dist/${DMG_NAME}" | awk '{print $1}')
+          printf '%s  %s\n' "${HASH}" "${DMG_NAME}" > "dist/${DMG_NAME}.sha256"
+
+          echo "Packaged: ${DMG_NAME}"
+          echo "SHA-256 : ${HASH}"
+
+      - name: Upload macOS DMG artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: CoreFlow-macos-${{ matrix.label }}
+          path: |
+            dist/CoreFlow-*-macos-${{ matrix.label }}.dmg
+            dist/CoreFlow-*-macos-${{ matrix.label }}.dmg.sha256
+          if-no-files-found: error
+          retention-days: 30
+
+  publish-macos:
+    name: Publish macOS Release
+    if: startsWith(github.ref, 'refs/tags/v')
+    needs: build-macos
+    runs-on: ubuntu-latest
+    steps:
+      - name: Download macOS DMG artifacts
+        uses: actions/download-artifact@v4
+        with:
+          pattern: CoreFlow-macos-*
+          merge-multiple: true
+          path: release-assets
+
+      - name: Publish GitHub Release
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          GH_REPO: ${{ github.repository }}
+        run: |
+          set -euo pipefail
+          shopt -s nullglob
+          files=(release-assets/*)
+          if [ "${#files[@]}" -eq 0 ]; then
+            echo "No macOS release assets found in release-assets/" >&2
+            exit 1
+          fi
+
+          created=0
+          for attempt in 1 2 3 4 5; do
+            if gh release view "${GITHUB_REF_NAME}" >/dev/null 2>&1; then
+              created=1
+              break
+            fi
+            if gh release create "${GITHUB_REF_NAME}" --title "CoreFlow ${GITHUB_REF_NAME}" --generate-notes; then
+              created=1
+              break
+            fi
+            sleep $((attempt * 2))
+          done
+          if [ "${created}" -ne 1 ] && ! gh release view "${GITHUB_REF_NAME}" >/dev/null 2>&1; then
+            echo "Failed to create or locate GitHub Release ${GITHUB_REF_NAME}" >&2
+            exit 1
+          fi
+
+          uploaded=0
+          for attempt in 1 2 3; do
+            if gh release upload "${GITHUB_REF_NAME}" "${files[@]}" --clobber; then
+              uploaded=1
+              break
+            fi
+            sleep $((attempt * 3))
+          done
+          test "${uploaded}" -eq 1

@@ -210,6 +210,13 @@ pub trait KubaiHoverExt: IntoElement + Sized {
 impl<T: IntoElement + Sized> KubaiHoverExt for T {}
 
 /// Persistent per-instance animation state stored across frames via `window.with_element_state`.
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum NextAnimFrame {
+    None,
+    Immediate,
+    After(std::time::Duration),
+}
+
 struct KubaiAnimState {
     icon_name: &'static str,
     hovered: bool,
@@ -223,6 +230,7 @@ struct KubaiAnimState {
     last_active: bool,
     last_pulse_key: u64,
     ambient_started_at: Instant,
+    pause_wake_scheduled: bool,
 }
 
 impl KubaiAnimState {
@@ -242,6 +250,7 @@ impl KubaiAnimState {
             last_active: active,
             last_pulse_key: pulse_key,
             ambient_started_at: now,
+            pause_wake_scheduled: false,
         }
     }
 
@@ -254,6 +263,7 @@ impl KubaiAnimState {
         self.oneshot_return_pending = false;
         self.target_on = false;
         self.hovered = false;
+        self.pause_wake_scheduled = false;
     }
 
     fn transition_to(&mut self, def: &KubaiIconDef, on: bool, instant: bool, now: Instant) {
@@ -283,26 +293,27 @@ impl KubaiAnimState {
         self.transition_to(def, true, false, now);
     }
 
-    /// Advances poses to `now` and returns `true` if another animation frame is required.
+    /// Advances poses to `now` and returns how/when the next animation frame should be scheduled.
     fn advance(
         &mut self,
         def: &KubaiIconDef,
         now: Instant,
         ambient: bool,
         reduce_motion: bool,
-    ) -> bool {
+    ) -> NextAnimFrame {
         if def.moves.is_empty() {
-            return false;
+            return NextAnimFrame::None;
         }
 
         if self.animating {
+            self.pause_wake_scheduled = false;
             if reduce_motion {
                 for (idx, spec) in def.moves.iter().enumerate() {
                     self.cur[idx] = eval_pose(spec, 1.0, self.from[idx], self.target_on);
                 }
                 self.animating = false;
                 self.oneshot_return_pending = false;
-                return false;
+                return NextAnimFrame::None;
             }
             let elapsed_ms = now.saturating_duration_since(self.started_at).as_secs_f32() * 1000.0;
             let q = (elapsed_ms / self.duration_ms.max(1.0)).clamp(0.0, 1.0);
@@ -313,16 +324,21 @@ impl KubaiAnimState {
                 if self.oneshot_return_pending && self.target_on && !self.hovered {
                     self.oneshot_return_pending = false;
                     self.transition_to(def, false, false, now);
-                    return true;
+                    return NextAnimFrame::Immediate;
                 }
                 self.animating = false;
                 self.oneshot_return_pending = false;
-                return ambient && !reduce_motion;
+                return if ambient && !reduce_motion {
+                    NextAnimFrame::Immediate
+                } else {
+                    NextAnimFrame::None
+                };
             }
-            return true;
+            return NextAnimFrame::Immediate;
         }
 
         // Calm ambient pulse when active/live (e.g., proxy running or probing) and not hovered.
+        // During the 900ms rest pause, schedule a single timer instead of requesting 120Hz frames!
         if ambient && !self.hovered && !reduce_motion {
             let forward_ms = def.hover_duration_ms();
             let cycle_ms = forward_ms + DUO_BACK_MS + 900.0;
@@ -330,27 +346,37 @@ impl KubaiAnimState {
                 (now.saturating_duration_since(self.ambient_started_at).as_secs_f32() * 1000.0)
                     % cycle_ms;
             if t_ms < forward_ms {
+                self.pause_wake_scheduled = false;
                 let q = (t_ms / forward_ms).clamp(0.0, 1.0);
                 for (idx, spec) in def.moves.iter().enumerate() {
                     let rest = PoseValues::from(spec.rest);
                     self.cur[idx] = eval_pose(spec, q, rest, true);
                 }
+                return NextAnimFrame::Immediate;
             } else if t_ms < forward_ms + DUO_BACK_MS {
+                self.pause_wake_scheduled = false;
                 let q = ((t_ms - forward_ms) / DUO_BACK_MS).clamp(0.0, 1.0);
                 for (idx, spec) in def.moves.iter().enumerate() {
                     let rest = PoseValues::from(spec.rest);
                     let peak = eval_pose(spec, 1.0, rest, true);
                     self.cur[idx] = eval_pose(spec, q, peak, false);
                 }
+                return NextAnimFrame::Immediate;
             } else {
                 for (idx, spec) in def.moves.iter().enumerate() {
                     self.cur[idx] = PoseValues::from(spec.rest);
                 }
+                if !self.pause_wake_scheduled {
+                    self.pause_wake_scheduled = true;
+                    let remaining_ms = (cycle_ms - t_ms).ceil().max(16.0) as u64;
+                    return NextAnimFrame::After(std::time::Duration::from_millis(remaining_ms));
+                }
+                return NextAnimFrame::None;
             }
-            return true;
         }
 
-        false
+        self.pause_wake_scheduled = false;
+        NextAnimFrame::None
     }
 }
 
@@ -698,8 +724,25 @@ impl Element for KubaiIcon {
             );
         }
 
-        if needs_next_frame {
-            window.request_animation_frame();
+        match needs_next_frame {
+            NextAnimFrame::Immediate => {
+                window.request_animation_frame();
+            }
+            NextAnimFrame::After(delay) => {
+                let state_weak = std::rc::Rc::downgrade(&state_rc);
+                window
+                    .spawn(cx, async move |cx| {
+                        cx.background_executor().timer(delay).await;
+                        if let Some(rc) = state_weak.upgrade() {
+                            rc.borrow_mut().pause_wake_scheduled = false;
+                            let _ = cx.update(|window, _| {
+                                window.refresh();
+                            });
+                        }
+                    })
+                    .detach();
+            }
+            NextAnimFrame::None => {}
         }
     }
 }

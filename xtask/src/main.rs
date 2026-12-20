@@ -63,6 +63,59 @@ enum BundleOs {
     Windows,
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum BundleArch {
+    Aarch64,
+    X86_64,
+}
+
+impl BundleArch {
+    fn host() -> Option<Self> {
+        if cfg!(target_arch = "aarch64") {
+            Some(Self::Aarch64)
+        } else if cfg!(target_arch = "x86_64") {
+            Some(Self::X86_64)
+        } else {
+            None
+        }
+    }
+
+    fn from_target_triple(triple: &str) -> Option<Self> {
+        let arch = triple
+            .trim()
+            .split('-')
+            .next()
+            .unwrap_or_default()
+            .to_ascii_lowercase();
+        match arch.as_str() {
+            "aarch64" | "arm64" | "arm64e" => Some(Self::Aarch64),
+            "x86_64" | "amd64" => Some(Self::X86_64),
+            _ => None,
+        }
+    }
+
+    fn macho_cputype(self) -> u32 {
+        match self {
+            Self::Aarch64 => 0x0100_000c, // CPU_TYPE_ARM64
+            Self::X86_64 => 0x0100_0007,  // CPU_TYPE_X86_64
+        }
+    }
+
+    fn elf_e_machine(self) -> u16 {
+        match self {
+            Self::Aarch64 => 0x00b7, // EM_AARCH64
+            Self::X86_64 => 0x003e,  // EM_X86_64
+        }
+    }
+
+    fn pe_machine(self) -> u16 {
+        match self {
+            Self::Aarch64 => 0xaa64, // IMAGE_FILE_MACHINE_ARM64
+            Self::X86_64 => 0x8664,  // IMAGE_FILE_MACHINE_AMD64
+        }
+    }
+}
+
 impl BundleOs {
     fn exe_suffix(self) -> &'static str {
         match self {
@@ -137,7 +190,10 @@ fn resolve_artifact_dir(root: &Path, target: Option<&str>, release: bool) -> Pat
     }
 }
 
-fn ensure_bundle_target_compatible(expected_os: BundleOs, target: Option<&str>) -> anyhow::Result<()> {
+fn ensure_bundle_target_compatible(
+    expected_os: BundleOs,
+    target: Option<&str>,
+) -> anyhow::Result<BundleArch> {
     match target.map(str::trim).filter(|t| !t.is_empty()) {
         Some(triple) => {
             if !expected_os.matches_target_triple(triple) {
@@ -145,6 +201,11 @@ fn ensure_bundle_target_compatible(expected_os: BundleOs, target: Option<&str>) 
                     "目标 triple `{triple}` 与打包平台 `{expected_os:?}` 不匹配，拒绝生成错误架构产物"
                 );
             }
+            BundleArch::from_target_triple(triple).ok_or_else(|| {
+                anyhow::anyhow!(
+                    "不支持的目标 CPU 架构 triple `{triple}`（仅支持 x86_64/amd64 与 aarch64/arm64）"
+                )
+            })
         }
         None => {
             if BundleOs::host() != expected_os {
@@ -154,9 +215,11 @@ fn ensure_bundle_target_compatible(expected_os: BundleOs, target: Option<&str>) 
                     expected_os
                 );
             }
+            BundleArch::host().ok_or_else(|| {
+                anyhow::anyhow!("无法识别当前宿主机 CPU 架构，请通过 `--target` 显式指定目标 triple")
+            })
         }
     }
-    Ok(())
 }
 
 fn build_workspace_bins(release: bool, target: Option<&str>) -> anyhow::Result<()> {
@@ -175,44 +238,141 @@ fn build_workspace_bins(release: bool, target: Option<&str>) -> anyhow::Result<(
     Ok(())
 }
 
-fn matches_expected_binary_magic(bytes: &[u8], expected_os: BundleOs) -> bool {
-    if bytes.len() < 4 {
-        return false;
-    }
-    match expected_os {
-        BundleOs::Macos => {
-            matches!(
-                &bytes[..4],
-                // Mach-O 32/64 (LE/BE) & Universal Fat binary (32/64)
-                [0xfe, 0xed, 0xfa, 0xce]
-                    | [0xce, 0xfa, 0xed, 0xfe]
-                    | [0xfe, 0xed, 0xfa, 0xcf]
-                    | [0xcf, 0xfa, 0xed, 0xfe]
-                    | [0xca, 0xfe, 0xba, 0xbe]
-                    | [0xbe, 0xba, 0xfe, 0xca]
-                    | [0xca, 0xfe, 0xba, 0xbf]
-                    | [0xbf, 0xba, 0xfe, 0xca]
-            )
-        }
-        BundleOs::Linux => &bytes[..4] == b"\x7fELF",
-        BundleOs::Windows => &bytes[..2] == b"MZ",
+fn read_u32_endian(bytes: &[u8], big_endian: bool) -> u32 {
+    let arr = [bytes[0], bytes[1], bytes[2], bytes[3]];
+    if big_endian {
+        u32::from_be_bytes(arr)
+    } else {
+        u32::from_le_bytes(arr)
     }
 }
 
-fn file_matches_os_binary(path: &Path, expected_os: BundleOs) -> bool {
+fn matches_macho_header(bytes: &[u8], expected_arch: BundleArch) -> bool {
+    if bytes.len() < 8 {
+        return false;
+    }
+    let target_cpu = expected_arch.macho_cputype();
+    match &bytes[..4] {
+        // 64-bit Mach-O little-endian (MH_CIGAM_64 on byte stream: cf fa ed fe)
+        [0xcf, 0xfa, 0xed, 0xfe] => read_u32_endian(&bytes[4..8], false) == target_cpu,
+        // 64-bit Mach-O big-endian (MH_MAGIC_64: fe ed fa cf)
+        [0xfe, 0xed, 0xfa, 0xcf] => read_u32_endian(&bytes[4..8], true) == target_cpu,
+        // Universal Fat Mach-O 32-bit offsets (`fat_arch` = 20 bytes) & 64-bit offsets (`fat_arch_64` = 32 bytes)
+        [0xca, 0xfe, 0xba, 0xbe]
+        | [0xbe, 0xba, 0xfe, 0xca]
+        | [0xca, 0xfe, 0xba, 0xbf]
+        | [0xbf, 0xba, 0xfe, 0xca] => {
+            let big_endian = bytes[0] == 0xca;
+            let stride = if matches!(bytes[3], 0xbf) || matches!(bytes[0], 0xbf) {
+                32usize
+            } else {
+                20usize
+            };
+            let nfat_arch = read_u32_endian(&bytes[4..8], big_endian) as usize;
+            // Reject empty headers and Java .class files (which share 0xcafebabe with major_version >= 45)
+            if nfat_arch == 0 || nfat_arch > 32 {
+                return false;
+            }
+            let Some(required_len) = nfat_arch.checked_mul(stride).and_then(|n| n.checked_add(8))
+            else {
+                return false;
+            };
+            if bytes.len() < required_len {
+                return false;
+            }
+            (0..nfat_arch).any(|idx| {
+                let off = 8 + idx * stride;
+                read_u32_endian(&bytes[off..off + 4], big_endian) == target_cpu
+            })
+        }
+        _ => false,
+    }
+}
+
+fn matches_elf_header(bytes: &[u8], expected_arch: BundleArch) -> bool {
+    if bytes.len() < 20 || &bytes[..4] != b"\x7fELF" {
+        return false;
+    }
+    // Require 64-bit ELF (ELFCLASS64 = 2)
+    if bytes[4] != 2 {
+        return false;
+    }
+    let e_machine = match bytes[5] {
+        1 => u16::from_le_bytes([bytes[18], bytes[19]]), // ELFDATA2LSB
+        2 => u16::from_be_bytes([bytes[18], bytes[19]]), // ELFDATA2MSB
+        _ => return false,
+    };
+    e_machine == expected_arch.elf_e_machine()
+}
+
+fn matches_pe_header(bytes: &[u8], expected_arch: BundleArch) -> bool {
+    if bytes.len() < 0x40 || &bytes[..2] != b"MZ" {
+        return false;
+    }
+    let pe_off = u32::from_le_bytes([bytes[0x3c], bytes[0x3d], bytes[0x3e], bytes[0x3f]]) as usize;
+    let Some(min_end) = pe_off.checked_add(6) else {
+        return false;
+    };
+    if bytes.len() < min_end || &bytes[pe_off..pe_off + 4] != b"PE\0\0" {
+        return false;
+    }
+    let machine = u16::from_le_bytes([bytes[pe_off + 4], bytes[pe_off + 5]]);
+    machine == expected_arch.pe_machine()
+}
+
+fn matches_expected_binary_header(
+    bytes: &[u8],
+    expected_os: BundleOs,
+    expected_arch: BundleArch,
+) -> bool {
+    match expected_os {
+        BundleOs::Macos => matches_macho_header(bytes, expected_arch),
+        BundleOs::Linux => matches_elf_header(bytes, expected_arch),
+        BundleOs::Windows => matches_pe_header(bytes, expected_arch),
+    }
+}
+
+fn file_matches_os_binary(
+    path: &Path,
+    expected_os: BundleOs,
+    expected_arch: BundleArch,
+) -> bool {
     let Ok(mut f) = fs::File::open(path) else {
         return false;
     };
-    let mut magic = [0u8; 4];
-    if f.read_exact(&mut magic).is_err() {
-        return false;
+    let mut header = [0u8; 4096];
+    let mut filled = 0usize;
+    while filled < header.len() {
+        match f.read(&mut header[filled..]) {
+            Ok(0) => break,
+            Ok(n) => filled += n,
+            Err(e) if e.kind() == std::io::ErrorKind::Interrupted => continue,
+            Err(_) => return false,
+        }
     }
-    matches_expected_binary_magic(&magic, expected_os)
+    matches_expected_binary_header(&header[..filled], expected_os, expected_arch)
+}
+
+fn codesign_flag_args(identity: &str) -> Vec<&str> {
+    let id = identity.trim();
+    if id == "-" || id.is_empty() {
+        vec!["--force", "--sign", "-"]
+    } else {
+        vec![
+            "--force",
+            "--options",
+            "runtime",
+            "--timestamp",
+            "--sign",
+            id,
+        ]
+    }
 }
 
 fn run_codesign(identity: &str, target: &Path) -> anyhow::Result<()> {
+    let args = codesign_flag_args(identity);
     let status = Command::new("codesign")
-        .args(["--force", "--sign", identity])
+        .args(&args)
         .arg(target)
         .status()?;
     if !status.success() {
@@ -228,7 +388,7 @@ fn bundle_macos(
     target: Option<&str>,
     sign_identity: &str,
 ) -> anyhow::Result<()> {
-    ensure_bundle_target_compatible(BundleOs::Macos, target)?;
+    let expected_arch = ensure_bundle_target_compatible(BundleOs::Macos, target)?;
     build_workspace_bins(release, target)?;
 
     let root = workspace_root();
@@ -261,11 +421,17 @@ fn bundle_macos(
 
     let gui_dst = macos_dir.join("coreflow-gui");
     let svc_dst = macos_dir.join("coreflow-service");
-    copy_verified_executable(&artifact_dir.join("coreflow-gui"), &gui_dst, BundleOs::Macos)?;
+    copy_verified_executable(
+        &artifact_dir.join("coreflow-gui"),
+        &gui_dst,
+        BundleOs::Macos,
+        expected_arch,
+    )?;
     copy_verified_executable(
         &artifact_dir.join("coreflow-service"),
         &svc_dst,
         BundleOs::Macos,
+        expected_arch,
     )?;
 
     let bundled_cores = copy_available_cores(
@@ -273,6 +439,7 @@ fn bundle_macos(
         custom_cores_dir.as_deref(),
         &res_cores_dir,
         BundleOs::Macos,
+        expected_arch,
     )?;
 
     if cfg!(target_os = "macos") {
@@ -294,8 +461,9 @@ fn bundle_macos(
     }
 
     println!(
-        "macOS App Bundle 已生成: {}（内置内核数: {}）",
+        "macOS App Bundle 已生成: {}（架构: {:?}, 内置内核数: {}）",
         app_dir.display(),
+        expected_arch,
         bundled_cores.len()
     );
 
@@ -347,7 +515,7 @@ fn bundle_linux(
     custom_cores_dir: Option<PathBuf>,
     target: Option<&str>,
 ) -> anyhow::Result<()> {
-    ensure_bundle_target_compatible(BundleOs::Linux, target)?;
+    let expected_arch = ensure_bundle_target_compatible(BundleOs::Linux, target)?;
     build_workspace_bins(release, target)?;
 
     let root = workspace_root();
@@ -363,18 +531,31 @@ fn bundle_linux(
         &artifact_dir.join("coreflow-gui"),
         &out_dir.join("coreflow-gui"),
         BundleOs::Linux,
+        expected_arch,
     )?;
     copy_verified_executable(
         &artifact_dir.join("coreflow-service"),
         &out_dir.join("coreflow-service"),
         BundleOs::Linux,
+        expected_arch,
     )?;
     let bundled = copy_available_cores(
         &root,
         custom_cores_dir.as_deref(),
         &cores_dir,
         BundleOs::Linux,
+        expected_arch,
     )?;
+
+    // Bundle scalable SVG and high-DPI PNG icons for Linux desktop environments
+    let svg_icon_src = root.join("platforms/macos/AppIcon.svg");
+    if svg_icon_src.is_file() {
+        fs::copy(&svg_icon_src, out_dir.join("coreflow.svg"))?;
+    }
+    let png_icon_src = root.join("platforms/macos/icon-1024.png");
+    if png_icon_src.is_file() {
+        fs::copy(&png_icon_src, out_dir.join("coreflow.png"))?;
+    }
 
     let systemd_unit = r#"[Unit]
 Description=CoreFlow Privileged Proxy & TUN Service
@@ -397,6 +578,8 @@ Type=Application
 Name=CoreFlow
 Comment=Cross-Platform Native Proxy Client
 Exec=/opt/coreflow/coreflow-gui %u
+Icon=/opt/coreflow/coreflow.svg
+StartupWMClass=coreflow-gui
 Terminal=false
 Categories=Network;Utility;
 MimeType=x-scheme-handler/coreflow;x-scheme-handler/clash;x-scheme-handler/clashmeta;x-scheme-handler/flclash;
@@ -404,8 +587,9 @@ MimeType=x-scheme-handler/coreflow;x-scheme-handler/clash;x-scheme-handler/clash
     fs::write(out_dir.join("coreflow.desktop"), desktop_entry)?;
 
     println!(
-        "Linux 分发目录已生成: {}（内置内核数: {}）",
+        "Linux 分发目录已生成: {}（架构: {:?}, 内置内核数: {}）",
         out_dir.display(),
+        expected_arch,
         bundled.len()
     );
     Ok(())
@@ -416,7 +600,7 @@ fn bundle_windows(
     custom_cores_dir: Option<PathBuf>,
     target: Option<&str>,
 ) -> anyhow::Result<()> {
-    ensure_bundle_target_compatible(BundleOs::Windows, target)?;
+    let expected_arch = ensure_bundle_target_compatible(BundleOs::Windows, target)?;
     build_workspace_bins(release, target)?;
 
     let root = workspace_root();
@@ -435,35 +619,39 @@ fn bundle_windows(
         &artifact_dir.join(&gui_name),
         &out_dir.join(&gui_name),
         BundleOs::Windows,
+        expected_arch,
     )?;
     copy_verified_executable(
         &artifact_dir.join(&svc_name),
         &out_dir.join(&svc_name),
         BundleOs::Windows,
+        expected_arch,
     )?;
     let bundled = copy_available_cores(
         &root,
         custom_cores_dir.as_deref(),
         &cores_dir,
         BundleOs::Windows,
+        expected_arch,
     )?;
 
-    // Copy optional wintun.dll next to coreflow-service.exe when pre-staged in cores_dir
+    // Copy optional wintun.dll next to coreflow-service.exe when pre-staged in cores_dir (must match target arch)
     for dir in custom_cores_dir
         .iter()
         .cloned()
         .chain(std::iter::once(root.join("cores")))
     {
         let dll = dir.join("wintun.dll");
-        if dll.is_file() && file_matches_os_binary(&dll, BundleOs::Windows) {
+        if dll.is_file() && file_matches_os_binary(&dll, BundleOs::Windows, expected_arch) {
             fs::copy(&dll, out_dir.join("wintun.dll"))?;
             break;
         }
     }
 
     println!(
-        "Windows 分发目录已生成: {}（内置内核数: {}）",
+        "Windows 分发目录已生成: {}（架构: {:?}, 内置内核数: {}）",
         out_dir.display(),
+        expected_arch,
         bundled.len()
     );
     Ok(())
@@ -474,6 +662,7 @@ fn copy_available_cores(
     custom_dir: Option<&Path>,
     dst_cores_dir: &Path,
     expected_os: BundleOs,
+    expected_arch: BundleArch,
 ) -> anyhow::Result<Vec<PathBuf>> {
     let mut candidate_dirs = Vec::new();
     if let Some(d) = custom_dir {
@@ -481,8 +670,8 @@ fn copy_available_cores(
     }
     candidate_dirs.push(root.join("cores"));
 
-    // Only probe host local data directories when packaging for the same OS
-    if BundleOs::host() == expected_os {
+    // Only probe host local data directories when packaging for the exact same OS & CPU architecture
+    if BundleOs::host() == expected_os && BundleArch::host() == Some(expected_arch) {
         if let Ok(home) = std::env::var("HOME") {
             let h = PathBuf::from(home);
             candidate_dirs.push(h.join("Library/Application Support/CoreFlow/cores"));
@@ -498,7 +687,7 @@ fn copy_available_cores(
         let fname = format!("{bin_base}{ext}");
         for dir in &candidate_dirs {
             let src = dir.join(&fname);
-            if src.is_file() && file_matches_os_binary(&src, expected_os) {
+            if src.is_file() && file_matches_os_binary(&src, expected_os, expected_arch) {
                 let dst = dst_cores_dir.join(&fname);
                 copy_executable(&src, &dst)?;
                 copied.push(dst);
@@ -513,15 +702,17 @@ fn copy_verified_executable(
     src: &Path,
     dst: &Path,
     expected_os: BundleOs,
+    expected_arch: BundleArch,
 ) -> anyhow::Result<()> {
     if !src.is_file() {
         anyhow::bail!("找不到编译产物: {}", src.display());
     }
-    if !file_matches_os_binary(src, expected_os) {
+    if !file_matches_os_binary(src, expected_os, expected_arch) {
         anyhow::bail!(
-            "二进制格式校验失败: {} 不符合目标平台 {:?} 的可执行格式",
+            "二进制架构/格式校验失败: {} 不符合目标平台 {:?} ({:?}) 的可执行格式",
             src.display(),
-            expected_os
+            expected_os,
+            expected_arch
         );
     }
     copy_executable(src, dst)
@@ -541,46 +732,218 @@ fn copy_executable(src: &Path, dst: &Path) -> anyhow::Result<()> {
 mod tests {
     use super::*;
 
+    fn fake_macho_64_le(cputype: u32) -> [u8; 8] {
+        let mut out = [0u8; 8];
+        out[..4].copy_from_slice(&[0xcf, 0xfa, 0xed, 0xfe]);
+        out[4..8].copy_from_slice(&cputype.to_le_bytes());
+        out
+    }
+
+    fn fake_fat_macho_be(cputypes: &[u32], fat64: bool) -> Vec<u8> {
+        let stride = if fat64 { 32 } else { 20 };
+        let mut out = vec![0u8; 8 + cputypes.len() * stride];
+        out[..4].copy_from_slice(if fat64 {
+            &[0xca, 0xfe, 0xba, 0xbf]
+        } else {
+            &[0xca, 0xfe, 0xba, 0xbe]
+        });
+        out[4..8].copy_from_slice(&(cputypes.len() as u32).to_be_bytes());
+        for (i, &cpu) in cputypes.iter().enumerate() {
+            let off = 8 + i * stride;
+            out[off..off + 4].copy_from_slice(&cpu.to_be_bytes());
+        }
+        out
+    }
+
+    fn fake_elf64_le(e_machine: u16) -> [u8; 24] {
+        let mut out = [0u8; 24];
+        out[..4].copy_from_slice(b"\x7fELF");
+        out[4] = 2; // ELFCLASS64
+        out[5] = 1; // ELFDATA2LSB
+        out[18..20].copy_from_slice(&e_machine.to_le_bytes());
+        out
+    }
+
+    fn fake_pe64(machine: u16, pe_offset: u32) -> Vec<u8> {
+        let off = pe_offset as usize;
+        let mut out = vec![0u8; off + 16];
+        out[..2].copy_from_slice(b"MZ");
+        out[0x3c..0x40].copy_from_slice(&pe_offset.to_le_bytes());
+        out[off..off + 4].copy_from_slice(b"PE\0\0");
+        out[off + 4..off + 6].copy_from_slice(&machine.to_le_bytes());
+        out
+    }
+
     #[test]
-    fn binary_magic_detection_separates_macos_linux_windows() {
-        assert!(matches_expected_binary_magic(
-            &[0xcf, 0xfa, 0xed, 0xfe],
-            BundleOs::Macos
+    fn macho_arch_header_rejects_cross_arch_core_poisoning() {
+        let arm64 = fake_macho_64_le(0x0100_000c);
+        let x64 = fake_macho_64_le(0x0100_0007);
+
+        assert!(matches_expected_binary_header(
+            &arm64,
+            BundleOs::Macos,
+            BundleArch::Aarch64
         ));
-        assert!(matches_expected_binary_magic(
-            &[0xca, 0xfe, 0xba, 0xbe],
-            BundleOs::Macos
+        assert!(!matches_expected_binary_header(
+            &arm64,
+            BundleOs::Macos,
+            BundleArch::X86_64
         ));
-        assert!(!matches_expected_binary_magic(b"\x7fELF", BundleOs::Macos));
-        assert!(matches_expected_binary_magic(b"\x7fELF", BundleOs::Linux));
-        assert!(!matches_expected_binary_magic(
-            &[0xcf, 0xfa, 0xed, 0xfe],
-            BundleOs::Linux
+        assert!(matches_expected_binary_header(
+            &x64,
+            BundleOs::Macos,
+            BundleArch::X86_64
         ));
-        assert!(matches_expected_binary_magic(b"MZ\x90\x00", BundleOs::Windows));
-        assert!(!matches_expected_binary_magic(
-            &[0xcf, 0xfa, 0xed, 0xfe],
-            BundleOs::Windows
+        assert!(!matches_expected_binary_header(
+            &x64,
+            BundleOs::Macos,
+            BundleArch::Aarch64
+        ));
+
+        // Universal Fat Mach-O (32-bit & 64-bit) containing both slices matches both targets
+        let universal = fake_fat_macho_be(&[0x0100_0007, 0x0100_000c], false);
+        assert!(matches_expected_binary_header(
+            &universal,
+            BundleOs::Macos,
+            BundleArch::Aarch64
+        ));
+        assert!(matches_expected_binary_header(
+            &universal,
+            BundleOs::Macos,
+            BundleArch::X86_64
+        ));
+
+        // Single-arch Fat Mach-O 64-bit with ARM64 only must NOT match X86_64
+        let arm_only_fat64 = fake_fat_macho_be(&[0x0100_000c], true);
+        assert!(matches_expected_binary_header(
+            &arm_only_fat64,
+            BundleOs::Macos,
+            BundleArch::Aarch64
+        ));
+        assert!(!matches_expected_binary_header(
+            &arm_only_fat64,
+            BundleOs::Macos,
+            BundleArch::X86_64
+        ));
+
+        // Java .class file (0xcafebabe, minor=0, major=61) must be rejected
+        let java_class = [0xca, 0xfe, 0xba, 0xbe, 0x00, 0x00, 0x00, 0x3d, 0, 0, 0, 0];
+        assert!(!matches_expected_binary_header(
+            &java_class,
+            BundleOs::Macos,
+            BundleArch::Aarch64
         ));
     }
 
     #[test]
-    fn target_triple_validation_prevents_cross_os_mismatch() {
-        assert!(ensure_bundle_target_compatible(
+    fn elf_and_pe_headers_verify_exact_cpu_machine() {
+        let elf_arm64 = fake_elf64_le(0x00b7);
+        let elf_x64 = fake_elf64_le(0x003e);
+
+        assert!(matches_expected_binary_header(
+            &elf_arm64,
             BundleOs::Linux,
-            Some("x86_64-unknown-linux-gnu")
-        )
-        .is_ok());
+            BundleArch::Aarch64
+        ));
+        assert!(!matches_expected_binary_header(
+            &elf_arm64,
+            BundleOs::Linux,
+            BundleArch::X86_64
+        ));
+        assert!(matches_expected_binary_header(
+            &elf_x64,
+            BundleOs::Linux,
+            BundleArch::X86_64
+        ));
+        assert!(!matches_expected_binary_header(
+            &elf_x64,
+            BundleOs::Linux,
+            BundleArch::Aarch64
+        ));
+        assert!(!matches_expected_binary_header(
+            &elf_x64,
+            BundleOs::Macos,
+            BundleArch::X86_64
+        ));
+
+        let pe_x64 = fake_pe64(0x8664, 0x100);
+        let pe_arm64 = fake_pe64(0xaa64, 0x180);
+
+        assert!(matches_expected_binary_header(
+            &pe_x64,
+            BundleOs::Windows,
+            BundleArch::X86_64
+        ));
+        assert!(!matches_expected_binary_header(
+            &pe_x64,
+            BundleOs::Windows,
+            BundleArch::Aarch64
+        ));
+        assert!(matches_expected_binary_header(
+            &pe_arm64,
+            BundleOs::Windows,
+            BundleArch::Aarch64
+        ));
+        assert!(!matches_expected_binary_header(
+            &pe_arm64,
+            BundleOs::Windows,
+            BundleArch::X86_64
+        ));
+        assert!(!matches_expected_binary_header(
+            b"MZ\x90\x00",
+            BundleOs::Windows,
+            BundleArch::X86_64
+        ));
+    }
+
+    #[test]
+    fn codesign_flags_enable_hardened_runtime_for_developer_id() {
+        assert_eq!(codesign_flag_args("-"), vec!["--force", "--sign", "-"]);
+        assert_eq!(
+            codesign_flag_args("Developer ID Application: CoreFlow (TEAMID)"),
+            vec![
+                "--force",
+                "--options",
+                "runtime",
+                "--timestamp",
+                "--sign",
+                "Developer ID Application: CoreFlow (TEAMID)",
+            ]
+        );
+    }
+
+    #[test]
+    fn target_triple_validation_prevents_cross_os_and_resolves_arch() {
+        assert_eq!(
+            ensure_bundle_target_compatible(BundleOs::Linux, Some("x86_64-unknown-linux-gnu"))
+                .unwrap(),
+            BundleArch::X86_64
+        );
+        assert_eq!(
+            ensure_bundle_target_compatible(BundleOs::Linux, Some("aarch64-unknown-linux-gnu"))
+                .unwrap(),
+            BundleArch::Aarch64
+        );
         assert!(ensure_bundle_target_compatible(
             BundleOs::Linux,
             Some("aarch64-apple-darwin")
         )
         .is_err());
+        assert_eq!(
+            ensure_bundle_target_compatible(BundleOs::Windows, Some("x86_64-pc-windows-msvc"))
+                .unwrap(),
+            BundleArch::X86_64
+        );
+        assert_eq!(
+            ensure_bundle_target_compatible(BundleOs::Windows, Some("aarch64-pc-windows-msvc"))
+                .unwrap(),
+            BundleArch::Aarch64
+        );
         assert!(ensure_bundle_target_compatible(
-            BundleOs::Windows,
-            Some("x86_64-pc-windows-msvc")
+            BundleOs::Linux,
+            Some("riscv64gc-unknown-linux-gnu")
         )
-        .is_ok());
+        .is_err());
         assert_eq!(BundleOs::Windows.exe_suffix(), ".exe");
         assert_eq!(BundleOs::Linux.exe_suffix(), "");
     }

@@ -2,7 +2,7 @@
 ; Compiles via ISCC.exe in GitHub Actions or local Windows builds.
 
 #ifndef MyAppVersion
-  #define MyAppVersion "0.1.2"
+  #define MyAppVersion "0.1.3"
 #endif
 #ifndef SourceDir
   #define SourceDir "..\..\target\bundle\coreflow-windows"
@@ -36,7 +36,7 @@ Compression=lzma2/max
 SolidCompression=yes
 WizardStyle=modern
 CloseApplications=yes
-CloseApplicationsFilter=*.exe
+CloseApplicationsFilter=coreflow-gui.exe,coreflow-service.exe
 RestartApplications=no
 UsedUserAreasWarning=no
 
@@ -88,6 +88,73 @@ Filename: "{app}\coreflow-gui.exe"; Description: "{cm:LaunchProgram,CoreFlow}"; 
 Filename: "{app}\coreflow-gui.exe"; Flags: nowait postinstall skipifnotsilent
 
 [Code]
+function IsLoopbackProxyEndpoint(ProxyVal: String): Boolean;
+var
+  LowerVal: String;
+begin
+  LowerVal := Lowercase(Trim(ProxyVal));
+  Result :=
+    (Pos('127.0.0.1:', LowerVal) > 0) or
+    (Pos('localhost:', LowerVal) > 0) or
+    (Pos('[::1]:', LowerVal) > 0);
+end;
+
+procedure ClearResidualUserLoopbackProxies();
+var
+  Sids: TArrayOfString;
+  I: Integer;
+  Sid: String;
+  InetKey: String;
+  ProxyEnabled: Cardinal;
+  ProxyServer: String;
+begin
+  { When UAC elevates Uninstall to a separate Administrator account, HKCU points to the
+    Admin profile rather than the interactive desktop user. Sweep loaded HKU user hives
+    to ensure no interactive user is stranded with a dead loopback WinINet proxy. }
+  if RegGetSubkeyNames(HKEY_USERS, '', Sids) then
+  begin
+    for I := 0 to GetArrayLength(Sids) - 1 do
+    begin
+      Sid := Sids[I];
+      if (Pos('S-1-5-21-', Sid) = 1) and (Pos('_Classes', Sid) = 0) then
+      begin
+        InetKey := Sid + '\Software\Microsoft\Windows\CurrentVersion\Internet Settings';
+        if RegQueryDWordValue(HKEY_USERS, InetKey, 'ProxyEnable', ProxyEnabled) and (ProxyEnabled <> 0) then
+        begin
+          if RegQueryStringValue(HKEY_USERS, InetKey, 'ProxyServer', ProxyServer) and IsLoopbackProxyEndpoint(ProxyServer) then
+          begin
+            RegWriteDWordValue(HKEY_USERS, InetKey, 'ProxyEnable', 0);
+            RegDeleteValue(HKEY_USERS, InetKey, 'ProxyServer');
+          end;
+        end;
+      end;
+    end;
+  end;
+end;
+
+procedure RunNetworkRecovery(ServiceExe: String);
+var
+  ResultCode: Integer;
+begin
+  if FileExists(ServiceExe) then
+  begin
+    { During Setup/Upgrade, also invoke recovery in the original non-elevated user context
+      so %APPDATA%\CoreFlow\state\network_snapshot.json and HKCU WinINet are restored cleanly
+      even when UAC elevated into a separate Administrator account. }
+    if not IsUninstaller then
+    begin
+      ExecAsOriginalUser(ServiceExe, '--recover-network', '', SW_HIDE, ewWaitUntilTerminated, ResultCode);
+    end;
+    Exec(ServiceExe, '--recover-network', '', SW_HIDE, ewWaitUntilTerminated, ResultCode);
+    Sleep(200);
+  end;
+
+  if IsUninstaller then
+  begin
+    ClearResidualUserLoopbackProxies();
+  end;
+end;
+
 procedure StopCoreFlowProcesses(RecoverNetwork: Boolean);
 var
   ResultCode: Integer;
@@ -95,25 +162,36 @@ var
   ServiceExe: String;
 begin
   TaskkillPath := ExpandConstant('{sys}\taskkill.exe');
-  Exec(TaskkillPath, '/F /IM coreflow-gui.exe', '', SW_HIDE, ewWaitUntilTerminated, ResultCode);
-  Exec(TaskkillPath, '/F /T /IM coreflow-service.exe', '', SW_HIDE, ewWaitUntilTerminated, ResultCode);
-  Sleep(400);
+  ServiceExe := ExpandConstant('{app}\coreflow-service.exe');
 
+  { 1. Stop GUI first so it does not auto-respawn coreflow-service during shutdown }
+  Exec(TaskkillPath, '/IM coreflow-gui.exe', '', SW_HIDE, ewWaitUntilTerminated, ResultCode);
+  Sleep(150);
+  Exec(TaskkillPath, '/F /IM coreflow-gui.exe', '', SW_HIDE, ewWaitUntilTerminated, ResultCode);
+
+  { 2. Request graceful service stop & restore WinINet/DNS snapshot BEFORE force-terminating }
+  Exec(TaskkillPath, '/IM coreflow-service.exe', '', SW_HIDE, ewWaitUntilTerminated, ResultCode);
+  Sleep(300);
   if RecoverNetwork then
   begin
-    ServiceExe := ExpandConstant('{app}\coreflow-service.exe');
-    if FileExists(ServiceExe) then
-    begin
-      Exec(ServiceExe, '--recover-network', '', SW_HIDE, ewWaitUntilTerminated, ResultCode);
-      Sleep(200);
-    end;
+    RunNetworkRecovery(ServiceExe);
+  end;
+
+  { 3. Force-terminate any remaining service/sidecar tree so binary & wintun.dll locks are released }
+  Exec(TaskkillPath, '/F /T /IM coreflow-service.exe', '', SW_HIDE, ewWaitUntilTerminated, ResultCode);
+  Sleep(300);
+
+  { 4. Final idempotent recovery pass in case a dirty snapshot remained at termination time }
+  if RecoverNetwork then
+  begin
+    RunNetworkRecovery(ServiceExe);
   end;
 end;
 
 function PrepareToInstall(var NeedsRestart: Boolean): String;
 begin
-  { Cleanly stop running GUI & background service + sidecar tree before in-place upgrade }
-  StopCoreFlowProcesses(False);
+  { Restore system proxy & cleanly stop running GUI + background service + sidecars before upgrade }
+  StopCoreFlowProcesses(True);
   Result := '';
 end;
 

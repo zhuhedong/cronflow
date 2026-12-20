@@ -1,5 +1,9 @@
 #![allow(dead_code)]
 
+use coreflow_ir::{
+    EngineMode, ProxyGroupKind, ProxyRunState, RoutingMode, ServiceUnlockStatus,
+    SubscriptionImportMode, TrafficRuleKind,
+};
 use serde::{Deserialize, Serialize};
 
 /// Supported UI display languages for live switching in `CoreFlowApp`.
@@ -311,6 +315,89 @@ pub const fn strings(lang: UiLang) -> &'static UiStrings {
     match lang {
         UiLang::ZhCn => &ZH_CN,
         UiLang::EnUs => &EN_US,
+    }
+}
+
+pub const fn routing_mode_label(lang: UiLang, mode: RoutingMode) -> &'static str {
+    match mode {
+        RoutingMode::Rule => tr(lang, "规则模式", "Rule"),
+        RoutingMode::Global => tr(lang, "全局代理", "Global"),
+        RoutingMode::Direct => tr(lang, "全局直连", "Direct"),
+    }
+}
+
+pub const fn engine_mode_label(lang: UiLang, mode: EngineMode) -> &'static str {
+    match mode {
+        EngineMode::UtunSplit => tr(lang, "方案 A · TUN 虚拟网卡分流", "TUN Split Tunnel"),
+        EngineMode::SystemProxy => tr(lang, "轻量模式 · 系统代理", "System Proxy"),
+        EngineMode::NeAppProxy => tr(lang, "方案 B · NE 透明代理", "Network Extension"),
+        EngineMode::WinDivert => tr(lang, "方案 B · Windows 驱动分流", "Windows Driver Split"),
+    }
+}
+
+pub const fn proxy_state_label(lang: UiLang, state: ProxyRunState) -> &'static str {
+    match state {
+        ProxyRunState::Running => tr(lang, "运行中", "Running"),
+        ProxyRunState::Starting => tr(lang, "启动中", "Starting"),
+        ProxyRunState::Reconciling => tr(lang, "热重载中", "Reloading"),
+        ProxyRunState::Stopping => tr(lang, "停止中", "Stopping"),
+        ProxyRunState::Stopped => tr(lang, "已停止", "Stopped"),
+        ProxyRunState::Degraded => tr(lang, "异常降级", "Degraded"),
+    }
+}
+
+pub const fn proxy_group_kind_label(lang: UiLang, kind: ProxyGroupKind) -> &'static str {
+    match kind {
+        ProxyGroupKind::Select => tr(lang, "手动选择 (Select)", "Manual Select"),
+        ProxyGroupKind::UrlTest => tr(lang, "自动测速 (URL-Test)", "URL-Test (Auto)"),
+        ProxyGroupKind::Fallback => tr(lang, "故障转移 (Fallback)", "Fallback"),
+        ProxyGroupKind::LoadBalance => tr(lang, "负载均衡 (Load-Balance)", "Load-Balance"),
+        ProxyGroupKind::Smart => tr(lang, "智能优选 (Smart)", "Smart (LightGBM)"),
+    }
+}
+
+pub const fn import_mode_label(lang: UiLang, mode: SubscriptionImportMode) -> &'static str {
+    match mode {
+        SubscriptionImportMode::FullTopology => {
+            tr(lang, "完整拓扑 (节点+策略组+分流规则)", "Full Topology (Nodes+Groups+Rules)")
+        }
+        SubscriptionImportMode::NodesOnly => tr(lang, "仅提取节点", "Nodes Only"),
+    }
+}
+
+pub const fn unlock_status_label(lang: UiLang, st: ServiceUnlockStatus) -> &'static str {
+    match st {
+        ServiceUnlockStatus::Unlocked => tr(lang, "已解锁", "Unlocked"),
+        ServiceUnlockStatus::Restricted => tr(lang, "受限", "Restricted"),
+        ServiceUnlockStatus::Failed => tr(lang, "失败", "Failed"),
+    }
+}
+
+pub fn traffic_rule_kind_label(lang: UiLang, kind: TrafficRuleKind) -> &'static str {
+    match lang {
+        UiLang::ZhCn => kind.display_name(),
+        UiLang::EnUs => match kind {
+            TrafficRuleKind::Domain => "Exact Domain (DOMAIN)",
+            TrafficRuleKind::DomainSuffix => "Domain Suffix (DOMAIN-SUFFIX)",
+            TrafficRuleKind::DomainKeyword => "Domain Keyword (DOMAIN-KEYWORD)",
+            TrafficRuleKind::DomainRegex => "Domain Regex (DOMAIN-REGEX)",
+            TrafficRuleKind::DomainWildcard => "Domain Wildcard (DOMAIN-WILDCARD)",
+            TrafficRuleKind::IpCidr => "Dest CIDR (IP-CIDR)",
+            TrafficRuleKind::SrcIpCidr => "Source CIDR (SRC-IP-CIDR)",
+            TrafficRuleKind::IpSuffix => "IP Suffix (IP-SUFFIX)",
+            TrafficRuleKind::GeoSite => "GeoSite Category (GEOSITE)",
+            TrafficRuleKind::GeoIp => "GeoIP Country (GEOIP)",
+            TrafficRuleKind::IpAsn => "Autonomous System (IP-ASN)",
+            TrafficRuleKind::DstPort => "Dest Port (DST-PORT)",
+            TrafficRuleKind::SrcPort => "Source Port (SRC-PORT)",
+            TrafficRuleKind::Network => "Transport Protocol (NETWORK)",
+            TrafficRuleKind::ProcessName => "Process Name (PROCESS-NAME)",
+            TrafficRuleKind::ProcessPath => "Process Path (PROCESS-PATH)",
+            TrafficRuleKind::RuleSet => "Rule-Set (RULE-SET)",
+            TrafficRuleKind::LogicalAnd => "Compound AND",
+            TrafficRuleKind::LogicalOr => "Compound OR",
+            TrafficRuleKind::LogicalNot => "Compound NOT",
+        },
     }
 }
 

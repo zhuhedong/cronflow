@@ -9,12 +9,17 @@ pub const LAUNCH_AGENT_LABEL: &str = "com.coreflow.gui";
 /// LaunchAgent filename inside `~/Library/LaunchAgents/`.
 pub const LAUNCH_AGENT_PLIST_NAME: &str = "com.coreflow.gui.plist";
 
-/// Canonical packaged executable path when installed in `/Applications/CoreFlow.app`.
+/// XDG autostart filename inside `~/.config/autostart/`.
+pub const LINUX_AUTOSTART_DESKTOP_NAME: &str = "coreflow.desktop";
+
+/// Canonical packaged executable paths on macOS and Linux.
 pub const PACKAGED_APP_EXECUTABLE: &str = "/Applications/CoreFlow.app/Contents/MacOS/coreflow-gui";
 pub const PACKAGED_SERVICE_EXECUTABLE: &str =
     "/Applications/CoreFlow.app/Contents/MacOS/coreflow-service";
 pub const INSTALLED_DAEMON_EXECUTABLE: &str =
     "/Library/Application Support/CoreFlow/bin/coreflow-service";
+pub const LINUX_OPT_GUI_EXECUTABLE: &str = "/opt/coreflow/coreflow-gui";
+pub const LINUX_OPT_SERVICE_EXECUTABLE: &str = "/opt/coreflow/coreflow-service";
 
 #[cfg(target_os = "macos")]
 const NS_APPLICATION_ACTIVATION_POLICY_REGULAR: isize = 0;
@@ -35,7 +40,7 @@ unsafe extern "C" {
     fn objc_msgSend();
 }
 
-/// Returns the user-level LaunchAgent plist path:
+/// Returns the user-level LaunchAgent plist path on macOS:
 /// `~/Library/LaunchAgents/com.coreflow.gui.plist`.
 pub fn launch_agent_plist_path() -> Result<PathBuf, String> {
     let home = dirs::home_dir()
@@ -47,31 +52,60 @@ pub fn launch_agent_plist_path() -> Result<PathBuf, String> {
         .join(LAUNCH_AGENT_PLIST_NAME))
 }
 
-/// Resolves the executable path to register in the LaunchAgent plist.
-/// Prefers the currently running binary when already launched from inside a `.app` bundle,
-/// then `/Applications/CoreFlow.app` or `~/Applications/CoreFlow.app`, falling back to `current_exe()`.
+/// Returns the XDG autostart `.desktop` path on Linux/BSD:
+/// `${XDG_CONFIG_HOME:-~/.config}/autostart/coreflow.desktop`.
+pub fn linux_autostart_desktop_path() -> Result<PathBuf, String> {
+    let cfg_root = std::env::var_os("XDG_CONFIG_HOME")
+        .filter(|v| !v.is_empty())
+        .map(PathBuf::from)
+        .or_else(dirs::config_dir)
+        .or_else(|| dirs::home_dir().map(|h| h.join(".config")))
+        .ok_or_else(|| "unable to determine XDG config directory".to_string())?;
+    Ok(cfg_root.join("autostart").join(LINUX_AUTOSTART_DESKTOP_NAME))
+}
+
+/// Resolves the GUI executable path to register for autostart on the current platform.
 pub fn resolve_gui_executable_path() -> Result<PathBuf, String> {
-    if let Ok(cur) = std::env::current_exe() {
-        let cur_str = cur.to_string_lossy();
-        if cur_str.contains(".app/Contents/MacOS/") && cur.is_file() {
+    #[cfg(target_os = "macos")]
+    {
+        if let Ok(cur) = std::env::current_exe() {
+            let cur_str = cur.to_string_lossy();
+            if cur_str.contains(".app/Contents/MacOS/") && cur.is_file() {
+                return Ok(cur);
+            }
+        }
+        let system_app = Path::new(PACKAGED_APP_EXECUTABLE);
+        if system_app.is_file() {
+            return Ok(system_app.to_path_buf());
+        }
+        if let Some(home) = dirs::home_dir() {
+            let user_app = home
+                .join("Applications")
+                .join("CoreFlow.app")
+                .join("Contents")
+                .join("MacOS")
+                .join("coreflow-gui");
+            if user_app.is_file() {
+                return Ok(user_app);
+            }
+        }
+    }
+
+    #[cfg(target_os = "linux")]
+    {
+        if let Ok(cur) = std::env::current_exe()
+            && cur.is_file()
+        {
             return Ok(cur);
         }
-    }
-    let system_app = Path::new(PACKAGED_APP_EXECUTABLE);
-    if system_app.is_file() {
-        return Ok(system_app.to_path_buf());
-    }
-    if let Some(home) = dirs::home_dir() {
-        let user_app = home
-            .join("Applications")
-            .join("CoreFlow.app")
-            .join("Contents")
-            .join("MacOS")
-            .join("coreflow-gui");
-        if user_app.is_file() {
-            return Ok(user_app);
+        for p in [LINUX_OPT_GUI_EXECUTABLE, "/usr/bin/coreflow-gui"] {
+            let cand = Path::new(p);
+            if cand.is_file() {
+                return Ok(cand.to_path_buf());
+            }
         }
     }
+
     std::env::current_exe().map_err(|e| format!("failed to resolve current executable path: {e}"))
 }
 
@@ -82,14 +116,38 @@ pub enum PrivilegedSetupAction {
 }
 
 impl PrivilegedSetupAction {
-    pub fn cli_flag(self) -> &'static str {
+    pub const fn macos_cli_flag(self) -> &'static str {
         match self {
             Self::Install => "--install-launchd",
             Self::Uninstall => "--uninstall-launchd",
         }
     }
 
-    pub fn prompt(self) -> &'static str {
+    pub const fn linux_cli_flag(self) -> &'static str {
+        match self {
+            Self::Install => "--install-systemd",
+            Self::Uninstall => "--uninstall-systemd",
+        }
+    }
+
+    pub const fn windows_cli_flag(self) -> &'static str {
+        match self {
+            Self::Install => "--install-service",
+            Self::Uninstall => "--uninstall-service",
+        }
+    }
+
+    pub const fn cli_flag(self) -> &'static str {
+        if cfg!(target_os = "macos") {
+            self.macos_cli_flag()
+        } else if cfg!(target_os = "windows") {
+            self.windows_cli_flag()
+        } else {
+            self.linux_cli_flag()
+        }
+    }
+
+    pub const fn prompt(self) -> &'static str {
         match self {
             Self::Install => "CoreFlow 需要管理员权限以安装并启用 TUN 虚拟网卡全局分流守护服务",
             Self::Uninstall => "CoreFlow 需要管理员权限以停止并卸载系统级 TUN 守护服务",
@@ -97,15 +155,25 @@ impl PrivilegedSetupAction {
     }
 }
 
-/// Locates and validates the `coreflow-service` binary.
-/// On uninstall, prefers the installed root daemon binary first; rejects paths with control characters.
+/// Locates and validates the `coreflow-service` binary across macOS, Linux, and Windows.
+/// On uninstall, prefers the installed system daemon binary first; rejects paths with control characters.
 pub fn resolve_service_executable_for_action(
     action: PrivilegedSetupAction,
 ) -> Result<PathBuf, String> {
     let mut candidates = Vec::new();
+
+    #[cfg(target_os = "macos")]
     if action == PrivilegedSetupAction::Uninstall {
         candidates.push(PathBuf::from(INSTALLED_DAEMON_EXECUTABLE));
     }
+
+    #[cfg(target_os = "linux")]
+    if action == PrivilegedSetupAction::Uninstall {
+        candidates.push(PathBuf::from(LINUX_OPT_SERVICE_EXECUTABLE));
+        candidates.push(PathBuf::from("/usr/lib/coreflow/coreflow-service"));
+        candidates.push(PathBuf::from("/usr/local/bin/coreflow-service"));
+    }
+
     if let Ok(cur) = std::env::current_exe()
         && let Some(dir) = cur.parent()
     {
@@ -116,12 +184,39 @@ pub fn resolve_service_executable_for_action(
         };
         candidates.push(dir.join(bin_name));
     }
-    candidates.push(PathBuf::from(PACKAGED_SERVICE_EXECUTABLE));
-    if let Some(home) = dirs::home_dir() {
-        candidates.push(home.join("Applications/CoreFlow.app/Contents/MacOS/coreflow-service"));
+
+    #[cfg(target_os = "macos")]
+    {
+        candidates.push(PathBuf::from(PACKAGED_SERVICE_EXECUTABLE));
+        if let Some(home) = dirs::home_dir() {
+            candidates.push(home.join("Applications/CoreFlow.app/Contents/MacOS/coreflow-service"));
+        }
+        if action == PrivilegedSetupAction::Install {
+            candidates.push(PathBuf::from(INSTALLED_DAEMON_EXECUTABLE));
+        }
     }
-    if action == PrivilegedSetupAction::Install {
-        candidates.push(PathBuf::from(INSTALLED_DAEMON_EXECUTABLE));
+
+    #[cfg(target_os = "linux")]
+    {
+        candidates.push(PathBuf::from(LINUX_OPT_SERVICE_EXECUTABLE));
+        candidates.push(PathBuf::from("/usr/lib/coreflow/coreflow-service"));
+        candidates.push(PathBuf::from("/usr/local/bin/coreflow-service"));
+        candidates.push(PathBuf::from("/usr/bin/coreflow-service"));
+    }
+
+    #[cfg(target_os = "windows")]
+    {
+        if let Some(pf) = std::env::var_os("ProgramFiles") {
+            candidates.push(PathBuf::from(pf).join("CoreFlow").join("coreflow-service.exe"));
+        }
+        if let Some(local) = std::env::var_os("LOCALAPPDATA") {
+            candidates.push(
+                PathBuf::from(local)
+                    .join("Programs")
+                    .join("CoreFlow")
+                    .join("coreflow-service.exe"),
+            );
+        }
     }
 
     for cand in candidates {
@@ -138,8 +233,7 @@ pub fn resolve_service_executable_for_action(
     Err("未找到有效的 coreflow-service 二进制文件，请先编译或安装完整应用包".to_string())
 }
 
-/// Locates the `coreflow-service` binary adjacent to the running GUI executable, inside `.app`,
-/// or in `/Library/Application Support/CoreFlow/bin/coreflow-service`.
+/// Locates the `coreflow-service` binary adjacent to the running GUI executable or in standard install paths.
 pub fn resolve_service_executable_path() -> Result<PathBuf, String> {
     resolve_service_executable_for_action(PrivilegedSetupAction::Install)
 }
@@ -175,8 +269,10 @@ pub fn try_autostart_user_daemon() -> bool {
     cmd.spawn().is_ok()
 }
 
-/// Installs (or uninstalls) the root LaunchDaemon via macOS native Administrator authentication
-/// dialog (`osascript` reading script via stdin -> SecurityAgent Touch ID / Password sheet) or Linux `pkexec`.
+/// Installs (or uninstalls) the privileged system daemon via OS-native elevation:
+/// - macOS: `osascript` SecurityAgent Touch ID / Password dialog (`--install-launchd` / `--uninstall-launchd`)
+/// - Linux: Polkit `pkexec` (`--install-systemd` / `--uninstall-systemd`)
+/// - Windows: UAC `RunAs` elevation (`--install-service` / `--uninstall-service`)
 pub fn run_privileged_daemon_setup(install: bool) -> Result<String, String> {
     let action = if install {
         PrivilegedSetupAction::Install
@@ -226,20 +322,53 @@ pub fn run_privileged_daemon_setup(install: bool) -> Result<String, String> {
     {
         let status = std::process::Command::new("pkexec")
             .arg(&service_bin)
-            .arg(action.cli_flag())
+            .arg(action.linux_cli_flag())
             .status()
             .map_err(|e| format!("调用 pkexec 授权失败: {e}"))?;
         if status.success() {
-            Ok("已完成守护服务授权配置".to_string())
+            Ok(if install {
+                "已通过 Polkit 安装并启动 CoreFlow systemd 提权守护服务（TUN 就绪）".to_string()
+            } else {
+                "已停止并卸载 CoreFlow systemd 守护服务".to_string()
+            })
         } else {
             Err(format!("pkexec 退出状态码: {status}"))
         }
     }
 
-    #[cfg(not(any(target_os = "macos", target_os = "linux")))]
+    #[cfg(target_os = "windows")]
+    {
+        use std::os::windows::process::CommandExt;
+        const CREATE_NO_WINDOW: u32 = 0x0800_0000;
+        let raw_bin = service_bin.to_string_lossy();
+        if raw_bin.chars().any(|c| c.is_control()) {
+            return Err("安全拒绝：守护服务路径包含非法控制字符".to_string());
+        }
+        let ps_quoted = raw_bin.replace('\'', "''");
+        let flag = action.windows_cli_flag();
+        let ps_cmd = format!(
+            "$p = Start-Process -FilePath '{ps_quoted}' -ArgumentList '{flag}' -Verb RunAs -PassThru -Wait; exit $p.ExitCode"
+        );
+        let status = std::process::Command::new("powershell.exe")
+            .args(["-NoProfile", "-NonInteractive", "-WindowStyle", "Hidden", "-Command", &ps_cmd])
+            .creation_flags(CREATE_NO_WINDOW)
+            .status()
+            .map_err(|e| format!("拉起 Windows UAC 授权失败: {e}"))?;
+        if status.success() {
+            Ok(if install {
+                "已通过 UAC 安装并启动 CoreFlow Windows 提权系统服务（Wintun 就绪）".to_string()
+            } else {
+                "已停止并卸载 CoreFlow Windows 系统服务".to_string()
+            })
+        } else {
+            Err(format!("Windows 服务提权配置未完成 (exit={status})"))
+        }
+    }
+
+    #[cfg(not(any(target_os = "macos", target_os = "linux", target_os = "windows")))]
     {
         let _ = (service_bin, action);
-        Err("当前系统请以管理员身份运行安装程序".to_string())
+        Err("当前平台暂不支持自动提权安装守护服务".to_string())
     }
 }
 
@@ -252,7 +381,7 @@ pub fn build_osascript_admin_command(
         return Err("安全拒绝：守护服务路径包含非法控制字符".to_string());
     }
     let single_quoted_bin = format!("'{}'", raw.replace('\'', "'\\''"));
-    let shell_cmd = format!("{single_quoted_bin} {}", action.cli_flag());
+    let shell_cmd = format!("{single_quoted_bin} {}", action.macos_cli_flag());
     let applescript_escaped = shell_cmd.replace('\\', "\\\\").replace('"', "\\\"");
     let prompt = action.prompt();
     Ok(format!(
@@ -261,8 +390,9 @@ pub fn build_osascript_admin_command(
 }
 
 /// Enables or disables Launch at Login:
-/// - macOS: `~/Library/LaunchAgents/com.coreflow.gui.plist` (works on unnotarized builds without root).
-/// - Windows: `HKCU\Software\Microsoft\Windows\CurrentVersion\Run` (`CoreFlow` value).
+/// - macOS: `~/Library/LaunchAgents/com.coreflow.gui.plist`
+/// - Linux/BSD: `${XDG_CONFIG_HOME:-~/.config}/autostart/coreflow.desktop`
+/// - Windows: `HKCU\Software\Microsoft\Windows\CurrentVersion\Run` (`CoreFlow` value)
 pub fn set_launch_at_login(enabled: bool) -> Result<PathBuf, String> {
     #[cfg(target_os = "windows")]
     {
@@ -290,7 +420,6 @@ pub fn set_launch_at_login(enabled: bool) -> Result<PathBuf, String> {
                 .creation_flags(CREATE_NO_WINDOW)
                 .status()
                 .map_err(|e| format!("移除 Windows 开机自启注册表失败: {e}"))?;
-            // Exit code 1 simply means the value was already absent.
             if st.success() || !is_launch_at_login_enabled() {
                 return Ok(exe_path);
             }
@@ -302,16 +431,24 @@ pub fn set_launch_at_login(enabled: bool) -> Result<PathBuf, String> {
         Ok(exe_path)
     }
 
-    #[cfg(not(target_os = "windows"))]
+    #[cfg(target_os = "macos")]
     {
         let plist_path = launch_agent_plist_path()?;
         let exe_path = resolve_gui_executable_path()?;
         set_launch_at_login_at_path(&plist_path, &exe_path, enabled)?;
         Ok(plist_path)
     }
+
+    #[cfg(not(any(target_os = "macos", target_os = "windows")))]
+    {
+        let desktop_path = linux_autostart_desktop_path()?;
+        let exe_path = resolve_gui_executable_path()?;
+        set_linux_autostart_at_path(&desktop_path, &exe_path, enabled)?;
+        Ok(desktop_path)
+    }
 }
 
-/// Checks whether Launch at Login is currently enabled on macOS (LaunchAgent) or Windows (HKCU Run).
+/// Checks whether Launch at Login is currently enabled on macOS, Linux, or Windows.
 pub fn is_launch_at_login_enabled() -> bool {
     #[cfg(target_os = "windows")]
     {
@@ -328,20 +465,24 @@ pub fn is_launch_at_login_enabled() -> bool {
             .unwrap_or(false)
     }
 
-    #[cfg(not(target_os = "windows"))]
+    #[cfg(target_os = "macos")]
     {
         let Ok(plist_path) = launch_agent_plist_path() else {
             return false;
         };
         is_launch_at_login_enabled_at_path(&plist_path)
     }
+
+    #[cfg(not(any(target_os = "macos", target_os = "windows")))]
+    {
+        let Ok(desktop_path) = linux_autostart_desktop_path() else {
+            return false;
+        };
+        is_linux_autostart_enabled_at_path(&desktop_path)
+    }
 }
 
 /// Dynamically shows or hides the macOS Dock icon at runtime without restarting the app.
-///
-/// - `hidden = false`: `NSApplicationActivationPolicyRegular` (`0`) — standard Dock + Menu Bar app.
-/// - `hidden = true`: `NSApplicationActivationPolicyAccessory` (`1`) — hides Dock icon while keeping
-///   Menu Bar tray icon and GPUI windows fully interactive.
 pub fn set_dock_icon_hidden(hidden: bool) {
     #[cfg(target_os = "macos")]
     {
@@ -443,6 +584,56 @@ fn is_launch_at_login_enabled_at_path(plist_path: &Path) -> bool {
     plist_has_run_at_load_true(&content)
 }
 
+fn set_linux_autostart_at_path(
+    desktop_path: &Path,
+    exe_path: &Path,
+    enabled: bool,
+) -> Result<(), String> {
+    if enabled {
+        if let Some(parent) = desktop_path.parent() {
+            fs::create_dir_all(parent).map_err(|e| {
+                format!(
+                    "failed to create XDG autostart directory {}: {e}",
+                    parent.display()
+                )
+            })?;
+        }
+        let clean_exe: String = exe_path
+            .to_string_lossy()
+            .chars()
+            .filter(|c| !c.is_control())
+            .collect();
+        let escaped_exe = clean_exe.replace('\\', "\\\\").replace('"', "\\\"");
+        let desktop_entry = format!(
+            "[Desktop Entry]\nType=Application\nName=CoreFlow\nComment=Cross-Platform Native Proxy Client\nExec=\"{escaped_exe}\"\nIcon=/opt/coreflow/coreflow.svg\nStartupWMClass=coreflow-gui\nTerminal=false\nX-GNOME-Autostart-enabled=true\n"
+        );
+        fs::write(desktop_path, desktop_entry.as_bytes()).map_err(|e| {
+            format!(
+                "failed to write XDG autostart file {}: {e}",
+                desktop_path.display()
+            )
+        })?;
+    } else if desktop_path.exists() {
+        fs::remove_file(desktop_path).map_err(|e| {
+            format!(
+                "failed to remove XDG autostart file {}: {e}",
+                desktop_path.display()
+            )
+        })?;
+    }
+    Ok(())
+}
+
+fn is_linux_autostart_enabled_at_path(desktop_path: &Path) -> bool {
+    let Ok(content) = fs::read_to_string(desktop_path) else {
+        return false;
+    };
+    content.contains("[Desktop Entry]")
+        && !content
+            .lines()
+            .any(|l| l.trim().eq_ignore_ascii_case("Hidden=true") || l.trim().eq_ignore_ascii_case("X-GNOME-Autostart-enabled=false"))
+}
+
 fn build_launch_agent_plist_xml(exe_path: &Path) -> String {
     let escaped_exe = escape_xml(&exe_path.to_string_lossy());
     format!(
@@ -525,6 +716,29 @@ mod tests {
     }
 
     #[test]
+    fn test_linux_xdg_autostart_roundtrip() {
+        let tmp_dir = std::env::temp_dir().join(format!(
+            "coreflow_linux_autostart_test_{}",
+            std::process::id()
+        ));
+        let _ = fs::remove_dir_all(&tmp_dir);
+        let desktop_path = tmp_dir.join(LINUX_AUTOSTART_DESKTOP_NAME);
+        let exe_path = Path::new("/opt/coreflow/coreflow-gui");
+
+        assert!(!is_linux_autostart_enabled_at_path(&desktop_path));
+        set_linux_autostart_at_path(&desktop_path, exe_path, true).expect("enable xdg autostart");
+        assert!(is_linux_autostart_enabled_at_path(&desktop_path));
+
+        let text = fs::read_to_string(&desktop_path).expect("read desktop file");
+        assert!(text.contains("Exec=\"/opt/coreflow/coreflow-gui\""));
+        assert!(text.contains("X-GNOME-Autostart-enabled=true"));
+
+        set_linux_autostart_at_path(&desktop_path, exe_path, false).expect("disable xdg autostart");
+        assert!(!is_linux_autostart_enabled_at_path(&desktop_path));
+        let _ = fs::remove_dir_all(&tmp_dir);
+    }
+
+    #[test]
     fn test_osascript_rejects_control_chars_and_uses_distinct_prompts() {
         let bad = Path::new("/tmp/bad\nbin");
         assert!(build_osascript_admin_command(bad, PrivilegedSetupAction::Install).is_err());
@@ -535,6 +749,9 @@ mod tests {
         assert!(inst.contains("--install-launchd"));
         assert!(uninst.contains("--uninstall-launchd"));
         assert_ne!(inst, uninst);
+        assert_eq!(PrivilegedSetupAction::Install.linux_cli_flag(), "--install-systemd");
+        assert_eq!(PrivilegedSetupAction::Uninstall.linux_cli_flag(), "--uninstall-systemd");
+        assert_eq!(PrivilegedSetupAction::Install.windows_cli_flag(), "--install-service");
     }
 
     #[test]

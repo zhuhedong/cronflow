@@ -16,6 +16,7 @@ use gpui_kit::*;
 use uuid::Uuid;
 
 use crate::app::CoreFlowApp;
+use crate::i18n::{UiLang, tr};
 use crate::kubai::{KubaiHoverExt as _, KubaiIcon, KubaiIconName};
 use crate::views::{alert_banner, btn_icon, btn_icon_muted, btn_icon_primary};
 
@@ -118,6 +119,7 @@ pub struct NodeEditorState {
     pub tuic_cc: String,
     pub tuic_udp_mode: String,
     pub tuic_zero_rtt: bool,
+    pub tuic_disable_sni: bool,
 
     // AnyTLS
     pub anytls_idle_check_input: Entity<InputState>,
@@ -140,6 +142,7 @@ pub struct NodeEditorState {
     // SSH
     pub ssh_user_input: Entity<InputState>,
     pub ssh_private_key_input: Entity<InputState>,
+    pub ssh_key_passphrase_input: Entity<InputState>,
     pub ssh_host_key_input: Entity<InputState>,
 
     // SSR / Snell / Hysteria v1 / Mieru
@@ -257,6 +260,7 @@ impl NodeEditorState {
             tuic_cc: "bbr".to_string(),
             tuic_udp_mode: "native".to_string(),
             tuic_zero_rtt: false,
+            tuic_disable_sni: false,
             anytls_idle_check_input: make_input("30", "空闲检测间隔（秒，可选）", window, cx),
             anytls_idle_timeout_input: make_input("30", "空闲会话超时（秒，可选）", window, cx),
             anytls_min_idle_input: make_input("0", "最小保持空闲连接数（可选）", window, cx),
@@ -271,6 +275,7 @@ impl NodeEditorState {
             wg_reserved_input: make_input("", "Reserved 三字节，如 1,2,3（可选）", window, cx),
             ssh_user_input: make_input("root", "SSH 登录用户名", window, cx),
             ssh_private_key_input: make_masked_input("", "OpenSSH 私钥 PEM 内容（可选）", window, cx),
+            ssh_key_passphrase_input: make_masked_input("", "SSH 私钥口令 Passphrase（可选）", window, cx),
             ssh_host_key_input: make_input("", "服务端 HostKey 指纹（可选）", window, cx),
             ssr_protocol_input: make_input("origin", "SSR 协议插件，如 auth_aes128_md5", window, cx),
             ssr_protocol_param_input: make_input("", "协议参数 protocol-param（可选）", window, cx),
@@ -417,6 +422,7 @@ impl NodeEditorState {
                 st.tuic_cc = cfg.congestion_control.clone();
                 st.tuic_udp_mode = cfg.udp_relay_mode.clone();
                 st.tuic_zero_rtt = cfg.zero_rtt;
+                st.tuic_disable_sni = cfg.disable_sni;
                 st.populate_tls(&cfg.tls, window, cx);
             }
             ProtocolConfig::AnyTls(cfg) => {
@@ -521,6 +527,12 @@ impl NodeEditorState {
                     window,
                     cx,
                 );
+                st.ssh_key_passphrase_input = make_masked_input(
+                    cfg.private_key_passphrase.as_deref().unwrap_or(""),
+                    "SSH 私钥口令（可选）",
+                    window,
+                    cx,
+                );
                 st.ssh_host_key_input = make_input(
                     cfg.host_key.as_deref().unwrap_or(""),
                     "HostKey（可选）",
@@ -548,7 +560,7 @@ impl NodeEditorState {
             }
             ProtocolConfig::Snell(cfg) => {
                 st.password_input = make_masked_input(&cfg.psk, "Snell PSK", window, cx);
-                st.snell_version = cfg.version.clamp(1, 5);
+                st.snell_version = cfg.version.clamp(3, 5);
                 st.snell_obfs_mode_input = make_input(
                     cfg.obfs_mode.as_deref().unwrap_or(""),
                     "混淆模式",
@@ -824,6 +836,7 @@ impl NodeEditorState {
                     congestion_control: self.tuic_cc.clone(),
                     udp_relay_mode: self.tuic_udp_mode.clone(),
                     zero_rtt: self.tuic_zero_rtt,
+                    disable_sni: self.tuic_disable_sni,
                     tls,
                 })
             }
@@ -965,11 +978,14 @@ impl NodeEditorState {
                 if password.is_none() && private_key.is_none() {
                     return Err("SSH 节点必须填写登录密码或 OpenSSH 私钥".to_string());
                 }
+                let private_key_passphrase =
+                    opt_non_empty(&read_trimmed(&self.ssh_key_passphrase_input, cx));
                 let host_key = opt_non_empty(&read_trimmed(&self.ssh_host_key_input, cx));
                 ProtocolConfig::Ssh(SshConfig {
                     user,
                     password,
                     private_key,
+                    private_key_passphrase,
                     host_key,
                 })
             }
@@ -1219,6 +1235,7 @@ pub fn render_node_editor_drawer(
     cx: &mut Context<CoreFlowApp>,
 ) -> Option<AnyElement> {
     let editor = app.node_editor.as_ref()?;
+    let lang = app.store.ui_lang;
     let theme = cx.theme().clone();
     let is_edit = editor.editing_node_id.is_some();
     let proto = editor.protocol;
@@ -1458,15 +1475,31 @@ pub fn render_node_editor_drawer(
                     ),
             )
             .child(
-                Switch::new("ed-tuic-0rtt")
-                    .checked(editor.tuic_zero_rtt)
-                    .label("启用 0-RTT 握手")
-                    .on_click(cx.listener(|this, _, _, cx| {
-                        if let Some(ed) = &mut this.node_editor {
-                            ed.tuic_zero_rtt = !ed.tuic_zero_rtt;
-                            cx.notify();
-                        }
-                    })),
+                h_flex()
+                    .gap_4()
+                    .flex_wrap()
+                    .child(
+                        Switch::new("ed-tuic-0rtt")
+                            .checked(editor.tuic_zero_rtt)
+                            .label(tr(lang, "启用 0-RTT 握手", "Enable 0-RTT Handshake"))
+                            .on_click(cx.listener(|this, _, _, cx| {
+                                if let Some(ed) = &mut this.node_editor {
+                                    ed.tuic_zero_rtt = !ed.tuic_zero_rtt;
+                                    cx.notify();
+                                }
+                            })),
+                    )
+                    .child(
+                        Switch::new("ed-tuic-disable-sni")
+                            .checked(editor.tuic_disable_sni)
+                            .label(tr(lang, "禁用 SNI 发送 (disable_sni)", "Disable SNI"))
+                            .on_click(cx.listener(|this, _, _, cx| {
+                                if let Some(ed) = &mut this.node_editor {
+                                    ed.tuic_disable_sni = !ed.tuic_disable_sni;
+                                    cx.notify();
+                                }
+                            })),
+                    ),
             )
             .child(render_tls_fields(editor, false, false, &theme, cx))
             .into_any_element(),
@@ -1644,12 +1677,17 @@ pub fn render_node_editor_drawer(
                     ))),
             )
             .child(labeled_masked_input(
-                "OpenSSH 私钥 PEM（可选）",
+                tr(lang, "OpenSSH 私钥 PEM（可选）", "OpenSSH Private Key PEM (Optional)"),
                 &editor.ssh_private_key_input,
                 &theme,
             ))
+            .child(labeled_masked_input(
+                tr(lang, "SSH 私钥口令 Passphrase（可选）", "Private Key Passphrase (Optional)"),
+                &editor.ssh_key_passphrase_input,
+                &theme,
+            ))
             .child(labeled_input(
-                "服务端 HostKey（可选）",
+                tr(lang, "服务端 HostKey（可选）", "Server HostKey (Optional)"),
                 &editor.ssh_host_key_input,
                 &theme,
             ))
@@ -1904,13 +1942,21 @@ pub fn render_node_editor_drawer(
                                 .text_xs()
                                 .font_semibold()
                                 .text_color(theme.foreground)
-                                .child("VPS 服务端反推扩展槽（加密保管 · 永不参与客户端编译）"),
+                                .child(tr(
+                                    lang,
+                                    "VPS 服务端反推扩展槽（加密保管 · 永不参与客户端编译）",
+                                    "VPS Reverse Export Hints (Encrypted · Excluded from Client Config)",
+                                )),
                         )
                         .child(
                             div()
                                 .text_xs()
                                 .text_color(theme.muted_foreground)
-                                .child("用于一键生成服务端 sing-box / Xray / Hysteria2 配置文件"),
+                                .child(tr(
+                                    lang,
+                                    "用于一键生成服务端 sing-box / Xray / Hysteria2 配置文件",
+                                    "Used to generate matching sing-box / Xray / Hysteria2 server configs",
+                                )),
                         ),
                 )
                 .child(
@@ -1919,9 +1965,9 @@ pub fn render_node_editor_drawer(
                         .outline()
                         .child(btn_icon("ico-ed-reverse", KubaiIconName::Code, cx))
                         .child(if editor.show_reverse_hints {
-                            "收起"
+                            tr(lang, "收起", "Collapse")
                         } else {
-                            "展开配置"
+                            tr(lang, "展开配置", "Expand")
                         })
                         .on_click(cx.listener(|this, _, _, cx| {
                             if let Some(ed) = &mut this.node_editor {
@@ -1954,11 +2000,13 @@ pub fn render_node_editor_drawer(
                                     .on_click(cx.listener(|this, _, window, cx| {
                                         if let Some(ed) = &this.node_editor {
                                             let kp = generate_reality_keypair();
+                                            let priv_k = kp.private_key.clone();
+                                            let pub_k = kp.public_key.clone();
                                             ed.rev_reality_priv_key_input.update(cx, |s, cx| {
-                                                s.set_value(kp.private_key, window, cx);
+                                                s.set_value(priv_k, window, cx);
                                             });
                                             ed.reality_pbk_input.update(cx, |s, cx| {
-                                                s.set_value(kp.public_key, window, cx);
+                                                s.set_value(pub_k, window, cx);
                                             });
                                             cx.notify();
                                         }
@@ -2077,13 +2125,21 @@ pub fn render_node_editor_drawer(
                                                 .text_base()
                                                 .font_semibold()
                                                 .text_color(theme.foreground)
-                                                .child(if is_edit { "编辑节点" } else { "新建节点" }),
+                                                .child(if is_edit {
+                                                    tr(lang, "编辑节点", "Edit Node")
+                                                } else {
+                                                    tr(lang, "新建节点", "New Node")
+                                                }),
                                         )
                                         .child(
                                             div()
                                                 .text_xs()
                                                 .text_color(theme.muted_foreground)
-                                                .child("填写连接参数，敏感凭据将在本地加密存储"),
+                                                .child(tr(
+                                                    lang,
+                                                    "填写连接参数，敏感凭据将在本地加密存储",
+                                                    "Configure proxy parameters; credentials are encrypted locally",
+                                                )),
                                         ),
                                 )
                                 .with_kubai_hover(),
@@ -2093,7 +2149,7 @@ pub fn render_node_editor_drawer(
                                 .small()
                                 .ghost()
                                 .child(btn_icon_muted("ico-ed-close", KubaiIconName::CircleX, cx))
-                                .child("关闭")
+                                .child(tr(lang, "关闭", "Close"))
                                 .on_click(cx.listener(|this, _, _, cx| {
                                     this.node_editor = None;
                                     cx.notify();
@@ -2148,12 +2204,12 @@ pub fn render_node_editor_drawer(
                                         .flex_wrap()
                                         .gap_2()
                                         .child(div().flex_1().min_w(px(180.)).child(labeled_input(
-                                            "节点名称 *",
+                                            tr(lang, "节点名称 *", "Node Name *"),
                                             &editor.name_input,
                                             &theme,
                                         )))
                                         .child(div().w(px(150.)).child(labeled_input(
-                                            "分组",
+                                            tr(lang, "分组", "Group"),
                                             &editor.group_input,
                                             &theme,
                                         ))),
@@ -2165,12 +2221,12 @@ pub fn render_node_editor_drawer(
                                         .flex_wrap()
                                         .gap_2()
                                         .child(div().flex_1().min_w(px(180.)).child(labeled_input(
-                                            "服务器地址 (IP / 域名) *",
+                                            tr(lang, "服务器地址 (IP / 域名) *", "Server Host / IP *"),
                                             &editor.server_input,
                                             &theme,
                                         )))
                                         .child(div().w(px(110.)).child(labeled_input(
-                                            "端口 *",
+                                            tr(lang, "端口 *", "Port *"),
                                             &editor.port_input,
                                             &theme,
                                         ))),
@@ -2182,22 +2238,22 @@ pub fn render_node_editor_drawer(
                                         .flex_wrap()
                                         .gap_2()
                                         .child(div().flex_1().min_w(px(160.)).child(labeled_input(
-                                            "标签（逗号分隔）",
+                                            tr(lang, "标签（逗号分隔）", "Tags (Comma-separated)"),
                                             &editor.tags_input,
                                             &theme,
                                         )))
                                         .child(div().flex_1().min_w(px(160.)).child(labeled_input(
-                                            "备注",
+                                            tr(lang, "备注", "Notes"),
                                             &editor.notes_input,
                                             &theme,
                                         ))),
                                 ),
                         )
-                        // Section 2: Protocol selector (all 11 protocols)
+                        // Section 2: Protocol selector (all protocols)
                         .child(
                             v_flex()
                                 .gap_2()
-                                .child(field_label("协议类型", &theme))
+                                .child(field_label(tr(lang, "协议类型", "Protocol"), &theme))
                                 .child(h_flex().gap_1p5().flex_wrap().children(
                                     all_protocols.into_iter().map(|p| {
                                         let active = proto == p;
@@ -2256,7 +2312,12 @@ pub fn render_node_editor_drawer(
                                         .text_xs()
                                         .font_medium()
                                         .text_color(theme.foreground)
-                                        .child(format!("{} 参数", proto.display_name())),
+                                        .child(match lang {
+                                            UiLang::ZhCn => format!("{} 参数", proto.display_name()),
+                                            UiLang::EnUs => {
+                                                format!("{} Settings", proto.display_name())
+                                            }
+                                        }),
                                 )
                                 .child(protocol_fields)
                                 .child(dialer_opts_bar),
@@ -2279,7 +2340,7 @@ pub fn render_node_editor_drawer(
                                 .small()
                                 .outline()
                                 .child(btn_icon("ico-ed-cancel", KubaiIconName::CircleX, cx))
-                                .child("取消")
+                                .child(tr(lang, "取消", "Cancel"))
                                 .on_click(cx.listener(|this, _, _, cx| {
                                     this.node_editor = None;
                                     cx.notify();
@@ -2299,7 +2360,11 @@ pub fn render_node_editor_drawer(
                                     },
                                     cx,
                                 ))
-                                .child(if is_edit { "保存更改" } else { "创建节点" })
+                                .child(if is_edit {
+                                    tr(lang, "保存更改", "Save Changes")
+                                } else {
+                                    tr(lang, "创建节点", "Create Node")
+                                })
                                 .on_click(cx.listener(|this, _, _, cx| {
                                     let build_res = {
                                         let Some(ed) = &this.node_editor else {

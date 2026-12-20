@@ -1,13 +1,63 @@
 use std::collections::{HashMap, HashSet};
 
 use chrono::{DateTime, Utc};
+use parking_lot::Mutex;
 use serde::{Deserialize, Serialize};
 use uuid::Uuid;
+use zeroize::Zeroize;
 
+use crate::model::{default_true, is_false, is_true};
 use crate::{IrError, NodeId, OutboundTarget, Result, StandaloneNode};
 
 pub type GroupId = Uuid;
 pub type SubId = Uuid;
+
+const MAX_GROUP_REGEX_BYTES: usize = 256 * 1024;
+
+#[derive(Default)]
+struct CachedRegexSlot(Mutex<Option<(String, Option<regex::Regex>)>>);
+
+impl Clone for CachedRegexSlot {
+    fn clone(&self) -> Self {
+        Self(Mutex::new(self.0.lock().clone()))
+    }
+}
+
+impl PartialEq for CachedRegexSlot {
+    fn eq(&self, _other: &Self) -> bool {
+        true
+    }
+}
+
+impl Eq for CachedRegexSlot {}
+
+impl std::fmt::Debug for CachedRegexSlot {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str("CachedRegexSlot")
+    }
+}
+
+impl CachedRegexSlot {
+    fn resolve(&self, raw: Option<&str>) -> (bool, Option<regex::Regex>) {
+        let Some(pat) = raw.map(str::trim).filter(|s| !s.is_empty()) else {
+            return (false, None);
+        };
+        let mut guard = self.0.lock();
+        if let Some((cached_pat, cached_re)) = guard.as_ref()
+            && cached_pat == pat
+        {
+            return (true, cached_re.clone());
+        }
+        let built = regex::RegexBuilder::new(pat)
+            .case_insensitive(true)
+            .size_limit(MAX_GROUP_REGEX_BYTES)
+            .dfa_size_limit(MAX_GROUP_REGEX_BYTES)
+            .build()
+            .ok();
+        *guard = Some((pat.to_string(), built.clone()));
+        (true, built)
+    }
+}
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize, Default)]
 #[serde(rename_all = "snake_case")]
@@ -48,32 +98,35 @@ pub struct ProxyGroup {
     pub name: String,
     #[serde(default)]
     pub kind: ProxyGroupKind,
-    #[serde(default)]
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub members: Vec<NodeId>,
     /// Nested child policy groups (`proxy-groups` referencing other `proxy-groups`).
-    #[serde(default)]
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub sub_groups: Vec<GroupId>,
-    #[serde(default)]
+    #[serde(default, skip_serializing_if = "is_false")]
     pub include_direct: bool,
-    #[serde(default)]
+    #[serde(default, skip_serializing_if = "is_false")]
     pub include_reject: bool,
     /// Dynamic `include-all` matching across available nodes.
-    #[serde(default)]
+    #[serde(default, skip_serializing_if = "is_false")]
     pub include_all_nodes: bool,
     /// Optional regex matching node names (`filter` in Mihomo).
-    #[serde(default)]
+    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub filter_regex: Option<String>,
     /// Optional regex excluding node names (`exclude-filter` in Mihomo).
-    #[serde(default)]
+    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub exclude_regex: Option<String>,
+    /// Load-balancing strategy (`consistent-hashing`, `round-robin`, `sticky-sessions`).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub load_balance_strategy: Option<String>,
     /// Smart group LightGBM weighting (`uselightgbm` in Mihomo Smart core).
-    #[serde(default)]
+    #[serde(default, skip_serializing_if = "is_false")]
     pub smart_lightgbm: bool,
-    #[serde(default)]
+    #[serde(default, skip_serializing_if = "is_false")]
     pub smart_collect_data: bool,
-    #[serde(default)]
+    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub smart_policy_priority: Option<String>,
-    #[serde(default)]
+    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub source_sub_id: Option<SubId>,
     #[serde(default = "default_group_test_url")]
     pub test_url: String,
@@ -82,8 +135,12 @@ pub struct ProxyGroup {
     #[serde(default = "default_group_tolerance_ms")]
     pub tolerance_ms: u16,
     /// User-selected active target inside a `Select` policy group, persisted across reloads.
-    #[serde(default)]
+    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub selected: Option<OutboundTarget>,
+    #[serde(skip)]
+    inc_regex_cache: CachedRegexSlot,
+    #[serde(skip)]
+    exc_regex_cache: CachedRegexSlot,
 }
 
 fn default_group_test_url() -> String {
@@ -111,6 +168,7 @@ impl ProxyGroup {
             include_all_nodes: false,
             filter_regex: None,
             exclude_regex: None,
+            load_balance_strategy: None,
             smart_lightgbm: kind == ProxyGroupKind::Smart,
             smart_collect_data: false,
             smart_policy_priority: None,
@@ -119,49 +177,61 @@ impl ProxyGroup {
             interval_secs: default_group_interval_secs(),
             tolerance_ms: default_group_tolerance_ms(),
             selected: None,
+            inc_regex_cache: CachedRegexSlot::default(),
+            exc_regex_cache: CachedRegexSlot::default(),
         }
     }
 
     /// Resolves the effective list of `NodeId`s matched by explicit `members` plus dynamic
     /// `include_all_nodes` / `filter_regex` / `exclude_regex`.
     pub fn resolve_matching_nodes(&self, all_nodes: &[StandaloneNode]) -> Vec<NodeId> {
-        const MAX_REGEX_BYTES: usize = 256 * 1024;
-        let compile_bounded = |raw: Option<&str>| -> (bool, Option<regex::Regex>) {
-            let Some(pat) = raw.map(str::trim).filter(|s| !s.is_empty()) else {
-                return (false, None);
-            };
-            let built = regex::RegexBuilder::new(pat)
-                .case_insensitive(true)
-                .size_limit(MAX_REGEX_BYTES)
-                .dfa_size_limit(MAX_REGEX_BYTES)
-                .build()
-                .ok();
-            (true, built)
-        };
-
-        let (has_inc_pat, inc_re) = compile_bounded(self.filter_regex.as_deref());
-        let (_has_exc_pat, exc_re) = compile_bounded(self.exclude_regex.as_deref());
-
-        let name_map: HashMap<NodeId, &str> =
+        let name_index: HashMap<NodeId, &str> =
             all_nodes.iter().map(|n| (n.id, n.name.as_str())).collect();
+        self.resolve_matching_nodes_with_index(all_nodes, &name_index)
+    }
+
+    /// Resolves matching `NodeId`s using a prebuilt `NodeId -> &str` name index to avoid `O(G * N)`
+    /// map rebuilds when evaluating many groups in a single pass.
+    pub fn resolve_matching_nodes_with_index(
+        &self,
+        all_nodes: &[StandaloneNode],
+        name_index: &HashMap<NodeId, &str>,
+    ) -> Vec<NodeId> {
+        let (has_inc_pat, inc_re) = self.inc_regex_cache.resolve(self.filter_regex.as_deref());
+        let (_has_exc_pat, exc_re) = self.exc_regex_cache.resolve(self.exclude_regex.as_deref());
 
         let mut out: Vec<NodeId> = Vec::new();
         let mut seen: HashSet<NodeId> = HashSet::new();
+
+        // When `include_all_nodes` is false and explicit `members` are present, apply both
+        // `filter_regex` and `exclude_regex` strictly to `self.members` without scanning global `all_nodes`.
+        // When `include_all_nodes` is true, `self.members` may hold pre-materialized members from
+        // before Sub-Store renaming/flagging, so preserve them unless excluded by `exclude_regex`.
+        let filter_explicit_by_inc = !self.include_all_nodes && !self.members.is_empty();
+        if filter_explicit_by_inc && has_inc_pat && inc_re.is_none() {
+            return out;
+        }
+
         for mid in &self.members {
-            if let Some(&nm) = name_map.get(mid) {
+            if let Some(&nm) = name_index.get(mid) {
+                let inc_ok = !filter_explicit_by_inc
+                    || inc_re.as_ref().is_none_or(|r| r.is_match(nm));
                 let exc_hit = exc_re.as_ref().is_some_and(|r| r.is_match(nm));
-                if !exc_hit && seen.insert(*mid) {
+                if inc_ok && !exc_hit && seen.insert(*mid) {
                     out.push(*mid);
                 }
             }
         }
 
-        // Fail closed if `filter_regex` was provided but failed to compile (e.g., unsupported PCRE lookaround)
-        if has_inc_pat && inc_re.is_none() {
+        let scan_all = self.include_all_nodes
+            || (self.members.is_empty() && self.sub_groups.is_empty() && has_inc_pat);
+
+        // Fail closed if `filter_regex` was provided for dynamic scanning but failed to compile.
+        if scan_all && has_inc_pat && inc_re.is_none() {
             return out;
         }
 
-        if self.include_all_nodes || inc_re.is_some() {
+        if scan_all {
             for node in all_nodes {
                 let inc_ok = inc_re.as_ref().is_none_or(|r| r.is_match(&node.name));
                 let exc_hit = exc_re.as_ref().is_some_and(|r| r.is_match(&node.name));
@@ -198,7 +268,10 @@ impl ProxyGroup {
 
             while let Some((gid, idx)) = stack.last_mut() {
                 let current_gid = *gid;
-                let children = map.get(&current_gid).map(|gr| gr.sub_groups.as_slice()).unwrap_or(&[]);
+                let children = map
+                    .get(&current_gid)
+                    .map(|gr| gr.sub_groups.as_slice())
+                    .unwrap_or(&[]);
                 if *idx < children.len() {
                     let child = children[*idx];
                     *idx += 1;
@@ -263,7 +336,7 @@ impl SubscriptionImportMode {
 /// Built-in Sub-Store node transformation, filtering, flag injection, and deduplication pipeline.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct SubStorePipeline {
-    #[serde(default = "default_sub_enabled")]
+    #[serde(default = "default_true")]
     pub enabled: bool,
     /// Regex of node names to keep (empty = keep all).
     #[serde(default)]
@@ -278,14 +351,14 @@ pub struct SubStorePipeline {
     #[serde(default)]
     pub rename_replacement: String,
     /// Automatically prepend regional flag emoji (`🇭🇰`, `🇯🇵`, `🇺🇸`, `🇸🇬`, etc.) when missing.
-    #[serde(default = "default_sub_enabled")]
+    #[serde(default = "default_true")]
     pub auto_region_flag: bool,
     #[serde(default)]
     pub name_prefix: String,
     #[serde(default)]
     pub name_suffix: String,
-    /// Deduplicate nodes sharing identical `(server, port, protocol)` and disambiguate duplicate titles.
-    #[serde(default = "default_sub_enabled")]
+    /// Deduplicate nodes sharing identical `(server, port, protocol, dial_opts)` and disambiguate duplicate titles.
+    #[serde(default = "default_true")]
     pub deduplicate: bool,
 }
 
@@ -309,7 +382,30 @@ impl Default for SubStorePipeline {
     }
 }
 
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+impl SubStorePipeline {
+    /// Validates `include_regex`, `exclude_regex`, and `rename_pattern` against Rust's bounded regex engine
+    /// so invalid syntax or unsupported PCRE lookaround is reported instead of silently failing open.
+    pub fn validate_regexes(&self) -> Result<()> {
+        for (label, pat, case_i) in [
+            ("Sub-Store 保留正则 (include_regex)", self.include_regex.trim(), true),
+            ("Sub-Store 排除正则 (exclude_regex)", self.exclude_regex.trim(), true),
+            ("Sub-Store 重命名正则 (rename_pattern)", self.rename_pattern.trim(), false),
+        ] {
+            if pat.is_empty() {
+                continue;
+            }
+            regex::RegexBuilder::new(pat)
+                .case_insensitive(case_i)
+                .size_limit(MAX_GROUP_REGEX_BYTES)
+                .dfa_size_limit(MAX_GROUP_REGEX_BYTES)
+                .build()
+                .map_err(|e| IrError::InvalidShareLink(format!("{label} 语法无效: {e}")))?;
+        }
+        Ok(())
+    }
+}
+
+#[derive(Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct SubscriptionProfile {
     pub id: SubId,
     pub name: String,
@@ -322,30 +418,58 @@ pub struct SubscriptionProfile {
     pub import_mode: SubscriptionImportMode,
     #[serde(default)]
     pub pipeline: SubStorePipeline,
-    #[serde(default)]
+    #[serde(default, skip_serializing_if = "String::is_empty")]
     pub profile_override_yaml: String,
-    #[serde(default)]
+    #[serde(default, skip_serializing_if = "String::is_empty")]
     pub profile_override_script: String,
     #[serde(default)]
     pub upload_bytes: u64,
     #[serde(default)]
     pub download_bytes: u64,
-    #[serde(default)]
+    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub total_bytes: Option<u64>,
-    #[serde(default)]
+    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub expire_unix: Option<i64>,
-    #[serde(default)]
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub node_ids: Vec<NodeId>,
-    #[serde(default)]
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub group_ids: Vec<GroupId>,
-    #[serde(default)]
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub rule_ids: Vec<Uuid>,
-    #[serde(default)]
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub provider_names: Vec<String>,
-    #[serde(default = "default_sub_enabled")]
+    #[serde(default = "default_true", skip_serializing_if = "is_true")]
     pub enabled: bool,
-    #[serde(default)]
+    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub updated_at: Option<DateTime<Utc>>,
+}
+
+impl std::fmt::Debug for SubscriptionProfile {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("SubscriptionProfile")
+            .field("id", &self.id)
+            .field("name", &self.name)
+            .field(
+                "url",
+                &if self.url.is_empty() {
+                    ""
+                } else {
+                    "[REDACTED_URL]"
+                },
+            )
+            .field("user_agent", &self.user_agent)
+            .field("update_interval_mins", &self.update_interval_mins)
+            .field("import_mode", &self.import_mode)
+            .field("enabled", &self.enabled)
+            .field("updated_at", &self.updated_at)
+            .finish()
+    }
+}
+
+impl Drop for SubscriptionProfile {
+    fn drop(&mut self) {
+        self.url.zeroize();
+    }
 }
 
 fn default_sub_user_agent() -> String {
@@ -354,10 +478,6 @@ fn default_sub_user_agent() -> String {
 
 fn default_sub_update_interval_mins() -> u32 {
     360
-}
-
-fn default_sub_enabled() -> bool {
-    true
 }
 
 impl SubscriptionProfile {

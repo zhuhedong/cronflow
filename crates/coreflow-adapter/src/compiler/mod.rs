@@ -3,9 +3,11 @@ pub mod mihomo;
 pub mod singbox;
 pub mod xray;
 
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 
-use coreflow_ir::{CompatDiagnostic, CoreKind, OutboundTarget, UnifiedIrBundle};
+use coreflow_ir::{
+    ChainId, CompatDiagnostic, CoreKind, GroupId, NodeId, OutboundTarget, UnifiedIrBundle,
+};
 use serde::{Deserialize, Serialize};
 
 use crate::{AdapterError, Result, check_compatibility, has_blocking_errors};
@@ -26,6 +28,11 @@ pub struct CompileOptions {
     pub dynamic_port_base: u16,
     /// Expanded macOS `.app` executable paths keyed by lowercase Bundle ID.
     pub resolved_bundle_paths: HashMap<String, Vec<String>>,
+    /// Pre-downloaded local `.srs` rule-set binary paths keyed by sanitized rule-set stem or tag.
+    pub local_ruleset_paths: HashMap<String, String>,
+    /// Explicitly permits executing `SubscriptionProfile.profile_override_script` from remote/imported
+    /// subscription profiles (`false` by default; global user `ConfigOverride.js_script` is unaffected).
+    pub allow_remote_sub_js: bool,
 }
 
 impl Default for CompileOptions {
@@ -36,6 +43,8 @@ impl Default for CompileOptions {
             use_dynamic_inbound_mapping: false,
             dynamic_port_base: 24000,
             resolved_bundle_paths: HashMap::new(),
+            local_ruleset_paths: HashMap::new(),
+            allow_remote_sub_js: false,
         }
     }
 }
@@ -81,6 +90,11 @@ pub fn compile_bundle(
     kind: CoreKind,
     opts: &CompileOptions,
 ) -> Result<CompiledArtifact> {
+    if opts.control_api_secret.trim().is_empty() {
+        return Err(AdapterError::Compile(
+            "控制 API 鉴权密钥 (control_api_secret) 不能为空".to_string(),
+        ));
+    }
     let diagnostics = check_compatibility(bundle, kind);
     if has_blocking_errors(&diagnostics) {
         let summary = diagnostics
@@ -95,6 +109,281 @@ pub fn compile_bundle(
     let mut artifact = compiler_for(kind).compile(bundle, opts)?;
     artifact.diagnostics = diagnostics;
     Ok(artifact)
+}
+
+/// sing-box selector wrapping every proxy-type default outbound target so that switching the
+/// default node / chain / group is a zero-restart `PUT /proxies/cf-default` Clash API call.
+pub const SINGBOX_DEFAULT_SELECTOR: &str = "cf-default";
+
+/// Clash API mode name used by sing-box `clash_mode` rules and `clash_api.default_mode`.
+pub fn singbox_clash_mode_name(mode: coreflow_ir::RoutingMode) -> &'static str {
+    match mode {
+        coreflow_ir::RoutingMode::Rule => "Rule",
+        coreflow_ir::RoutingMode::Global => "Global",
+        coreflow_ir::RoutingMode::Direct => "Direct",
+    }
+}
+
+/// Runtime state (selector choices + Clash mode) a running core must expose so that it matches a
+/// compiled config, independent of what the core restored from its `cache.db`.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct RuntimeSelections {
+    /// `(selector_tag, selected_outbound_tag)` pairs applied via `PUT /proxies/{selector}`.
+    pub selections: Vec<(String, String)>,
+    /// Clash mode applied via `PATCH /configs`.
+    pub mode: Option<String>,
+}
+
+impl RuntimeSelections {
+    pub fn is_empty(&self) -> bool {
+        self.selections.is_empty() && self.mode.is_none()
+    }
+}
+
+fn singbox_selector_defaults(root: &serde_json::Value) -> Vec<(String, Option<String>)> {
+    root["outbounds"]
+        .as_array()
+        .map(|outs| {
+            outs.iter()
+                .filter(|o| o["type"] == "selector")
+                .filter_map(|o| {
+                    let tag = o["tag"].as_str()?.to_string();
+                    Some((tag, o["default"].as_str().map(str::to_string)))
+                })
+                .collect()
+        })
+        .unwrap_or_default()
+}
+
+fn singbox_default_mode(root: &serde_json::Value) -> Option<String> {
+    root["experimental"]["clash_api"]["default_mode"]
+        .as_str()
+        .map(str::to_string)
+}
+
+/// Removes every field that [`RuntimeSelections`] can change at runtime (selector defaults and
+/// the Clash default mode) so two configs can be compared for structural equality.
+fn strip_singbox_runtime_fields(root: &mut serde_json::Value) {
+    if let Some(outs) = root["outbounds"].as_array_mut() {
+        for o in outs.iter_mut().filter(|o| o["type"] == "selector") {
+            if let Some(obj) = o.as_object_mut() {
+                obj.remove("default");
+            }
+        }
+    }
+    if let Some(api) = root["experimental"]["clash_api"].as_object_mut() {
+        api.remove("default_mode");
+    }
+}
+
+/// Selector defaults and Clash mode declared by a compiled sing-box config. Applied right after
+/// every (re)start because sing-box prefers the selections / mode cached in `cache.db` over the
+/// `default` fields of the config it was started with.
+pub fn singbox_runtime_selections(config: &str) -> RuntimeSelections {
+    let Ok(root) = serde_json::from_str::<serde_json::Value>(config) else {
+        return RuntimeSelections::default();
+    };
+    RuntimeSelections {
+        selections: singbox_selector_defaults(&root)
+            .into_iter()
+            .filter_map(|(tag, default)| default.map(|d| (tag, d)))
+            .collect(),
+        mode: singbox_default_mode(&root),
+    }
+}
+
+/// Returns the Clash API calls that turn a running sing-box config into `next_config` without a
+/// restart, or `None` when the configs differ structurally and the core must be restarted.
+/// An empty plan means the running config is already equivalent (no restart, nothing to apply).
+pub fn singbox_hot_switch_plan(running_config: &str, next_config: &str) -> Option<RuntimeSelections> {
+    let mut running: serde_json::Value = serde_json::from_str(running_config).ok()?;
+    let mut next: serde_json::Value = serde_json::from_str(next_config).ok()?;
+    let running_defaults: HashMap<String, Option<String>> =
+        singbox_selector_defaults(&running).into_iter().collect();
+    let next_defaults = singbox_selector_defaults(&next);
+    let running_mode = singbox_default_mode(&running);
+    let next_mode = singbox_default_mode(&next);
+
+    strip_singbox_runtime_fields(&mut running);
+    strip_singbox_runtime_fields(&mut next);
+    if running != next {
+        return None;
+    }
+
+    let mut plan = RuntimeSelections::default();
+    for (tag, default) in next_defaults {
+        let previous = running_defaults.get(&tag).cloned().flatten();
+        match default {
+            Some(target) if previous.as_deref() != Some(target.as_str()) => {
+                plan.selections.push((tag, target));
+            }
+            Some(_) => {}
+            None if previous.is_some() => return None,
+            None => {}
+        }
+    }
+    if next_mode != running_mode {
+        plan.mode = Some(next_mode?);
+    }
+    Some(plan)
+}
+
+/// Applies a [`RuntimeSelections`] delta onto a serialized sing-box config JSON in memory so the
+/// daemon's `running_singbox_config` tracks hot-switched selector defaults and Clash modes.
+pub fn apply_singbox_runtime_selections_to_json(
+    running_config: &str,
+    plan: &RuntimeSelections,
+) -> Option<String> {
+    let mut root: serde_json::Value = serde_json::from_str(running_config).ok()?;
+    if !plan.selections.is_empty()
+        && let Some(outs) = root["outbounds"].as_array_mut()
+    {
+        for (selector, target) in &plan.selections {
+            if let Some(sel) = outs
+                .iter_mut()
+                .find(|o| o["type"] == "selector" && o["tag"].as_str() == Some(selector.as_str()))
+                && let Some(obj) = sel.as_object_mut()
+            {
+                obj.insert("default".to_string(), serde_json::Value::String(target.clone()));
+            }
+        }
+    }
+    if let Some(mode) = &plan.mode
+        && let Some(api) = root["experimental"]["clash_api"].as_object_mut()
+    {
+        api.insert(
+            "default_mode".to_string(),
+            serde_json::Value::String(mode.clone()),
+        );
+    }
+    serde_json::to_string_pretty(&root).ok()
+}
+
+/// Computes a zero-restart hot-switch plan for an already-running sing-box config, including
+/// seamless `Rule <-> Global <-> Direct` mode transitions when the running config was compiled
+/// with `clash_mode` rules (`default_mode` present).
+pub fn singbox_hot_switch_plan_for_bundle(
+    running_config: &str,
+    next_artifact_config: &str,
+    next_bundle: &UnifiedIrBundle,
+    opts: &CompileOptions,
+) -> Option<RuntimeSelections> {
+    if let Some(plan) = singbox_hot_switch_plan(running_config, next_artifact_config) {
+        return Some(plan);
+    }
+    // Fast-fail before cloning/recompiling `next_bundle` if `running_config` does not have `default_mode`
+    // (`hot_modes` active).
+    if next_bundle.runtime.routing_mode == coreflow_ir::RoutingMode::Direct
+        && !opts.use_dynamic_inbound_mapping
+    {
+        let running_val: serde_json::Value = serde_json::from_str(running_config).ok()?;
+        singbox_default_mode(&running_val)?;
+
+        let mut projected = next_bundle.clone();
+        projected.runtime.routing_mode = coreflow_ir::RoutingMode::Rule;
+        let cand = compile_bundle(&projected, CoreKind::SingBox, opts).ok()?;
+        let mut cand_val: serde_json::Value = serde_json::from_str(&cand.config_content).ok()?;
+        if let Some(api) = cand_val["experimental"]["clash_api"].as_object_mut() {
+            api.insert(
+                "default_mode".to_string(),
+                serde_json::Value::String("Direct".to_string()),
+            );
+        }
+        let cand_str = serde_json::to_string_pretty(&cand_val).ok()?;
+        return singbox_hot_switch_plan(running_config, &cand_str);
+    }
+    None
+}
+
+/// Precomputed `O(1)` lookup index for resolving `OutboundTarget` tags across 10k+ routing rules.
+#[derive(Debug, Clone)]
+pub struct OutboundIndex {
+    nodes: HashSet<NodeId>,
+    groups: HashSet<GroupId>,
+    chain_last_hop: HashMap<ChainId, usize>,
+}
+
+impl OutboundIndex {
+    pub fn from_bundle(bundle: &UnifiedIrBundle) -> Self {
+        Self {
+            nodes: bundle.nodes.iter().map(|n| n.id).collect(),
+            groups: bundle.proxy_groups.iter().map(|g| g.id).collect(),
+            chain_last_hop: bundle
+                .chains
+                .iter()
+                .map(|c| (c.id, c.hops.len().saturating_sub(1)))
+                .collect(),
+        }
+    }
+
+    pub fn resolve_tag(
+        &self,
+        target: &OutboundTarget,
+        default_outbound: &OutboundTarget,
+        direct_tag: &str,
+        block_tag: &str,
+    ) -> String {
+        match target {
+            OutboundTarget::Direct => direct_tag.to_string(),
+            OutboundTarget::Block => block_tag.to_string(),
+            OutboundTarget::Node(id) => {
+                if self.nodes.contains(id) {
+                    node_tag(*id)
+                } else {
+                    direct_tag.to_string()
+                }
+            }
+            OutboundTarget::Chain(id) => self
+                .chain_last_hop
+                .get(id)
+                .map(|&last| chain_hop_tag(*id, last))
+                .unwrap_or_else(|| direct_tag.to_string()),
+            OutboundTarget::Group(gid) => {
+                if self.groups.contains(gid) {
+                    group_tag(*gid)
+                } else {
+                    direct_tag.to_string()
+                }
+            }
+            OutboundTarget::DefaultOutbound => {
+                if matches!(default_outbound, OutboundTarget::DefaultOutbound) {
+                    direct_tag.to_string()
+                } else {
+                    self.resolve_tag(default_outbound, &OutboundTarget::Direct, direct_tag, block_tag)
+                }
+            }
+        }
+    }
+}
+
+/// Builds a reverse lookup table from internal compiler tags (`node-<uuid>`, `group-<uuid>`,
+/// `chain-<uuid>-hop-<n>`, `cf-default`) to human-readable node, group, and chain names.
+pub fn build_tag_label_map(bundle: &UnifiedIrBundle) -> HashMap<String, String> {
+    let mut map = HashMap::with_capacity(
+        bundle.nodes.len() + bundle.proxy_groups.len() + bundle.chains.len() * 2 + 6,
+    );
+    for node in &bundle.nodes {
+        map.insert(node_tag(node.id), node.name.clone());
+    }
+    for group in &bundle.proxy_groups {
+        map.insert(group_tag(group.id), group.name.clone());
+    }
+    for chain in &bundle.chains {
+        for idx in 0..chain.hops.len() {
+            let label = if idx + 1 == chain.hops.len() {
+                chain.name.clone()
+            } else {
+                format!("{} (跳 {})", chain.name, idx + 1)
+            };
+            map.insert(chain_hop_tag(chain.id, idx), label);
+        }
+    }
+    map.insert(SINGBOX_DEFAULT_SELECTOR.to_string(), "默认代理".to_string());
+    map.insert("direct".to_string(), "DIRECT".to_string());
+    map.insert("DIRECT".to_string(), "DIRECT".to_string());
+    map.insert("block".to_string(), "REJECT".to_string());
+    map.insert("REJECT".to_string(), "REJECT".to_string());
+    map
 }
 
 pub fn node_tag(id: coreflow_ir::NodeId) -> String {

@@ -1,10 +1,12 @@
 use std::net::IpAddr;
+use std::path::Path;
 
 use base64::{Engine, engine::general_purpose};
 use rand::rngs::OsRng;
 use serde::{Deserialize, Serialize};
 use serde_json::json;
 use x25519_dalek::{PublicKey, StaticSecret};
+use zeroize::Zeroize;
 
 use crate::uri::decode_base64_flex;
 use crate::{IrError, ProtocolConfig, Result, StandaloneNode, TransportSettings};
@@ -17,10 +19,32 @@ pub enum ServerExportTarget {
     Hysteria2Yaml,
 }
 
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct RealityKeypair {
     pub private_key: String,
     pub public_key: String,
+}
+
+impl std::fmt::Debug for RealityKeypair {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("RealityKeypair")
+            .field(
+                "private_key",
+                &if self.private_key.is_empty() {
+                    ""
+                } else {
+                    "[REDACTED]"
+                },
+            )
+            .field("public_key", &self.public_key)
+            .finish()
+    }
+}
+
+impl Drop for RealityKeypair {
+    fn drop(&mut self) {
+        self.private_key.zeroize();
+    }
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -43,6 +67,72 @@ pub fn generate_reality_keypair() -> RealityKeypair {
         private_key: general_purpose::URL_SAFE_NO_PAD.encode(secret.to_bytes()),
         public_key: general_purpose::URL_SAFE_NO_PAD.encode(public.as_bytes()),
     }
+}
+
+fn split_reality_dest(raw: &str, default_port: u16) -> (String, u16) {
+    let trimmed = raw.trim();
+    if let Some(rest) = trimmed.strip_prefix('[')
+        && let Some((host, port_str)) = rest.split_once("]:")
+        && let Ok(port) = port_str.trim().parse::<u16>()
+        && port > 0
+    {
+        return (host.trim().to_string(), port);
+    }
+    if let Some((host, port_str)) = trimmed.rsplit_once(':')
+        && !host.contains(':')
+        && let Ok(port) = port_str.trim().parse::<u16>()
+        && port > 0
+    {
+        return (host.trim().to_string(), port);
+    }
+    (
+        trimmed.trim_matches(|c| c == '[' || c == ']').to_string(),
+        default_port,
+    )
+}
+
+fn resolve_tls_cert_and_key_paths(node: &StandaloneNode) -> (String, String) {
+    let cert = node
+        .reverse_hints
+        .tls_cert_path
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .unwrap_or("/etc/ssl/certs/fullchain.pem")
+        .to_string();
+    let key = node
+        .reverse_hints
+        .tls_key_path
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .unwrap_or("/etc/ssl/private/privkey.pem")
+        .to_string();
+    (cert, key)
+}
+
+fn tls_volume_mounts(node: &StandaloneNode, uses_tls_files: bool) -> String {
+    if !uses_tls_files {
+        return String::new();
+    }
+    let (cert, key) = resolve_tls_cert_and_key_paths(node);
+    let mut dirs: Vec<String> = Vec::new();
+    for file_path in [&cert, &key] {
+        let dir = Path::new(file_path)
+            .parent()
+            .and_then(|p| p.to_str())
+            .filter(|s| !s.is_empty() && *s != "/")
+            .unwrap_or(file_path)
+            .to_string();
+        if !dirs.contains(&dir) {
+            dirs.push(dir);
+        }
+    }
+    let mut out = String::new();
+    for d in dirs {
+        out.push_str(&format!("\n      - {d}:{d}:ro"));
+    }
+    out
 }
 
 /// Reverse-generates ready-to-deploy VPS server configuration, Docker Compose, systemd unit, and firewall rules
@@ -89,7 +179,7 @@ pub fn export_vps_server_config(
                 target,
                 filename: "sing-box-server.json".to_string(),
                 server_config,
-                docker_compose: singbox_docker_compose(uses_tls_files),
+                docker_compose: singbox_docker_compose(node, uses_tls_files),
                 systemd_unit: singbox_systemd_unit(),
                 firewall_commands,
                 warnings,
@@ -97,7 +187,7 @@ pub fn export_vps_server_config(
             })
         }
         ServerExportTarget::XrayJson => {
-            let (inbound, uses_tls_files, also_udp) = build_xray_inbound(
+            let (inbound, uses_tls_files, tcp_listen, also_udp) = build_xray_inbound(
                 node,
                 listen_port,
                 &mut warnings,
@@ -110,7 +200,9 @@ pub fn export_vps_server_config(
             });
             let server_config = serde_json::to_string_pretty(&doc)
                 .map_err(|e| IrError::Serialization(e.to_string()))?;
-            firewall_commands.push(format!("ufw allow {listen_port}/tcp"));
+            if tcp_listen {
+                firewall_commands.push(format!("ufw allow {listen_port}/tcp"));
+            }
             if also_udp {
                 firewall_commands.push(format!("ufw allow {listen_port}/udp"));
             }
@@ -118,7 +210,7 @@ pub fn export_vps_server_config(
                 target,
                 filename: "xray-server.json".to_string(),
                 server_config,
-                docker_compose: xray_docker_compose(uses_tls_files),
+                docker_compose: xray_docker_compose(node, uses_tls_files),
                 systemd_unit: xray_systemd_unit(),
                 firewall_commands,
                 warnings,
@@ -145,24 +237,15 @@ pub fn export_vps_server_config(
                     warnings.push(
                         "当前 Hysteria2 节点未配置有效域名（为 IP 地址），无法通过 ACME 自动签发证书，已切换为静态证书文件配置。".to_string(),
                     );
+                    let (cert, key) = resolve_tls_cert_and_key_paths(node);
                     let mut tls_map = serde_yaml::Mapping::new();
                     tls_map.insert(
                         serde_yaml::Value::String("cert".to_string()),
-                        serde_yaml::Value::String(
-                            node.reverse_hints
-                                .tls_cert_path
-                                .clone()
-                                .unwrap_or_else(|| "/etc/ssl/certs/fullchain.pem".to_string()),
-                        ),
+                        serde_yaml::Value::String(cert),
                     );
                     tls_map.insert(
                         serde_yaml::Value::String("key".to_string()),
-                        serde_yaml::Value::String(
-                            node.reverse_hints
-                                .tls_key_path
-                                .clone()
-                                .unwrap_or_else(|| "/etc/ssl/private/privkey.pem".to_string()),
-                        ),
+                        serde_yaml::Value::String(key),
                     );
                     root.insert(
                         serde_yaml::Value::String("tls".to_string()),
@@ -201,6 +284,26 @@ pub fn export_vps_server_config(
                     serde_yaml::Value::String("auth".to_string()),
                     serde_yaml::Value::Mapping(auth_map),
                 );
+
+                if cfg.up_mbps.is_some() || cfg.down_mbps.is_some() {
+                    let mut bw_map = serde_yaml::Mapping::new();
+                    if let Some(up) = cfg.up_mbps {
+                        bw_map.insert(
+                            serde_yaml::Value::String("up".to_string()),
+                            serde_yaml::Value::String(format!("{up} mbps")),
+                        );
+                    }
+                    if let Some(down) = cfg.down_mbps {
+                        bw_map.insert(
+                            serde_yaml::Value::String("down".to_string()),
+                            serde_yaml::Value::String(format!("{down} mbps")),
+                        );
+                    }
+                    root.insert(
+                        serde_yaml::Value::String("bandwidth".to_string()),
+                        serde_yaml::Value::Mapping(bw_map),
+                    );
+                }
 
                 if let Some(obfs) = &cfg.obfs {
                     let mut obfs_map = serde_yaml::Mapping::new();
@@ -264,7 +367,7 @@ pub fn export_vps_server_config(
                     target,
                     filename: "hysteria2-server.yaml".to_string(),
                     server_config: yaml,
-                    docker_compose: hysteria2_docker_compose(uses_tls_files),
+                    docker_compose: hysteria2_docker_compose(node, uses_tls_files),
                     systemd_unit: hysteria2_systemd_unit(),
                     firewall_commands,
                     warnings,
@@ -300,18 +403,39 @@ fn build_singbox_inbound(
                         pk
                     }
                 };
-                let sni = node
+                let (handshake_host, handshake_port) = match node
                     .reverse_hints
                     .reality_handshake_dest
-                    .clone()
-                    .or_else(|| cfg.tls.server_name.clone())
-                    .unwrap_or_else(|| "www.microsoft.com".to_string());
+                    .as_deref()
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty())
+                {
+                    Some(raw_dest) => split_reality_dest(raw_dest, 443),
+                    None => {
+                        let default_sni = cfg
+                            .tls
+                            .server_name
+                            .as_deref()
+                            .map(str::trim)
+                            .filter(|s| !s.is_empty())
+                            .unwrap_or("www.microsoft.com");
+                        split_reality_dest(default_sni, 443)
+                    }
+                };
+                let sni = cfg
+                    .tls
+                    .server_name
+                    .as_deref()
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty())
+                    .map(|s| split_reality_dest(s, 443).0)
+                    .unwrap_or_else(|| handshake_host.clone());
                 tls = json!({
                     "enabled": true,
                     "server_name": sni,
                     "reality": {
                         "enabled": true,
-                        "handshake": { "server": sni, "server_port": 443 },
+                        "handshake": { "server": handshake_host, "server_port": handshake_port },
                         "private_key": private_key,
                         "short_id": [if reality.short_id.is_empty() { "" } else { reality.short_id.as_str() }]
                     }
@@ -331,7 +455,7 @@ fn build_singbox_inbound(
                 }],
                 "tls": tls
             });
-            if let Some(transport) = build_singbox_transport(&cfg.transport) {
+            if let Some(transport) = build_singbox_transport(&cfg.transport, warnings) {
                 inbound["transport"] = transport;
             }
             Ok((inbound, false, false, uses_tls_files))
@@ -345,6 +469,12 @@ fn build_singbox_inbound(
                 "users": [{ "password": cfg.password }],
                 "tls": build_standard_server_tls(node, cfg.tls.server_name.as_deref())
             });
+            if let Some(up) = cfg.up_mbps {
+                inbound["up_mbps"] = json!(up);
+            }
+            if let Some(down) = cfg.down_mbps {
+                inbound["down_mbps"] = json!(down);
+            }
             if let Some(obfs) = &cfg.obfs {
                 inbound["obfs"] = json!({
                     "type": obfs.obfs_type,
@@ -360,7 +490,7 @@ fn build_singbox_inbound(
             Ok((inbound, false, true, true))
         }
         ProtocolConfig::TuicV5(cfg) => {
-            let inbound = json!({
+            let mut inbound = json!({
                 "type": "tuic",
                 "tag": "tuic-in",
                 "listen": "::",
@@ -372,6 +502,9 @@ fn build_singbox_inbound(
                 "congestion_control": cfg.congestion_control,
                 "tls": build_standard_server_tls(node, cfg.tls.server_name.as_deref())
             });
+            if cfg.zero_rtt {
+                inbound["zero_rtt_handshake"] = json!(true);
+            }
             Ok((inbound, false, true, true))
         }
         ProtocolConfig::AnyTls(cfg) => {
@@ -389,6 +522,13 @@ fn build_singbox_inbound(
             Ok((inbound, false, false, true))
         }
         ProtocolConfig::Shadowsocks(cfg) => {
+            if let Some(plugin) = &cfg.plugin
+                && !plugin.trim().is_empty()
+            {
+                warnings.push(format!(
+                    "节点配置了 SIP003 插件 ({plugin})，sing-box 服务端模板未自动集成外置插件进程，请在服务端单独部署对应插件。"
+                ));
+            }
             let inbound = json!({
                 "type": "shadowsocks",
                 "tag": "ss-in",
@@ -405,6 +545,7 @@ fn build_singbox_inbound(
                 .reverse_hints
                 .wireguard_server_private_key
                 .clone()
+                .filter(|s| !s.is_empty())
                 .unwrap_or_else(|| {
                     warnings.push("未填写 WireGuard 服务端私钥，已使用占位符 <SERVER_PRIVATE_KEY>。".to_string());
                     "<SERVER_PRIVATE_KEY>".to_string()
@@ -444,12 +585,17 @@ fn build_singbox_inbound(
                 "users": [{ "password": cfg.password }],
                 "tls": build_standard_server_tls(node, cfg.tls.server_name.as_deref())
             });
-            if let Some(transport) = build_singbox_transport(&cfg.transport) {
+            if let Some(transport) = build_singbox_transport(&cfg.transport, warnings) {
                 inbound["transport"] = transport;
             }
             Ok((inbound, false, false, true))
         }
         ProtocolConfig::Socks5(cfg) => {
+            if cfg.tls.as_ref().is_some_and(|t| t.enabled) {
+                warnings.push(
+                    "sing-box 的 socks 入站不支持原生 TLS 封装，已生成明文 SOCKS5 配置；如需服务端 TLS，请改用 Xray 模板导出或前置 Caddy/Nginx TLS 反代。".to_string(),
+                );
+            }
             let mut inbound = json!({
                 "type": "socks",
                 "tag": "socks-in",
@@ -472,13 +618,19 @@ fn build_singbox_inbound(
                     "alterId": cfg.alter_id
                 }]
             });
-            let uses_tls_files = if cfg.tls.enabled {
+            let uses_tls_files = if cfg.tls.reality.is_some() {
+                warnings.push(
+                    "sing-box VMess 入站不建议使用 Reality，已回退为常规 TLS 证书配置；如需 VMess+Reality 请使用 Xray 模板导出。".to_string(),
+                );
+                inbound["tls"] = build_standard_server_tls(node, cfg.tls.server_name.as_deref());
+                true
+            } else if cfg.tls.enabled {
                 inbound["tls"] = build_standard_server_tls(node, cfg.tls.server_name.as_deref());
                 true
             } else {
                 false
             };
-            if let Some(transport) = build_singbox_transport(&cfg.transport) {
+            if let Some(transport) = build_singbox_transport(&cfg.transport, warnings) {
                 inbound["transport"] = transport;
             }
             Ok((inbound, false, false, uses_tls_files))
@@ -504,6 +656,12 @@ fn build_singbox_inbound(
             Ok((inbound, false, false, uses_tls_files))
         }
         ProtocolConfig::Hysteria(cfg) => {
+            if !cfg.protocol.trim().is_empty() && !cfg.protocol.eq_ignore_ascii_case("udp") {
+                warnings.push(format!(
+                    "Hysteria v1 节点设置了传输协议 `{}`，sing-box 服务端仅支持标准 UDP 模式。",
+                    cfg.protocol
+                ));
+            }
             let mut inbound = json!({
                 "type": "hysteria",
                 "tag": "hy1-in",
@@ -572,62 +730,80 @@ fn derive_wg_server_addresses(client_addrs: &[String]) -> Vec<String> {
     out
 }
 
+fn build_xray_reality_settings(
+    node: &StandaloneNode,
+    sni_opt: Option<&str>,
+    reality: &crate::RealityConfig,
+    warnings: &mut Vec<String>,
+    generated_kp: &mut Option<RealityKeypair>,
+) -> serde_json::Value {
+    let private_key = match &node.reverse_hints.reality_private_key {
+        Some(pk) if !pk.is_empty() => pk.clone(),
+        _ => {
+            let kp = generate_reality_keypair();
+            warnings.push("已现场生成新 Reality 密钥对，请同步客户端公钥。".to_string());
+            let pk = kp.private_key.clone();
+            *generated_kp = Some(kp);
+            pk
+        }
+    };
+    let sni = sni_opt
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .unwrap_or("www.microsoft.com")
+        .to_string();
+    let dest_raw = node
+        .reverse_hints
+        .reality_handshake_dest
+        .clone()
+        .filter(|s| !s.trim().is_empty())
+        .unwrap_or_else(|| sni.clone());
+    let (dest_host, dest_port) = split_reality_dest(&dest_raw, 443);
+    let dest = if dest_host.contains(':') {
+        format!("[{dest_host}]:{dest_port}")
+    } else {
+        format!("{dest_host}:{dest_port}")
+    }
+    .to_string();
+    let mut server_names = vec![sni];
+    if !dest_host.is_empty() && !server_names.iter().any(|n| n == &dest_host) {
+        server_names.push(dest_host);
+    }
+    json!({
+        "dest": dest,
+        "serverNames": server_names,
+        "privateKey": private_key,
+        "shortIds": [reality.short_id]
+    })
+}
+
 fn build_xray_inbound(
     node: &StandaloneNode,
     listen_port: u16,
     warnings: &mut Vec<String>,
     generated_kp: &mut Option<RealityKeypair>,
-) -> Result<(serde_json::Value, bool, bool)> {
+) -> Result<(serde_json::Value, bool, bool, bool)> {
+    let (cert_path, key_path) = resolve_tls_cert_and_key_paths(node);
     match &node.protocol {
         ProtocolConfig::Vless(cfg) => {
             let mut stream = json!({ "network": xray_network_name(&cfg.transport) });
             apply_xray_transport(&mut stream, &cfg.transport);
             let mut uses_tls_files = false;
             if let Some(reality) = &cfg.tls.reality {
-                let private_key = match &node.reverse_hints.reality_private_key {
-                    Some(pk) if !pk.is_empty() => pk.clone(),
-                    _ => {
-                        let kp = generate_reality_keypair();
-                        warnings.push("已现场生成新 Reality 密钥对，请同步客户端公钥。".to_string());
-                        let pk = kp.private_key.clone();
-                        *generated_kp = Some(kp);
-                        pk
-                    }
-                };
-                let sni = cfg
-                    .tls
-                    .server_name
-                    .clone()
-                    .unwrap_or_else(|| "www.microsoft.com".to_string());
-                let dest_host = node
-                    .reverse_hints
-                    .reality_handshake_dest
-                    .clone()
-                    .filter(|s| !s.is_empty())
-                    .unwrap_or_else(|| sni.clone());
-                let dest = if dest_host.contains(':') {
-                    dest_host.clone()
-                } else {
-                    format!("{dest_host}:443")
-                };
-                let mut server_names = vec![sni];
-                let dest_name = dest_host.split(':').next().unwrap_or("");
-                if !dest_name.is_empty() && !server_names.iter().any(|n| n == dest_name) {
-                    server_names.push(dest_name.to_string());
-                }
                 stream["security"] = json!("reality");
-                stream["realitySettings"] = json!({
-                    "dest": dest,
-                    "serverNames": server_names,
-                    "privateKey": private_key,
-                    "shortIds": [reality.short_id]
-                });
+                stream["realitySettings"] = build_xray_reality_settings(
+                    node,
+                    cfg.tls.server_name.as_deref(),
+                    reality,
+                    warnings,
+                    generated_kp,
+                );
             } else if cfg.tls.enabled {
                 stream["security"] = json!("tls");
                 stream["tlsSettings"] = json!({
                     "certificates": [{
-                        "certificateFile": node.reverse_hints.tls_cert_path.clone().unwrap_or_else(|| "/etc/ssl/certs/fullchain.pem".to_string()),
-                        "keyFile": node.reverse_hints.tls_key_path.clone().unwrap_or_else(|| "/etc/ssl/private/privkey.pem".to_string())
+                        "certificateFile": cert_path,
+                        "keyFile": key_path
                     }]
                 });
                 uses_tls_files = true;
@@ -647,35 +823,110 @@ fn build_xray_inbound(
                     "streamSettings": stream
                 }),
                 uses_tls_files,
+                true,
                 false,
             ))
         }
-        ProtocolConfig::Shadowsocks(cfg) => Ok((
-            json!({
-                "listen": "0.0.0.0",
-                "port": listen_port,
-                "protocol": "shadowsocks",
-                "settings": {
-                    "method": cfg.method,
-                    "password": cfg.password,
-                    "network": "tcp,udp"
-                }
-            }),
-            false,
-            true,
-        )),
+        ProtocolConfig::Shadowsocks(cfg) => {
+            if let Some(plugin) = &cfg.plugin
+                && !plugin.trim().is_empty()
+            {
+                warnings.push(format!(
+                    "节点配置了 SIP003 插件 ({plugin})，Xray-core 服务端模板未自动集成外置插件进程，请在服务端单独部署对应插件。"
+                ));
+            }
+            Ok((
+                json!({
+                    "listen": "0.0.0.0",
+                    "port": listen_port,
+                    "protocol": "shadowsocks",
+                    "settings": {
+                        "method": cfg.method,
+                        "password": cfg.password,
+                        "network": "tcp,udp"
+                    }
+                }),
+                false,
+                true,
+                true,
+            ))
+        }
+        ProtocolConfig::WireGuard(cfg) => {
+            let server_priv = node
+                .reverse_hints
+                .wireguard_server_private_key
+                .clone()
+                .filter(|s| !s.is_empty())
+                .unwrap_or_else(|| {
+                    warnings.push(
+                        "未填写 WireGuard 服务端私钥，已使用占位符 <SERVER_PRIVATE_KEY>。"
+                            .to_string(),
+                    );
+                    "<SERVER_PRIVATE_KEY>".to_string()
+                });
+            let client_pub = derive_wireguard_public_key(&cfg.private_key).unwrap_or_else(|| {
+                warnings.push(
+                    "客户端 WireGuard 私钥不是标准 32 字节 Base64，已使用占位符 <CLIENT_DERIVED_PUBLIC_KEY>。"
+                        .to_string(),
+                );
+                "<CLIENT_DERIVED_PUBLIC_KEY>".to_string()
+            });
+            let server_addrs = derive_wg_server_addresses(&cfg.local_addresses);
+            let mut peer = json!({
+                "publicKey": client_pub,
+                "allowedIPs": cfg.local_addresses
+            });
+            if let Some(psk) = &cfg.preshared_key
+                && !psk.is_empty()
+            {
+                peer["preSharedKey"] = json!(psk);
+            }
+            let mut settings = json!({
+                "secretKey": server_priv,
+                "address": server_addrs,
+                "mtu": cfg.mtu,
+                "peers": [peer]
+            });
+            if let Some(res) = cfg.reserved {
+                settings["reserved"] = json!([res[0], res[1], res[2]]);
+            }
+            Ok((
+                json!({
+                    "listen": "0.0.0.0",
+                    "port": listen_port,
+                    "protocol": "wireguard",
+                    "settings": settings
+                }),
+                false,
+                false,
+                true,
+            ))
+        }
         ProtocolConfig::Trojan(cfg) => {
             let mut stream = json!({
-                "network": xray_network_name(&cfg.transport),
-                "security": "tls",
-                "tlsSettings": {
-                    "certificates": [{
-                        "certificateFile": node.reverse_hints.tls_cert_path.clone().unwrap_or_else(|| "/etc/ssl/certs/fullchain.pem".to_string()),
-                        "keyFile": node.reverse_hints.tls_key_path.clone().unwrap_or_else(|| "/etc/ssl/private/privkey.pem".to_string())
-                    }]
-                }
+                "network": xray_network_name(&cfg.transport)
             });
             apply_xray_transport(&mut stream, &cfg.transport);
+            let mut uses_tls_files = false;
+            if let Some(reality) = &cfg.tls.reality {
+                stream["security"] = json!("reality");
+                stream["realitySettings"] = build_xray_reality_settings(
+                    node,
+                    cfg.tls.server_name.as_deref(),
+                    reality,
+                    warnings,
+                    generated_kp,
+                );
+            } else {
+                stream["security"] = json!("tls");
+                stream["tlsSettings"] = json!({
+                    "certificates": [{
+                        "certificateFile": cert_path,
+                        "keyFile": key_path
+                    }]
+                });
+                uses_tls_files = true;
+            }
             Ok((
                 json!({
                     "listen": "0.0.0.0",
@@ -684,6 +935,7 @@ fn build_xray_inbound(
                     "settings": { "clients": [{ "password": cfg.password }] },
                     "streamSettings": stream
                 }),
+                uses_tls_files,
                 true,
                 false,
             ))
@@ -696,27 +948,47 @@ fn build_xray_inbound(
             } else {
                 settings["auth"] = json!("noauth");
             }
-            Ok((
-                json!({
-                    "listen": "0.0.0.0",
-                    "port": listen_port,
-                    "protocol": "socks",
-                    "settings": settings
-                }),
-                false,
-                false,
-            ))
+            let mut inbound = json!({
+                "listen": "0.0.0.0",
+                "port": listen_port,
+                "protocol": "socks",
+                "settings": settings
+            });
+            let mut uses_tls_files = false;
+            if cfg.tls.as_ref().is_some_and(|t| t.enabled) {
+                inbound["streamSettings"] = json!({
+                    "network": "tcp",
+                    "security": "tls",
+                    "tlsSettings": {
+                        "certificates": [{
+                            "certificateFile": cert_path,
+                            "keyFile": key_path
+                        }]
+                    }
+                });
+                uses_tls_files = true;
+            }
+            Ok((inbound, uses_tls_files, true, true))
         }
         ProtocolConfig::Vmess(cfg) => {
             let mut stream = json!({ "network": xray_network_name(&cfg.transport) });
             apply_xray_transport(&mut stream, &cfg.transport);
             let mut uses_tls_files = false;
-            if cfg.tls.enabled {
+            if let Some(reality) = &cfg.tls.reality {
+                stream["security"] = json!("reality");
+                stream["realitySettings"] = build_xray_reality_settings(
+                    node,
+                    cfg.tls.server_name.as_deref(),
+                    reality,
+                    warnings,
+                    generated_kp,
+                );
+            } else if cfg.tls.enabled {
                 stream["security"] = json!("tls");
                 stream["tlsSettings"] = json!({
                     "certificates": [{
-                        "certificateFile": node.reverse_hints.tls_cert_path.clone().unwrap_or_else(|| "/etc/ssl/certs/fullchain.pem".to_string()),
-                        "keyFile": node.reverse_hints.tls_key_path.clone().unwrap_or_else(|| "/etc/ssl/private/privkey.pem".to_string())
+                        "certificateFile": cert_path,
+                        "keyFile": key_path
                     }]
                 });
                 uses_tls_files = true;
@@ -735,6 +1007,7 @@ fn build_xray_inbound(
                     "streamSettings": stream
                 }),
                 uses_tls_files,
+                true,
                 false,
             ))
         }
@@ -758,23 +1031,20 @@ fn build_xray_inbound(
                     "security": "tls",
                     "tlsSettings": {
                         "certificates": [{
-                            "certificateFile": node.reverse_hints.tls_cert_path.clone().unwrap_or_else(|| "/etc/ssl/certs/fullchain.pem".to_string()),
-                            "keyFile": node.reverse_hints.tls_key_path.clone().unwrap_or_else(|| "/etc/ssl/private/privkey.pem".to_string())
+                            "certificateFile": cert_path,
+                            "keyFile": key_path
                         }]
                     }
                 });
                 uses_tls_files = true;
             }
-            Ok((inbound, uses_tls_files, false))
+            Ok((inbound, uses_tls_files, true, false))
         }
         ProtocolConfig::Ssh(_) => Err(IrError::Unsupported(
             "SSH 节点不支持 Xray-core 服务端配置反向导出，请直接使用系统 OpenSSH (sshd) 配置".to_string(),
         )),
         ProtocolConfig::Hysteria2(_) | ProtocolConfig::TuicV5(_) | ProtocolConfig::AnyTls(_) => Err(IrError::Unsupported(
             "Xray-core 服务端不支持 Hysteria2 / TUIC v5 / AnyTLS，请改用 sing-box 或 Hysteria2 模板导出".to_string(),
-        )),
-        ProtocolConfig::WireGuard(_) => Err(IrError::Unsupported(
-            "WireGuard 服务端建议使用 sing-box 或内核原生 wg-quick 配置".to_string(),
         )),
         ProtocolConfig::Ssr(_)
         | ProtocolConfig::Snell(_)
@@ -827,16 +1097,7 @@ fn apply_xray_transport(stream: &mut serde_json::Value, transport: &TransportSet
 }
 
 fn build_standard_server_tls(node: &StandaloneNode, sni: Option<&str>) -> serde_json::Value {
-    let cert = node
-        .reverse_hints
-        .tls_cert_path
-        .clone()
-        .unwrap_or_else(|| "/etc/ssl/certs/fullchain.pem".to_string());
-    let key = node
-        .reverse_hints
-        .tls_key_path
-        .clone()
-        .unwrap_or_else(|| "/etc/ssl/private/privkey.pem".to_string());
+    let (cert, key) = resolve_tls_cert_and_key_paths(node);
     let mut tls = json!({
         "enabled": true,
         "certificate_path": cert,
@@ -848,7 +1109,10 @@ fn build_standard_server_tls(node: &StandaloneNode, sni: Option<&str>) -> serde_
     tls
 }
 
-fn build_singbox_transport(transport: &TransportSettings) -> Option<serde_json::Value> {
+fn build_singbox_transport(
+    transport: &TransportSettings,
+    warnings: &mut Vec<String>,
+) -> Option<serde_json::Value> {
     match transport {
         TransportSettings::Tcp => None,
         TransportSettings::Ws { path, host } => {
@@ -869,6 +1133,9 @@ fn build_singbox_transport(transport: &TransportSettings) -> Option<serde_json::
             Some(obj)
         }
         TransportSettings::Xhttp { path, host, .. } => {
+            warnings.push(
+                "sing-box 不支持原生 XHTTP / SplitHTTP 传输层，已降级生成 HTTP/2 (`type: http`) 配置；如需原生 XHTTP 服务端请改用 Xray 模板导出。".to_string(),
+            );
             let mut obj = json!({ "type": "http", "path": path });
             if let Some(h) = host {
                 obj["host"] = json!([h]);
@@ -888,12 +1155,8 @@ fn xray_network_name(transport: &TransportSettings) -> &'static str {
     }
 }
 
-fn singbox_docker_compose(uses_tls_files: bool) -> String {
-    let tls_vols = if uses_tls_files {
-        "\n      - /etc/ssl/certs:/etc/ssl/certs:ro\n      - /etc/ssl/private:/etc/ssl/private:ro"
-    } else {
-        ""
-    };
+fn singbox_docker_compose(node: &StandaloneNode, uses_tls_files: bool) -> String {
+    let tls_vols = tls_volume_mounts(node, uses_tls_files);
     format!(
         r#"services:
   sing-box:
@@ -926,12 +1189,8 @@ WantedBy=multi-user.target
     .to_string()
 }
 
-fn xray_docker_compose(uses_tls_files: bool) -> String {
-    let tls_vols = if uses_tls_files {
-        "\n      - /etc/ssl/certs:/etc/ssl/certs:ro\n      - /etc/ssl/private:/etc/ssl/private:ro"
-    } else {
-        ""
-    };
+fn xray_docker_compose(node: &StandaloneNode, uses_tls_files: bool) -> String {
+    let tls_vols = tls_volume_mounts(node, uses_tls_files);
     format!(
         r#"services:
   xray:
@@ -964,12 +1223,8 @@ WantedBy=multi-user.target
     .to_string()
 }
 
-fn hysteria2_docker_compose(uses_tls_files: bool) -> String {
-    let tls_vols = if uses_tls_files {
-        "\n      - /etc/ssl/certs:/etc/ssl/certs:ro\n      - /etc/ssl/private:/etc/ssl/private:ro"
-    } else {
-        ""
-    };
+fn hysteria2_docker_compose(node: &StandaloneNode, uses_tls_files: bool) -> String {
+    let tls_vols = tls_volume_mounts(node, uses_tls_files);
     format!(
         r#"services:
   hysteria2:

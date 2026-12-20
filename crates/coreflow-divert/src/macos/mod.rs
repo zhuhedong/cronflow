@@ -6,8 +6,9 @@ pub mod wifi_env;
 
 pub use ne_bridge::MacNeAppProxyBackend;
 pub use process::*;
-pub use system_proxy::MacSystemProxyBackend;
+pub use system_proxy::{MacSystemProxyBackend, PreApplyServiceHook};
 pub use utun_split::{
-    MacUtunSplitBackend, detect_primary_ipv6_gateway, resolve_host_ips, resolve_host_ips_batch,
+    InstalledRoute, MacUtunSplitBackend, detect_primary_ipv6_gateway, resolve_host_ips,
+    resolve_host_ips_batch,
 };
 pub use wifi_env::*;

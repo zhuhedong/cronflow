@@ -2,6 +2,7 @@ use chrono::{DateTime, Utc};
 use serde::{Deserialize, Serialize};
 use uuid::Uuid;
 
+use crate::model::{default_true, is_false, is_true};
 use crate::{ChainId, GroupId, NodeId, RoutingMode, SubId};
 
 pub type RuleId = Uuid;
@@ -106,10 +107,6 @@ pub struct AppRule {
     pub updated_at: DateTime<Utc>,
 }
 
-fn default_true() -> bool {
-    true
-}
-
 impl AppRule {
     pub fn new(
         display_name: impl Into<String>,
@@ -140,14 +137,18 @@ pub enum TrafficRuleKind {
     DomainSuffix,
     DomainKeyword,
     DomainRegex,
+    DomainWildcard,
     IpCidr,
     SrcIpCidr,
+    IpSuffix,
     GeoSite,
     GeoIp,
     IpAsn,
     DstPort,
     SrcPort,
     Network,
+    ProcessName,
+    ProcessPath,
     RuleSet,
     LogicalAnd,
     LogicalOr,
@@ -161,14 +162,18 @@ impl TrafficRuleKind {
             Self::DomainSuffix => "域名后缀 (DOMAIN-SUFFIX)",
             Self::DomainKeyword => "域名关键字 (DOMAIN-KEYWORD)",
             Self::DomainRegex => "域名正则 (DOMAIN-REGEX)",
+            Self::DomainWildcard => "通配符域名 (DOMAIN-WILDCARD)",
             Self::IpCidr => "目标网段 (IP-CIDR)",
             Self::SrcIpCidr => "源 IP 网段 (SRC-IP-CIDR)",
+            Self::IpSuffix => "IP 后缀 (IP-SUFFIX)",
             Self::GeoSite => "GeoSite 域名集",
             Self::GeoIp => "GeoIP 国家/地区",
             Self::IpAsn => "自治系统号 (IP-ASN)",
             Self::DstPort => "目标端口 (DST-PORT)",
             Self::SrcPort => "源端口 (SRC-PORT)",
             Self::Network => "传输层协议 (NETWORK)",
+            Self::ProcessName => "进程名称 (PROCESS-NAME)",
+            Self::ProcessPath => "进程路径 (PROCESS-PATH)",
             Self::RuleSet => "规则集 (RULE-SET)",
             Self::LogicalAnd => "逻辑与复合 (AND)",
             Self::LogicalOr => "逻辑或复合 (OR)",
@@ -182,14 +187,18 @@ impl TrafficRuleKind {
             Self::DomainSuffix => "DOMAIN-SUFFIX",
             Self::DomainKeyword => "DOMAIN-KEYWORD",
             Self::DomainRegex => "DOMAIN-REGEX",
+            Self::DomainWildcard => "DOMAIN-WILDCARD",
             Self::IpCidr => "IP-CIDR",
             Self::SrcIpCidr => "SRC-IP-CIDR",
+            Self::IpSuffix => "IP-SUFFIX",
             Self::GeoSite => "GEOSITE",
             Self::GeoIp => "GEOIP",
             Self::IpAsn => "IP-ASN",
             Self::DstPort => "DST-PORT",
             Self::SrcPort => "SRC-PORT",
             Self::Network => "NETWORK",
+            Self::ProcessName => "PROCESS-NAME",
+            Self::ProcessPath => "PROCESS-PATH",
             Self::RuleSet => "RULE-SET",
             Self::LogicalAnd => "AND",
             Self::LogicalOr => "OR",
@@ -197,20 +206,24 @@ impl TrafficRuleKind {
         }
     }
 
-    pub const fn all() -> [TrafficRuleKind; 16] {
+    pub const fn all() -> [TrafficRuleKind; 20] {
         [
             Self::Domain,
             Self::DomainSuffix,
             Self::DomainKeyword,
             Self::DomainRegex,
+            Self::DomainWildcard,
             Self::IpCidr,
             Self::SrcIpCidr,
+            Self::IpSuffix,
             Self::GeoSite,
             Self::GeoIp,
             Self::IpAsn,
             Self::DstPort,
             Self::SrcPort,
             Self::Network,
+            Self::ProcessName,
+            Self::ProcessPath,
             Self::RuleSet,
             Self::LogicalAnd,
             Self::LogicalOr,
@@ -226,15 +239,18 @@ pub struct TrafficRule {
     pub payload: String,
     #[serde(default)]
     pub target: OutboundTarget,
-    #[serde(default)]
+    #[serde(default, skip_serializing_if = "is_false")]
     pub no_resolve: bool,
-    #[serde(default = "default_true")]
+    /// When true (from Clash `,src` modifier on `GEOIP` / `IP-ASN`), matches source IP instead of destination IP.
+    #[serde(default, skip_serializing_if = "is_false")]
+    pub source_match: bool,
+    #[serde(default = "default_true", skip_serializing_if = "is_true")]
     pub enabled: bool,
     #[serde(default)]
     pub priority: i32,
-    #[serde(default)]
+    #[serde(default, skip_serializing_if = "String::is_empty")]
     pub remark: String,
-    #[serde(default)]
+    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub source_sub_id: Option<SubId>,
 }
 
@@ -250,6 +266,7 @@ impl TrafficRule {
             payload: payload.into(),
             target,
             no_resolve: false,
+            source_match: false,
             enabled: true,
             priority: 100,
             remark: String::new(),
@@ -261,16 +278,23 @@ impl TrafficRule {
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct RuleProvider {
     pub name: String,
+    #[serde(default)]
     pub url: String,
     #[serde(default = "default_rule_behavior")]
     pub behavior: String,
     #[serde(default = "default_rule_format")]
     pub format: String,
-    #[serde(default)]
+    /// Inline rule entries when imported from a Clash `type: inline` rule-provider.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub inline_payload: Vec<String>,
+    /// Local path when imported from a Clash `type: file` rule-provider.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub file_path: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub updated_at: Option<DateTime<Utc>>,
-    #[serde(default = "default_true")]
+    #[serde(default = "default_true", skip_serializing_if = "is_true")]
     pub enabled: bool,
-    #[serde(default)]
+    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub source_sub_id: Option<SubId>,
 }
 
@@ -301,10 +325,60 @@ impl RuleProvider {
             url: raw_url,
             behavior: safe_beh,
             format: safe_fmt,
+            inline_payload: Vec::new(),
+            file_path: None,
             updated_at: None,
             enabled: true,
             source_sub_id: None,
         }
+    }
+
+    pub fn new_inline(
+        name: impl Into<String>,
+        behavior: impl Into<String>,
+        inline_payload: Vec<String>,
+    ) -> Self {
+        let raw_beh = behavior.into();
+        Self {
+            name: name.into(),
+            url: String::new(),
+            behavior: normalize_ruleset_behavior(&raw_beh).to_string(),
+            format: "inline".to_string(),
+            inline_payload,
+            file_path: None,
+            updated_at: None,
+            enabled: true,
+            source_sub_id: None,
+        }
+    }
+
+    pub fn new_file(
+        name: impl Into<String>,
+        file_path: impl Into<String>,
+        behavior: impl Into<String>,
+        format: impl Into<String>,
+    ) -> Self {
+        let path_str = file_path.into();
+        let raw_fmt = format.into();
+        let safe_fmt = normalize_ruleset_format(&raw_fmt, &path_str)
+            .unwrap_or("yaml")
+            .to_string();
+        let raw_beh = behavior.into();
+        Self {
+            name: name.into(),
+            url: String::new(),
+            behavior: normalize_ruleset_behavior(&raw_beh).to_string(),
+            format: safe_fmt,
+            inline_payload: Vec::new(),
+            file_path: Some(path_str),
+            updated_at: None,
+            enabled: true,
+            source_sub_id: None,
+        }
+    }
+
+    pub fn sanitized_stem(&self) -> String {
+        sanitize_ruleset_stem(&self.name)
     }
 }
 

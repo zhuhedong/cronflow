@@ -1,8 +1,12 @@
 use std::collections::HashMap;
 
-use coreflow_ir::{EngineMode, OutboundTarget, ProxyRunState, RoutingMode};
+use coreflow_ir::{
+    ChainId, EngineMode, GroupId, NodeId, OutboundTarget, ProxyRunState, RoutingMode,
+};
 use tray_icon::menu::{CheckMenuItem, Menu, MenuEvent, MenuItem, PredefinedMenuItem, Submenu};
 use tray_icon::{Icon, TrayIcon, TrayIconBuilder};
+
+use crate::i18n::{UiLang, routing_mode_label, tr};
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum TrayAction {
@@ -19,18 +23,54 @@ pub enum TrayAction {
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct TrayMenuSnapshot {
+    pub lang: UiLang,
     pub running: bool,
     pub routing_mode: RoutingMode,
     pub engine_mode: EngineMode,
     pub default_outbound: OutboundTarget,
-    pub groups: Vec<(coreflow_ir::GroupId, String)>,
-    pub chains: Vec<(coreflow_ir::ChainId, String)>,
-    pub nodes: Vec<(coreflow_ir::NodeId, String, &'static str, Option<u32>)>,
+    pub groups: Vec<(GroupId, String)>,
+    pub chains: Vec<(ChainId, String, Option<u32>)>,
+    pub nodes: Vec<(NodeId, String, &'static str, Option<u32>)>,
+}
+
+/// Structural shape of the native menu. Only changes to language or the ordered list of IDs
+/// require calling `tray.set_menu(...)`; state, selection, and latency updates mutate items in-place
+/// so an open macOS Menu Bar dropdown is never abruptly dismissed or invalidated.
+#[derive(Debug, Clone, PartialEq, Eq)]
+struct TrayTopologyKey {
+    lang: UiLang,
+    group_ids: Vec<GroupId>,
+    chain_ids: Vec<ChainId>,
+    node_ids: Vec<NodeId>,
+}
+
+impl TrayTopologyKey {
+    fn from_snapshot(snap: &TrayMenuSnapshot) -> Self {
+        Self {
+            lang: snap.lang,
+            group_ids: snap.groups.iter().map(|(id, _)| *id).collect(),
+            chain_ids: snap.chains.iter().map(|(id, _, _)| *id).collect(),
+            node_ids: snap.nodes.iter().map(|(id, _, _, _)| *id).collect(),
+        }
+    }
+}
+
+struct TrayLiveHandles {
+    toggle_item: MenuItem,
+    mode_submenu: Submenu,
+    routing_items: Vec<(RoutingMode, CheckMenuItem)>,
+    engine_items: Vec<(EngineMode, CheckMenuItem)>,
+    direct_item: CheckMenuItem,
+    group_items: Vec<(GroupId, CheckMenuItem)>,
+    chain_items: Vec<(ChainId, CheckMenuItem)>,
+    node_items: Vec<(NodeId, CheckMenuItem)>,
 }
 
 pub struct MacTrayController {
     tray: TrayIcon,
     actions_by_id: HashMap<String, TrayAction>,
+    handles: Option<TrayLiveHandles>,
+    last_topology: Option<TrayTopologyKey>,
     last_revision: u64,
     last_snapshot: Option<TrayMenuSnapshot>,
     last_speed_key: Option<(bool, u64, u64)>,
@@ -38,10 +78,11 @@ pub struct MacTrayController {
 }
 
 impl MacTrayController {
-    /// Initializes a native macOS Menu Bar icon with dynamic submenus & live throughput title support.
+    /// Initializes a native Menu Bar / System Tray icon with dynamic submenus & live throughput title support.
     pub fn try_new() -> Option<Self> {
         let mut actions_by_id = HashMap::new();
         let initial_snap = TrayMenuSnapshot {
+            lang: UiLang::ZhCn,
             running: false,
             routing_mode: RoutingMode::Rule,
             engine_mode: EngineMode::UtunSplit,
@@ -50,11 +91,12 @@ impl MacTrayController {
             chains: Vec::new(),
             nodes: Vec::new(),
         };
-        let menu = build_dynamic_menu(&initial_snap, &mut actions_by_id);
+        let topology = TrayTopologyKey::from_snapshot(&initial_snap);
+        let (menu, handles) = build_dynamic_menu(&initial_snap, &mut actions_by_id);
 
         let icon = build_template_icon()?;
         let builder = TrayIconBuilder::new()
-            .with_tooltip("CoreFlow · 全能原生代理客户端")
+            .with_tooltip("CoreFlow · Cross-Platform Native Proxy Client")
             .with_menu(Box::new(menu));
         #[cfg(target_os = "macos")]
         let builder = builder.with_icon_templated(icon);
@@ -65,6 +107,8 @@ impl MacTrayController {
         Some(Self {
             tray,
             actions_by_id,
+            handles: Some(handles),
+            last_topology: Some(topology),
             last_revision: 0,
             last_snapshot: Some(initial_snap),
             last_speed_key: None,
@@ -82,23 +126,40 @@ impl MacTrayController {
         self.sync_menu(snap);
     }
 
-    /// Rebuilds the macOS Menu Bar submenu tree only when proxy state, mode, or outbound pool changes.
+    /// Updates the tray menu: mutates item labels and checkmarks in-place when topology is unchanged,
+    /// and rebuilds the native `Menu` only when groups/chains/nodes or UI language structurally change.
     pub fn sync_menu(&mut self, snap: TrayMenuSnapshot) {
         if self.last_snapshot.as_ref() == Some(&snap) {
             return;
         }
+        let next_topology = TrayTopologyKey::from_snapshot(&snap);
+        if self.last_topology.as_ref() == Some(&next_topology)
+            && let Some(handles) = &self.handles
+        {
+            update_handles_in_place(handles, &snap);
+            self.last_snapshot = Some(snap);
+            return;
+        }
+
         let mut next_map = HashMap::new();
-        let menu = build_dynamic_menu(&snap, &mut next_map);
+        let (menu, handles) = build_dynamic_menu(&snap, &mut next_map);
         self.tray.set_menu(Some(Box::new(menu)));
         self.actions_by_id = next_map;
+        self.handles = Some(handles);
+        self.last_topology = Some(next_topology);
         self.last_snapshot = Some(snap);
     }
 
     /// Updates the compact live speed text beside the macOS Menu Bar icon (e.g. ` ↑12K ↓3.4M`).
+    /// Quantizes raw byte rates into display buckets first so `format!` only allocates when visible text changes.
     pub fn sync_speed_title(&mut self, show: bool, running: bool, up_bps: u64, down_bps: u64) {
         let active = show && running;
         let key = if active {
-            (true, up_bps, down_bps)
+            (
+                true,
+                quantize_speed_bucket(up_bps),
+                quantize_speed_bucket(down_bps),
+            )
         } else {
             (false, 0, 0)
         };
@@ -124,11 +185,16 @@ impl MacTrayController {
 
     pub fn poll_action(&self) -> Option<TrayAction> {
         let event = MenuEvent::receiver().try_recv().ok()?;
-        self.actions_by_id.get(event.id.0.as_str()).cloned()
+        self.resolve_menu_id(event.id.0.as_str())
+    }
+
+    pub fn resolve_menu_id(&self, menu_id: &str) -> Option<TrayAction> {
+        self.actions_by_id.get(menu_id).cloned()
     }
 
     pub fn capture_snapshot(store: &crate::store::AppStore) -> TrayMenuSnapshot {
         TrayMenuSnapshot {
+            lang: store.ui_lang(),
             running: store.service_status.state == ProxyRunState::Running,
             routing_mode: store.bundle.runtime.routing_mode,
             engine_mode: store.bundle.runtime.engine_mode,
@@ -143,7 +209,10 @@ impl MacTrayController {
                 .bundle
                 .chains
                 .iter()
-                .map(|c| (c.id, c.name.clone()))
+                .map(|c| {
+                    let ms = store.chain_latencies.get(&c.id).copied().flatten();
+                    (c.id, c.name.clone(), ms)
+                })
                 .collect(),
             nodes: store
                 .bundle
@@ -159,55 +228,136 @@ impl MacTrayController {
     }
 }
 
+fn format_toggle_label(lang: UiLang, running: bool) -> &'static str {
+    if running {
+        tr(
+            lang,
+            "● 代理运行中 — 点击停止",
+            "● Proxy Running — Click to Stop",
+        )
+    } else {
+        tr(
+            lang,
+            "○ 代理已停止 — 点击启动",
+            "○ Proxy Stopped — Click to Start",
+        )
+    }
+}
+
+fn format_mode_submenu_label(lang: UiLang, mode: RoutingMode) -> String {
+    format!(
+        "{} ({})",
+        tr(lang, "路由模式", "Routing Mode"),
+        routing_mode_label(lang, mode)
+    )
+}
+
+fn format_group_item_label(lang: UiLang, name: &str) -> String {
+    format!("{} {name}", tr(lang, "[策略组]", "[Group]"))
+}
+
+fn format_chain_item_label(lang: UiLang, name: &str, ms: Option<u32>) -> String {
+    let prefix = tr(lang, "[链式]", "[Chain]");
+    match ms {
+        Some(v) => format!("{prefix} {name} ({v}ms)"),
+        None => format!("{prefix} {name}"),
+    }
+}
+
+fn format_node_item_label(name: &str, badge: &str, ms: Option<u32>) -> String {
+    match ms {
+        Some(v) => format!("{name} ({badge} {v}ms)"),
+        None => format!("{name} ({badge})"),
+    }
+}
+
+fn update_handles_in_place(handles: &TrayLiveHandles, snap: &TrayMenuSnapshot) {
+    handles
+        .toggle_item
+        .set_text(format_toggle_label(snap.lang, snap.running));
+    handles
+        .mode_submenu
+        .set_text(format_mode_submenu_label(snap.lang, snap.routing_mode));
+
+    for (mode, chk) in &handles.routing_items {
+        chk.set_checked(snap.routing_mode == *mode);
+    }
+    for (eng, chk) in &handles.engine_items {
+        chk.set_checked(snap.engine_mode == *eng);
+    }
+    handles
+        .direct_item
+        .set_checked(snap.default_outbound == OutboundTarget::Direct);
+
+    for ((gid, chk), (_, name)) in handles.group_items.iter().zip(snap.groups.iter()) {
+        chk.set_text(format_group_item_label(snap.lang, name));
+        chk.set_checked(snap.default_outbound == OutboundTarget::Group(*gid));
+    }
+    for ((cid, chk), (_, name, ms)) in handles.chain_items.iter().zip(snap.chains.iter()) {
+        chk.set_text(format_chain_item_label(snap.lang, name, *ms));
+        chk.set_checked(snap.default_outbound == OutboundTarget::Chain(*cid));
+    }
+    for ((nid, chk), (_, name, badge, ms)) in handles.node_items.iter().zip(snap.nodes.iter()) {
+        chk.set_text(format_node_item_label(name, badge, *ms));
+        chk.set_checked(snap.default_outbound == OutboundTarget::Node(*nid));
+    }
+}
+
 fn build_dynamic_menu(
     snap: &TrayMenuSnapshot,
     actions: &mut HashMap<String, TrayAction>,
-) -> Menu {
+) -> (Menu, TrayLiveHandles) {
+    let lang = snap.lang;
     let menu = Menu::new();
 
-    let toggle_label = if snap.running {
-        "● 代理运行中 — 点击停止"
-    } else {
-        "○ 代理已停止 — 点击启动"
-    };
-    let item_toggle = MenuItem::new(toggle_label, true, None);
-    actions.insert(item_toggle.id().0.clone(), TrayAction::ToggleProxy);
-    let _ = menu.append(&item_toggle);
+    let toggle_item = MenuItem::new(format_toggle_label(lang, snap.running), true, None);
+    actions.insert(toggle_item.id().0.clone(), TrayAction::ToggleProxy);
+    let _ = menu.append(&toggle_item);
     let _ = menu.append(&PredefinedMenuItem::separator());
 
     // 1. Routing Mode Submenu
-    let mode_sub = Submenu::new(
-        format!("路由模式 ({})", snap.routing_mode.display_name()),
+    let mode_submenu = Submenu::new(
+        format_mode_submenu_label(lang, snap.routing_mode),
         true,
     );
+    let mut routing_items = Vec::with_capacity(3);
     for mode in RoutingMode::all() {
         let chk = CheckMenuItem::new(
-            mode.display_name(),
+            routing_mode_label(lang, mode),
             true,
             snap.routing_mode == mode,
             None,
         );
         actions.insert(chk.id().0.clone(), TrayAction::SetRoutingMode(mode));
-        let _ = mode_sub.append(&chk);
+        let _ = mode_submenu.append(&chk);
+        routing_items.push((mode, chk));
     }
-    let _ = menu.append(&mode_sub);
+    let _ = menu.append(&mode_submenu);
 
     // 2. Engine Mode Submenu
-    let eng_sub = Submenu::new("分流引擎模式", true);
+    let eng_sub = Submenu::new(tr(lang, "分流引擎模式", "Engine Mode"), true);
+    let mut engine_items = Vec::with_capacity(2);
     for (eng, label) in [
-        (EngineMode::UtunSplit, "TUN 虚拟网卡全局分流"),
-        (EngineMode::SystemProxy, "系统代理轻量模式"),
+        (
+            EngineMode::UtunSplit,
+            tr(lang, "TUN 虚拟网卡全局分流", "TUN Virtual Interface"),
+        ),
+        (
+            EngineMode::SystemProxy,
+            tr(lang, "系统代理轻量模式", "System Proxy (Lightweight)"),
+        ),
     ] {
         let chk = CheckMenuItem::new(label, true, snap.engine_mode == eng, None);
         actions.insert(chk.id().0.clone(), TrayAction::SetEngineMode(eng));
         let _ = eng_sub.append(&chk);
+        engine_items.push((eng, chk));
     }
     let _ = menu.append(&eng_sub);
 
     // 3. Outbound Target Switcher Submenu (Groups + Chains + Standalone/Sub Nodes)
-    let out_sub = Submenu::new("快速切换默认出口", true);
+    let out_sub = Submenu::new(tr(lang, "快速切换默认出口", "Default Outbound"), true);
     let direct_item = CheckMenuItem::new(
-        "物理网卡直连 (DIRECT)",
+        tr(lang, "物理网卡直连 (DIRECT)", "Direct (Bypass Proxy)"),
         true,
         snap.default_outbound == OutboundTarget::Direct,
         None,
@@ -218,81 +368,122 @@ fn build_dynamic_menu(
     );
     let _ = out_sub.append(&direct_item);
 
+    let mut group_items = Vec::with_capacity(snap.groups.len());
     if !snap.groups.is_empty() {
         let _ = out_sub.append(&PredefinedMenuItem::separator());
         for (gid, name) in &snap.groups {
             let tgt = OutboundTarget::Group(*gid);
             let chk = CheckMenuItem::new(
-                format!("[策略组] {name}"),
+                format_group_item_label(lang, name),
                 true,
                 snap.default_outbound == tgt,
                 None,
             );
             actions.insert(chk.id().0.clone(), TrayAction::SelectOutbound(tgt));
             let _ = out_sub.append(&chk);
+            group_items.push((*gid, chk));
         }
     }
 
+    let mut chain_items = Vec::with_capacity(snap.chains.len());
     if !snap.chains.is_empty() {
         let _ = out_sub.append(&PredefinedMenuItem::separator());
-        for (cid, name) in &snap.chains {
+        for (cid, name, ms) in &snap.chains {
             let tgt = OutboundTarget::Chain(*cid);
             let chk = CheckMenuItem::new(
-                format!("[链式] {name}"),
+                format_chain_item_label(lang, name, *ms),
                 true,
                 snap.default_outbound == tgt,
                 None,
             );
             actions.insert(chk.id().0.clone(), TrayAction::SelectOutbound(tgt));
             let _ = out_sub.append(&chk);
+            chain_items.push((*cid, chk));
         }
     }
 
+    let mut node_items = Vec::with_capacity(snap.nodes.len());
     if !snap.nodes.is_empty() {
         let _ = out_sub.append(&PredefinedMenuItem::separator());
         for (nid, name, badge, ms) in &snap.nodes {
             let tgt = OutboundTarget::Node(*nid);
-            let suffix = match ms {
-                Some(v) => format!(" ({badge} {v}ms)"),
-                None => format!(" ({badge})"),
-            };
             let chk = CheckMenuItem::new(
-                format!("{name}{suffix}"),
+                format_node_item_label(name, badge, *ms),
                 true,
                 snap.default_outbound == tgt,
                 None,
             );
             actions.insert(chk.id().0.clone(), TrayAction::SelectOutbound(tgt));
             let _ = out_sub.append(&chk);
+            node_items.push((*nid, chk));
         }
     }
     let _ = menu.append(&out_sub);
 
     let _ = menu.append(&PredefinedMenuItem::separator());
 
-    let item_sub_sync = MenuItem::new("更新全部远程订阅", true, None);
+    let item_sub_sync = MenuItem::new(
+        tr(lang, "更新全部远程订阅", "Update All Subscriptions"),
+        true,
+        None,
+    );
     actions.insert(item_sub_sync.id().0.clone(), TrayAction::RefreshAllSubs);
     let _ = menu.append(&item_sub_sync);
 
-    let item_copy_env = MenuItem::new("复制终端代理命令", true, None);
+    let item_copy_env = MenuItem::new(
+        tr(lang, "复制终端代理命令", "Copy Terminal Proxy Env"),
+        true,
+        None,
+    );
     actions.insert(item_copy_env.id().0.clone(), TrayAction::CopyShellEnv);
     let _ = menu.append(&item_copy_env);
 
-    let item_recover = MenuItem::new("Fail-Safe 恢复宿主机网络", true, None);
+    let item_recover = MenuItem::new(
+        tr(lang, "Fail-Safe 恢复宿主机网络", "Fail-Safe Network Recovery"),
+        true,
+        None,
+    );
     actions.insert(item_recover.id().0.clone(), TrayAction::RecoverNetwork);
     let _ = menu.append(&item_recover);
 
     let _ = menu.append(&PredefinedMenuItem::separator());
 
-    let item_show = MenuItem::new("打开 CoreFlow 主界面", true, None);
+    let item_show = MenuItem::new(
+        tr(lang, "打开 CoreFlow 主界面", "Open CoreFlow Window"),
+        true,
+        None,
+    );
     actions.insert(item_show.id().0.clone(), TrayAction::ShowWindow);
     let _ = menu.append(&item_show);
 
-    let item_quit = MenuItem::new("退出 CoreFlow", true, None);
+    let item_quit = MenuItem::new(tr(lang, "退出 CoreFlow", "Quit CoreFlow"), true, None);
     actions.insert(item_quit.id().0.clone(), TrayAction::Quit);
     let _ = menu.append(&item_quit);
 
-    menu
+    let handles = TrayLiveHandles {
+        toggle_item,
+        mode_submenu,
+        routing_items,
+        engine_items,
+        direct_item,
+        group_items,
+        chain_items,
+        node_items,
+    };
+    (menu, handles)
+}
+
+/// Maps `bps` into discrete buckets matching [`compact_speed`] formatting precision so unchanged
+/// compact labels never allocate temporary strings.
+pub fn quantize_speed_bucket(bps: u64) -> u64 {
+    if bps >= 1024 * 1024 {
+        // 0.1 MiB/s buckets (shifted above KiB space to avoid collisions)
+        (1 << 40) | (((bps as f64 / (1024.0 * 1024.0)) * 10.0).round() as u64)
+    } else if bps >= 1024 {
+        (1 << 30) | ((bps as f64 / 1024.0).round() as u64)
+    } else {
+        bps
+    }
 }
 
 pub fn compact_speed(bps: u64) -> String {
@@ -404,5 +595,13 @@ mod tests {
         assert_eq!(compact_speed(512), "512B");
         assert_eq!(compact_speed(12 * 1024), "12K");
         assert_eq!(compact_speed(3 * 1024 * 1024), "3.0M");
+        assert_eq!(
+            quantize_speed_bucket(12 * 1024 + 10),
+            quantize_speed_bucket(12 * 1024 + 200)
+        );
+        assert_ne!(
+            quantize_speed_bucket(12 * 1024),
+            quantize_speed_bucket(13 * 1024)
+        );
     }
 }

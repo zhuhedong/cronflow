@@ -144,39 +144,41 @@ impl RequestAuditor {
     /// and transitioning vanished connections from `Active` -> `Closed`.
     pub fn ingest_live_connections(&self, live: &[LiveConnectionObservation]) {
         let now = Utc::now();
-        let live_ids: HashSet<&str> = live.iter().map(|c| c.id.as_str()).collect();
+        let live_by_id: HashMap<&str, &LiveConnectionObservation> =
+            live.iter().map(|c| (c.id.as_str(), c)).collect();
+        let mut seen_existing: HashSet<&str> = HashSet::with_capacity(live.len());
         let mut guard = self.requests.lock();
 
-        // Build an O(N) lookup table from existing request ID -> index to avoid O(N*M) linear scans.
-        let mut index_by_id: HashMap<String, usize> = HashMap::with_capacity(guard.len());
-        for (idx, item) in guard.iter_mut().enumerate() {
-            if item.status == AuditRequestStatus::Active && !live_ids.contains(item.id.as_str()) {
+        // 1. Update existing entries in-place in a single pass with zero String key allocations.
+        for item in guard.iter_mut() {
+            if let Some(obs) = live_by_id.get(item.id.as_str()) {
+                seen_existing.insert(obs.id.as_str());
+                item.up_bytes = obs.up_bytes;
+                item.down_bytes = obs.down_bytes;
+                if !obs.outbound_label.is_empty() {
+                    item.outbound_label.clone_from(&obs.outbound_label);
+                }
+                if !obs.rule_hit.is_empty() {
+                    item.rule_hit.clone_from(&obs.rule_hit);
+                }
+                if item.status == AuditRequestStatus::Active {
+                    item.duration_ms = duration_between_ms(item.started_at, now);
+                }
+            } else if item.status == AuditRequestStatus::Active {
                 item.status = AuditRequestStatus::Closed;
                 item.ended_at = Some(now);
                 item.duration_ms = duration_between_ms(item.started_at, now);
             }
-            index_by_id.insert(item.id.clone(), idx);
         }
 
-        // 2. Update existing entries in O(1) or append new ones.
-        let mut new_entries = Vec::new();
+        // 2. Append brand-new observations bounded by `REQUEST_HISTORY_CAP`.
         for obs in live {
-            if let Some(&idx) = index_by_id.get(&obs.id)
-                && let Some(existing) = guard.get_mut(idx)
-            {
-                existing.up_bytes = obs.up_bytes;
-                existing.down_bytes = obs.down_bytes;
-                if !obs.outbound_label.is_empty() {
-                    existing.outbound_label.clone_from(&obs.outbound_label);
-                }
-                if !obs.rule_hit.is_empty() {
-                    existing.rule_hit.clone_from(&obs.rule_hit);
-                }
-                if existing.status == AuditRequestStatus::Active {
-                    existing.duration_ms = duration_between_ms(existing.started_at, now);
-                }
-            } else {
-                new_entries.push(AuditedRequest {
+            if seen_existing.contains(obs.id.as_str()) {
+                continue;
+            }
+            push_request_bounded(
+                &mut guard,
+                AuditedRequest {
                     id: obs.id.clone(),
                     app_name: if obs.app_name.is_empty() {
                         "system".to_string()
@@ -206,11 +208,8 @@ impl RequestAuditor {
                     ended_at: None,
                     duration_ms: 0,
                     status: AuditRequestStatus::Active,
-                });
-            }
-        }
-        for entry in new_entries {
-            push_request_bounded(&mut guard, entry);
+                },
+            );
         }
     }
 
@@ -261,13 +260,15 @@ impl RequestAuditor {
         };
 
         // Try matching a recent connection to the same target host that transferred 0 downstream bytes.
-        if let Some(ref host_port) = failure.target_host {
+        let (synthetic_host, synthetic_port) = if let Some(ref host_port) = failure.target_host {
             let (host_only, port_opt) = split_host_and_port(host_port);
             if let Some(matched) = req_guard.iter_mut().rev().take(40).find(|r| {
                 r.down_bytes == 0
                     && !matches!(r.status, AuditRequestStatus::Failed(_))
                     && r.target_host.eq_ignore_ascii_case(host_only)
-                    && port_opt.map(|p| r.target_port == p || r.target_port == 0).unwrap_or(true)
+                    && port_opt
+                        .map(|p| r.target_port == p || r.target_port == 0)
+                        .unwrap_or(true)
             }) {
                 matched.status = AuditRequestStatus::Failed(reason_tag);
                 if matched.ended_at.is_none() {
@@ -276,32 +277,43 @@ impl RequestAuditor {
                 }
                 return;
             }
+            (host_only.to_string(), port_opt.unwrap_or(0))
+        } else {
+            (
+                failure
+                    .outbound_hint
+                    .clone()
+                    .unwrap_or_else(|| "[unknown]".to_string()),
+                0,
+            )
+        };
 
-            // Otherwise append a synthetic failed request record so the request audit table surfaces it.
-            let seq = self.synthetic_seq.fetch_add(1, Ordering::Relaxed);
-            let synthetic_id = format!("fail-{}-{seq}", failure.timestamp.timestamp_millis());
-            push_request_bounded(
-                &mut req_guard,
-                AuditedRequest {
-                    id: synthetic_id,
-                    app_name: failure.source.clone(),
-                    network: "tcp".to_string(),
-                    target_host: host_only.to_string(),
-                    target_port: port_opt.unwrap_or(0),
-                    rule_hit: "DIAL_ERR".to_string(),
-                    outbound_label: failure
-                        .outbound_hint
-                        .clone()
-                        .unwrap_or_else(|| "proxy".to_string()),
-                    up_bytes: 0,
-                    down_bytes: 0,
-                    started_at: failure.timestamp,
-                    ended_at: Some(failure.timestamp),
-                    duration_ms: 0,
-                    status: AuditRequestStatus::Failed(reason_tag),
-                },
-            );
-        }
+        // Always append a synthetic failed request record (even when the log line lacks `host:port`,
+        // e.g. `authentication failed` or `x509: certificate signed by unknown authority`) so the
+        // request audit table surfaces it!
+        let seq = self.synthetic_seq.fetch_add(1, Ordering::Relaxed);
+        let synthetic_id = format!("fail-{}-{seq}", failure.timestamp.timestamp_millis());
+        push_request_bounded(
+            &mut req_guard,
+            AuditedRequest {
+                id: synthetic_id,
+                app_name: failure.source.clone(),
+                network: "tcp".to_string(),
+                target_host: synthetic_host,
+                target_port: synthetic_port,
+                rule_hit: "DIAL_ERR".to_string(),
+                outbound_label: failure
+                    .outbound_hint
+                    .clone()
+                    .unwrap_or_else(|| "proxy".to_string()),
+                up_bytes: 0,
+                down_bytes: 0,
+                started_at: failure.timestamp,
+                ended_at: Some(failure.timestamp),
+                duration_ms: 0,
+                status: AuditRequestStatus::Failed(reason_tag),
+            },
+        );
     }
 
     /// Returns audited requests ordered newest-first (up to `limit`, max 500).
@@ -387,7 +399,57 @@ pub fn sample_process_rss_bytes(pid: u32) -> u64 {
         0
     }
 
-    #[cfg(not(any(target_os = "macos", target_os = "linux")))]
+    #[cfg(windows)]
+    {
+        use std::ffi::c_void;
+        const PROCESS_QUERY_LIMITED_INFORMATION: u32 = 0x1000;
+
+        #[repr(C)]
+        #[derive(Default)]
+        struct ProcessMemoryCounters {
+            cb: u32,
+            page_fault_count: u32,
+            peak_working_set_size: usize,
+            working_set_size: usize,
+            quota_peak_paged_pool_usage: usize,
+            quota_paged_pool_usage: usize,
+            quota_peak_non_paged_pool_usage: usize,
+            quota_non_paged_pool_usage: usize,
+            pagefile_usage: usize,
+            peak_pagefile_usage: usize,
+        }
+
+        #[link(name = "kernel32")]
+        unsafe extern "system" {
+            fn OpenProcess(access: u32, inherit: i32, pid: u32) -> *mut c_void;
+            fn K32GetProcessMemoryInfo(
+                process: *mut c_void,
+                ppsmem_counters: *mut ProcessMemoryCounters,
+                cb: u32,
+            ) -> i32;
+            fn CloseHandle(handle: *mut c_void) -> i32;
+        }
+
+        unsafe {
+            let handle = OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, 0, pid);
+            if handle.is_null() {
+                return 0;
+            }
+            let mut counters = ProcessMemoryCounters {
+                cb: std::mem::size_of::<ProcessMemoryCounters>() as u32,
+                ..Default::default()
+            };
+            let ok = K32GetProcessMemoryInfo(handle, &mut counters, counters.cb);
+            CloseHandle(handle);
+            if ok != 0 {
+                counters.working_set_size as u64
+            } else {
+                0
+            }
+        }
+    }
+
+    #[cfg(not(any(target_os = "macos", target_os = "linux", windows)))]
     {
         let _ = pid;
         0
@@ -558,8 +620,9 @@ fn parse_dial_failure_line(source: &str, line: &str) -> Option<DialFailureEntry>
     };
 
     let target_host = extract_host_port_token(line);
-    let outbound_hint = extract_outbound_hint(line);
-    let reason = extract_concise_failure_reason(line);
+    let outbound_hint = extract_outbound_hint(line).map(|h| coreflow_ir::sanitize_log_line(&h));
+    let sanitized_line = coreflow_ir::sanitize_log_line(line);
+    let reason = extract_concise_failure_reason(&sanitized_line);
 
     Some(DialFailureEntry {
         timestamp: Utc::now(),
@@ -568,7 +631,7 @@ fn parse_dial_failure_line(source: &str, line: &str) -> Option<DialFailureEntry>
         target_host,
         outbound_hint,
         reason,
-        raw_line: line.to_string(),
+        raw_line: sanitized_line,
     })
 }
 

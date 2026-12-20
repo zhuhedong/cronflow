@@ -1,10 +1,12 @@
-use std::net::IpAddr;
+use std::net::{IpAddr, SocketAddr};
 use std::path::{Component, Path, PathBuf};
+use std::sync::Arc;
 use std::time::Duration;
 
 use base64::Engine as _;
 use futures::StreamExt;
 use percent_encoding::{AsciiSet, NON_ALPHANUMERIC, utf8_percent_encode};
+use reqwest::dns::{Addrs, Name, Resolve, Resolving};
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 use tokio::io::AsyncWriteExt;
@@ -123,7 +125,8 @@ async fn fetch_subscription_once(
     user_agent: &str,
     proxy_port: Option<u16>,
 ) -> Result<RawFetchedSub, String> {
-    let allow_local = is_non_public_url(url);
+    validate_url_target_safety(url)?;
+    let allow_local = is_explicit_local_url(url);
     let client = build_sync_client(user_agent, proxy_port, SUB_FETCH_TIMEOUT, allow_local)?;
     let safe_url = redact_url_for_log(url);
     let resp = client
@@ -185,8 +188,9 @@ pub async fn webdav_upload(
 ) -> Result<String, String> {
     let (target_url, parent_col_urls) = build_webdav_urls(url, remote_path)?;
     let parsed_target = validate_http_url(&target_url)?;
+    validate_url_target_safety(&parsed_target)?;
     enforce_webdav_transport_security(&parsed_target, username, password)?;
-    let allow_local = is_non_public_url(&parsed_target);
+    let allow_local = is_explicit_local_url(&parsed_target);
     let client = build_sync_client("CoreFlow-WebDAV/0.1", None, WEBDAV_TIMEOUT, allow_local)?;
     let safe_target = redact_url_for_log(&parsed_target);
 
@@ -233,8 +237,14 @@ pub async fn webdav_upload(
             safe_target
         ))
     } else {
-        let err_detail = resp.text().await.unwrap_or_default();
-        let snippet: String = err_detail.chars().take(160).collect();
+        let err_detail = read_response_capped(resp, 16 * 1024)
+            .await
+            .map(|b| String::from_utf8_lossy(&b).into_owned())
+            .unwrap_or_default();
+        let snippet: String = coreflow_ir::sanitize_log_line(&err_detail)
+            .chars()
+            .take(160)
+            .collect();
         if snippet.trim().is_empty() {
             Err(format!("WebDAV 上传失败: HTTP {status}"))
         } else {
@@ -252,8 +262,9 @@ pub async fn webdav_download(
 ) -> Result<Vec<u8>, String> {
     let (target_url, _) = build_webdav_urls(url, remote_path)?;
     let parsed_target = validate_http_url(&target_url)?;
+    validate_url_target_safety(&parsed_target)?;
     enforce_webdav_transport_security(&parsed_target, username, password)?;
-    let allow_local = is_non_public_url(&parsed_target);
+    let allow_local = is_explicit_local_url(&parsed_target);
     let client = build_sync_client("CoreFlow-WebDAV/0.1", None, WEBDAV_TIMEOUT, allow_local)?;
     let safe_target = redact_url_for_log(&parsed_target);
 
@@ -459,7 +470,8 @@ async fn download_asset_once(
         .await
         .map_err(|e| format!("创建资产目录失败 ({}): {e}", parent_dir.display()))?;
 
-    let allow_local = is_non_public_url(url);
+    validate_url_target_safety(url)?;
+    let allow_local = is_explicit_local_url(url);
     let client = build_sync_client(
         DEFAULT_SUB_USER_AGENT,
         proxy_port,
@@ -569,7 +581,66 @@ fn is_loopback_url(url: &Url) -> bool {
     }
     clean
         .parse::<IpAddr>()
+        .map(unwrap_ipv4_mapped)
         .map(|ip| ip.is_loopback())
+        .unwrap_or(false)
+}
+
+fn unwrap_ipv4_mapped(ip: IpAddr) -> IpAddr {
+    match ip {
+        IpAddr::V4(v4) => IpAddr::V4(v4),
+        IpAddr::V6(v6) => match v6.to_ipv4_mapped() {
+            Some(v4) => IpAddr::V4(v4),
+            None => IpAddr::V6(v6),
+        },
+    }
+}
+
+/// Returns `true` for cloud IMDS link-local (`169.254.0.0/16`, `fe80::/10`, `fd00:ec2::254`,
+/// `100.64.0.0/10`), unspecified (`0.0.0.0/8`, `::`), broadcast, multicast, and Fake-IP (`198.18.0.0/15`),
+/// including IPv4-mapped IPv6 forms (`[::ffff:169.254.169.254]`). These are ALWAYS blocked.
+pub fn is_always_forbidden_ip(raw_ip: IpAddr) -> bool {
+    match unwrap_ipv4_mapped(raw_ip) {
+        IpAddr::V4(v4) => {
+            let o = v4.octets();
+            v4.is_link_local()
+                || v4.is_unspecified()
+                || o[0] == 0
+                || v4.is_broadcast()
+                || v4.is_multicast()
+                || (o[0] == 198 && (o[1] == 18 || o[1] == 19))
+                || (o[0] == 100 && (o[1] & 0xc0) == 64)
+        }
+        IpAddr::V6(v6) => {
+            let s = v6.segments();
+            v6.is_unspecified()
+                || v6.is_multicast()
+                || (s[0] & 0xffc0) == 0xfe80
+                || (s[0] == 0xfd00 && s[1] == 0x0ec2)
+        }
+    }
+}
+
+/// Returns `true` for any non-public IP (including loopback, RFC1918, IPv6 ULA `fc00::/7`,
+/// IPv4-mapped IPv6 `[::ffff:127.0.0.1]`, and all `is_always_forbidden_ip` ranges).
+pub fn is_non_public_ip(raw_ip: IpAddr) -> bool {
+    if is_always_forbidden_ip(raw_ip) {
+        return true;
+    }
+    match unwrap_ipv4_mapped(raw_ip) {
+        IpAddr::V4(v4) => v4.is_loopback() || v4.is_private(),
+        IpAddr::V6(v6) => v6.is_loopback() || (v6.segments()[0] & 0xfe00) == 0xfc00,
+    }
+}
+
+fn is_always_forbidden_url(url: &Url) -> bool {
+    let Some(host) = url.host_str() else {
+        return true;
+    };
+    let clean = host.trim_matches(|c| c == '[' || c == ']');
+    clean
+        .parse::<IpAddr>()
+        .map(is_always_forbidden_ip)
         .unwrap_or(false)
 }
 
@@ -581,25 +652,77 @@ fn is_non_public_url(url: &Url) -> bool {
     if clean.eq_ignore_ascii_case("localhost") || clean.ends_with(".local") {
         return true;
     }
-    if let Ok(ip) = clean.parse::<IpAddr>() {
-        return match ip {
-            IpAddr::V4(v4) => {
-                v4.is_loopback()
-                    || v4.is_private()
-                    || v4.is_link_local()
-                    || v4.is_unspecified()
-                    || v4.is_multicast()
-            }
-            IpAddr::V6(v6) => {
-                v6.is_loopback()
-                    || v6.is_unspecified()
-                    || v6.is_multicast()
-                    || (v6.segments()[0] & 0xfe00) == 0xfc00
-                    || (v6.segments()[0] & 0xffc0) == 0xfe80
-            }
-        };
+    clean
+        .parse::<IpAddr>()
+        .map(is_non_public_ip)
+        .unwrap_or(false)
+}
+
+/// True ONLY when the caller explicitly passed `localhost`, `*.local`, or a literal loopback/RFC1918 IP
+/// (and NOT a forbidden cloud metadata / unspecified / Fake-IP address).
+fn is_explicit_local_url(url: &Url) -> bool {
+    !is_always_forbidden_url(url) && is_non_public_url(url)
+}
+
+fn validate_url_target_safety(url: &Url) -> Result<(), String> {
+    let Some(host) = url.host_str() else {
+        return Err("URL 缺少主机名".to_string());
+    };
+    let clean = host.trim_matches(|c| c == '[' || c == ']');
+    if let Ok(ip) = clean.parse::<IpAddr>()
+        && is_always_forbidden_ip(ip)
+    {
+        return Err(format!(
+            "安全拦截：禁止访问云元数据、链路本地或保留地址 ({ip})"
+        ));
     }
-    false
+    Ok(())
+}
+
+/// Custom DNS resolver that verifies resolved `SocketAddr`s at connection time, preventing
+/// DNS-rebinding (`127.0.0.1.nip.io`, `metadata.evil -> 169.254.169.254`) SSRF attacks.
+struct SafeDnsResolver {
+    allow_local_targets: bool,
+}
+
+impl Resolve for SafeDnsResolver {
+    fn resolve(&self, name: Name) -> Resolving {
+        let host = name.as_str().to_string();
+        let allow_local = self.allow_local_targets;
+        Box::pin(async move {
+            let addrs = tokio::net::lookup_host((host.as_str(), 0))
+                .await
+                .map_err(|e| Box::new(e) as Box<dyn std::error::Error + Send + Sync>)?;
+            let mut safe_addrs: Vec<SocketAddr> = Vec::new();
+            for addr in addrs {
+                let ip = addr.ip();
+                if is_always_forbidden_ip(ip) {
+                    return Err(Box::new(std::io::Error::new(
+                        std::io::ErrorKind::PermissionDenied,
+                        format!("安全拦截：域名 {host} 解析至受禁元数据/保留地址 {ip}"),
+                    ))
+                        as Box<dyn std::error::Error + Send + Sync>);
+                }
+                if !allow_local && is_non_public_ip(ip) {
+                    return Err(Box::new(std::io::Error::new(
+                        std::io::ErrorKind::PermissionDenied,
+                        format!("安全拦截：公网域名 {host} 解析至本机或内网地址 {ip} (疑似 DNS Rebinding)"),
+                    ))
+                        as Box<dyn std::error::Error + Send + Sync>);
+                }
+                safe_addrs.push(addr);
+            }
+            if safe_addrs.is_empty() {
+                return Err(Box::new(std::io::Error::new(
+                    std::io::ErrorKind::NotFound,
+                    format!("DNS 未返回可用地址 ({host})"),
+                ))
+                    as Box<dyn std::error::Error + Send + Sync>);
+            }
+            let iter: Addrs = Box::new(safe_addrs.into_iter());
+            Ok(iter)
+        })
+    }
 }
 
 fn build_sync_client(
@@ -616,6 +739,16 @@ fn build_sync_client(
         if !matches!(next.scheme(), "http" | "https") {
             return attempt.error("拦截向非 http/https 协议的重定向");
         }
+        let prev_was_https = attempt
+            .previous()
+            .last()
+            .is_some_and(|u| u.scheme() == "https");
+        if prev_was_https && next.scheme() != "https" {
+            return attempt.error("安全拦截：禁止从 HTTPS 加密连接降级重定向至明文 HTTP");
+        }
+        if is_always_forbidden_url(next) {
+            return attempt.error("安全拦截：禁止重定向至云元数据或保留地址");
+        }
         if !allow_local_redirects && is_non_public_url(next) {
             return attempt.error("安全拦截：禁止公网地址重定向至本机或内网 IP");
         }
@@ -626,7 +759,10 @@ fn build_sync_client(
         .timeout(timeout)
         .connect_timeout(Duration::from_secs(6))
         .user_agent(user_agent)
-        .redirect(redirect_policy);
+        .redirect(redirect_policy)
+        .dns_resolver(Arc::new(SafeDnsResolver {
+            allow_local_targets: allow_local_redirects,
+        }));
 
     if let Some(port) = proxy_port.filter(|&p| p > 0) {
         let socks_url = format!("socks5h://127.0.0.1:{port}");

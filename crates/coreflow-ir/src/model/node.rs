@@ -1,8 +1,31 @@
 use chrono::{DateTime, Utc};
 use serde::{Deserialize, Serialize};
 use uuid::Uuid;
+use zeroize::Zeroize;
+
+use crate::model::is_false;
 
 pub type NodeId = Uuid;
+
+fn redact_str(s: &str) -> &'static str {
+    if s.is_empty() { "" } else { "[REDACTED]" }
+}
+
+fn redact_opt(opt: &Option<String>) -> Option<&'static str> {
+    opt.as_ref().map(|s| redact_str(s))
+}
+
+fn is_default_dial_opts(v: &NodeDialOptions) -> bool {
+    *v == NodeDialOptions::default()
+}
+
+fn is_default_reverse_hints(v: &ServerReverseHints) -> bool {
+    *v == ServerReverseHints::default()
+}
+
+fn is_default_probe_cache(v: &NodeProbeCache) -> bool {
+    *v == NodeProbeCache::default()
+}
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
@@ -87,32 +110,49 @@ impl ProtocolKind {
     }
 }
 
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct RealityConfig {
     pub public_key: String,
-    #[serde(default)]
+    #[serde(default, skip_serializing_if = "String::is_empty")]
     pub short_id: String,
-    #[serde(default)]
+    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub spider_x: Option<String>,
+}
+
+impl std::fmt::Debug for RealityConfig {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("RealityConfig")
+            .field("public_key", &redact_str(&self.public_key))
+            .field("short_id", &redact_str(&self.short_id))
+            .field("spider_x", &self.spider_x)
+            .finish()
+    }
+}
+
+impl Drop for RealityConfig {
+    fn drop(&mut self) {
+        self.public_key.zeroize();
+        self.short_id.zeroize();
+    }
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, Default)]
 pub struct TlsSettings {
-    #[serde(default)]
+    #[serde(default, skip_serializing_if = "is_false")]
     pub enabled: bool,
-    #[serde(default)]
+    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub server_name: Option<String>,
-    #[serde(default)]
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub alpn: Vec<String>,
-    #[serde(default)]
+    #[serde(default, skip_serializing_if = "is_false")]
     pub insecure: bool,
     /// uTLS browser client fingerprint (e.g. `chrome`, `firefox`, `safari`).
-    #[serde(default)]
+    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub fingerprint: Option<String>,
     /// Optional TLS server certificate SHA-256 pin (distinct from uTLS browser fingerprint).
-    #[serde(default)]
+    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub cert_sha256_pin: Option<String>,
-    #[serde(default)]
+    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub reality: Option<RealityConfig>,
 }
 
@@ -123,7 +163,7 @@ pub enum TransportSettings {
     Tcp,
     Ws {
         path: String,
-        #[serde(default)]
+        #[serde(default, skip_serializing_if = "Option::is_none")]
         host: Option<String>,
     },
     Grpc {
@@ -131,22 +171,22 @@ pub enum TransportSettings {
     },
     HttpUpgrade {
         path: String,
-        #[serde(default)]
+        #[serde(default, skip_serializing_if = "Option::is_none")]
         host: Option<String>,
     },
     Xhttp {
         path: String,
-        #[serde(default)]
+        #[serde(default, skip_serializing_if = "Option::is_none")]
         host: Option<String>,
-        #[serde(default)]
+        #[serde(default, skip_serializing_if = "Option::is_none")]
         mode: Option<String>,
     },
 }
 
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct VlessConfig {
     pub uuid: String,
-    #[serde(default)]
+    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub flow: Option<String>,
     #[serde(default)]
     pub tls: TlsSettings,
@@ -154,11 +194,43 @@ pub struct VlessConfig {
     pub transport: TransportSettings,
 }
 
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+impl std::fmt::Debug for VlessConfig {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("VlessConfig")
+            .field("uuid", &redact_str(&self.uuid))
+            .field("flow", &self.flow)
+            .field("tls", &self.tls)
+            .field("transport", &self.transport)
+            .finish()
+    }
+}
+
+impl Drop for VlessConfig {
+    fn drop(&mut self) {
+        self.uuid.zeroize();
+    }
+}
+
+#[derive(Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct Hysteria2Obfs {
     #[serde(rename = "type")]
     pub obfs_type: String,
     pub password: String,
+}
+
+impl std::fmt::Debug for Hysteria2Obfs {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("Hysteria2Obfs")
+            .field("obfs_type", &self.obfs_type)
+            .field("password", &redact_str(&self.password))
+            .finish()
+    }
+}
+
+impl Drop for Hysteria2Obfs {
+    fn drop(&mut self) {
+        self.password.zeroize();
+    }
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -173,22 +245,41 @@ fn default_hop_interval() -> u32 {
     30
 }
 
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct Hysteria2Config {
     pub password: String,
-    #[serde(default)]
+    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub obfs: Option<Hysteria2Obfs>,
-    #[serde(default)]
+    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub up_mbps: Option<u32>,
-    #[serde(default)]
+    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub down_mbps: Option<u32>,
-    #[serde(default)]
+    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub port_hopping: Option<PortHopping>,
     #[serde(default)]
     pub tls: TlsSettings,
 }
 
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+impl std::fmt::Debug for Hysteria2Config {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("Hysteria2Config")
+            .field("password", &redact_str(&self.password))
+            .field("obfs", &self.obfs)
+            .field("up_mbps", &self.up_mbps)
+            .field("down_mbps", &self.down_mbps)
+            .field("port_hopping", &self.port_hopping)
+            .field("tls", &self.tls)
+            .finish()
+    }
+}
+
+impl Drop for Hysteria2Config {
+    fn drop(&mut self) {
+        self.password.zeroize();
+    }
+}
+
+#[derive(Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct TuicV5Config {
     pub uuid: String,
     pub password: String,
@@ -196,8 +287,10 @@ pub struct TuicV5Config {
     pub congestion_control: String,
     #[serde(default = "default_udp_relay")]
     pub udp_relay_mode: String,
-    #[serde(default)]
+    #[serde(default, skip_serializing_if = "is_false")]
     pub zero_rtt: bool,
+    #[serde(default, skip_serializing_if = "is_false")]
+    pub disable_sni: bool,
     #[serde(default)]
     pub tls: TlsSettings,
 }
@@ -210,13 +303,48 @@ fn default_udp_relay() -> String {
     "native".to_string()
 }
 
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+impl Default for TuicV5Config {
+    fn default() -> Self {
+        Self {
+            uuid: String::new(),
+            password: String::new(),
+            congestion_control: default_cc(),
+            udp_relay_mode: default_udp_relay(),
+            zero_rtt: false,
+            disable_sni: false,
+            tls: TlsSettings::default(),
+        }
+    }
+}
+
+impl std::fmt::Debug for TuicV5Config {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("TuicV5Config")
+            .field("uuid", &redact_str(&self.uuid))
+            .field("password", &redact_str(&self.password))
+            .field("congestion_control", &self.congestion_control)
+            .field("udp_relay_mode", &self.udp_relay_mode)
+            .field("zero_rtt", &self.zero_rtt)
+            .field("disable_sni", &self.disable_sni)
+            .field("tls", &self.tls)
+            .finish()
+    }
+}
+
+impl Drop for TuicV5Config {
+    fn drop(&mut self) {
+        self.uuid.zeroize();
+        self.password.zeroize();
+    }
+}
+
+#[derive(Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct ShadowsocksConfig {
     pub method: String,
     pub password: String,
-    #[serde(default)]
+    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub plugin: Option<String>,
-    #[serde(default)]
+    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub plugin_opts: Option<String>,
 }
 
@@ -226,17 +354,37 @@ impl ShadowsocksConfig {
     }
 }
 
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+impl std::fmt::Debug for ShadowsocksConfig {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("ShadowsocksConfig")
+            .field("method", &self.method)
+            .field("password", &redact_str(&self.password))
+            .field("plugin", &self.plugin)
+            .field("plugin_opts", &redact_opt(&self.plugin_opts))
+            .finish()
+    }
+}
+
+impl Drop for ShadowsocksConfig {
+    fn drop(&mut self) {
+        self.password.zeroize();
+        if let Some(opts) = &mut self.plugin_opts {
+            opts.zeroize();
+        }
+    }
+}
+
+#[derive(Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct WireGuardConfig {
     pub private_key: String,
     pub peer_public_key: String,
-    #[serde(default)]
+    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub preshared_key: Option<String>,
     #[serde(default = "default_wg_addrs")]
     pub local_addresses: Vec<String>,
     #[serde(default = "default_wg_mtu")]
     pub mtu: u16,
-    #[serde(default)]
+    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub reserved: Option<[u8; 3]>,
 }
 
@@ -248,7 +396,30 @@ fn default_wg_mtu() -> u16 {
     1280
 }
 
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+impl std::fmt::Debug for WireGuardConfig {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("WireGuardConfig")
+            .field("private_key", &redact_str(&self.private_key))
+            .field("peer_public_key", &redact_str(&self.peer_public_key))
+            .field("preshared_key", &redact_opt(&self.preshared_key))
+            .field("local_addresses", &self.local_addresses)
+            .field("mtu", &self.mtu)
+            .field("reserved", &self.reserved)
+            .finish()
+    }
+}
+
+impl Drop for WireGuardConfig {
+    fn drop(&mut self) {
+        self.private_key.zeroize();
+        self.peer_public_key.zeroize();
+        if let Some(psk) = &mut self.preshared_key {
+            psk.zeroize();
+        }
+    }
+}
+
+#[derive(Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct TrojanConfig {
     pub password: String,
     #[serde(default)]
@@ -257,30 +428,91 @@ pub struct TrojanConfig {
     pub transport: TransportSettings,
 }
 
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+impl std::fmt::Debug for TrojanConfig {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("TrojanConfig")
+            .field("password", &redact_str(&self.password))
+            .field("tls", &self.tls)
+            .field("transport", &self.transport)
+            .finish()
+    }
+}
+
+impl Drop for TrojanConfig {
+    fn drop(&mut self) {
+        self.password.zeroize();
+    }
+}
+
+#[derive(Clone, PartialEq, Eq, Serialize, Deserialize, Default)]
 pub struct Socks5Config {
-    #[serde(default)]
+    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub username: Option<String>,
-    #[serde(default)]
+    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub password: Option<String>,
-    #[serde(default)]
+    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub tls: Option<TlsSettings>,
 }
 
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+impl std::fmt::Debug for Socks5Config {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("Socks5Config")
+            .field("username", &redact_opt(&self.username))
+            .field("password", &redact_opt(&self.password))
+            .field("tls", &self.tls)
+            .finish()
+    }
+}
+
+impl Drop for Socks5Config {
+    fn drop(&mut self) {
+        if let Some(u) = &mut self.username {
+            u.zeroize();
+        }
+        if let Some(p) = &mut self.password {
+            p.zeroize();
+        }
+    }
+}
+
+#[derive(Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct AnyTlsConfig {
     pub password: String,
     #[serde(default)]
     pub tls: TlsSettings,
-    #[serde(default)]
+    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub idle_session_check_interval_secs: Option<u32>,
-    #[serde(default)]
+    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub idle_session_timeout_secs: Option<u32>,
-    #[serde(default)]
+    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub min_idle_session: Option<u32>,
 }
 
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+impl std::fmt::Debug for AnyTlsConfig {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("AnyTlsConfig")
+            .field("password", &redact_str(&self.password))
+            .field("tls", &self.tls)
+            .field(
+                "idle_session_check_interval_secs",
+                &self.idle_session_check_interval_secs,
+            )
+            .field(
+                "idle_session_timeout_secs",
+                &self.idle_session_timeout_secs,
+            )
+            .field("min_idle_session", &self.min_idle_session)
+            .finish()
+    }
+}
+
+impl Drop for AnyTlsConfig {
+    fn drop(&mut self) {
+        self.password.zeroize();
+    }
+}
+
+#[derive(Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct VmessConfig {
     #[serde(default)]
     pub uuid: String,
@@ -310,25 +542,66 @@ impl Default for VmessConfig {
     }
 }
 
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, Default)]
+impl std::fmt::Debug for VmessConfig {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("VmessConfig")
+            .field("uuid", &redact_str(&self.uuid))
+            .field("alter_id", &self.alter_id)
+            .field("security", &self.security)
+            .field("tls", &self.tls)
+            .field("transport", &self.transport)
+            .finish()
+    }
+}
+
+impl Drop for VmessConfig {
+    fn drop(&mut self) {
+        self.uuid.zeroize();
+    }
+}
+
+#[derive(Clone, PartialEq, Eq, Serialize, Deserialize, Default)]
 pub struct HttpProxyConfig {
-    #[serde(default)]
+    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub username: Option<String>,
-    #[serde(default)]
+    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub password: Option<String>,
     #[serde(default)]
     pub tls: TlsSettings,
 }
 
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+impl std::fmt::Debug for HttpProxyConfig {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("HttpProxyConfig")
+            .field("username", &redact_opt(&self.username))
+            .field("password", &redact_opt(&self.password))
+            .field("tls", &self.tls)
+            .finish()
+    }
+}
+
+impl Drop for HttpProxyConfig {
+    fn drop(&mut self) {
+        if let Some(u) = &mut self.username {
+            u.zeroize();
+        }
+        if let Some(p) = &mut self.password {
+            p.zeroize();
+        }
+    }
+}
+
+#[derive(Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct SshConfig {
     #[serde(default = "default_ssh_user")]
     pub user: String,
-    #[serde(default)]
+    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub password: Option<String>,
-    #[serde(default)]
+    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub private_key: Option<String>,
-    #[serde(default)]
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub private_key_passphrase: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub host_key: Option<String>,
 }
 
@@ -342,12 +615,45 @@ impl Default for SshConfig {
             user: default_ssh_user(),
             password: None,
             private_key: None,
+            private_key_passphrase: None,
             host_key: None,
         }
     }
 }
 
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+impl std::fmt::Debug for SshConfig {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("SshConfig")
+            .field("user", &self.user)
+            .field("password", &redact_opt(&self.password))
+            .field("private_key", &redact_opt(&self.private_key))
+            .field(
+                "private_key_passphrase",
+                &redact_opt(&self.private_key_passphrase),
+            )
+            .field("host_key", &redact_opt(&self.host_key))
+            .finish()
+    }
+}
+
+impl Drop for SshConfig {
+    fn drop(&mut self) {
+        if let Some(p) = &mut self.password {
+            p.zeroize();
+        }
+        if let Some(pk) = &mut self.private_key {
+            pk.zeroize();
+        }
+        if let Some(pp) = &mut self.private_key_passphrase {
+            pp.zeroize();
+        }
+        if let Some(hk) = &mut self.host_key {
+            hk.zeroize();
+        }
+    }
+}
+
+#[derive(Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct SsrConfig {
     #[serde(default = "default_ssr_cipher")]
     pub method: String,
@@ -355,11 +661,11 @@ pub struct SsrConfig {
     pub password: String,
     #[serde(default = "default_ssr_protocol")]
     pub protocol: String,
-    #[serde(default)]
+    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub protocol_param: Option<String>,
     #[serde(default = "default_ssr_obfs")]
     pub obfs: String,
-    #[serde(default)]
+    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub obfs_param: Option<String>,
 }
 
@@ -388,15 +694,40 @@ impl Default for SsrConfig {
     }
 }
 
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+impl std::fmt::Debug for SsrConfig {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("SsrConfig")
+            .field("method", &self.method)
+            .field("password", &redact_str(&self.password))
+            .field("protocol", &self.protocol)
+            .field("protocol_param", &redact_opt(&self.protocol_param))
+            .field("obfs", &self.obfs)
+            .field("obfs_param", &redact_opt(&self.obfs_param))
+            .finish()
+    }
+}
+
+impl Drop for SsrConfig {
+    fn drop(&mut self) {
+        self.password.zeroize();
+        if let Some(pp) = &mut self.protocol_param {
+            pp.zeroize();
+        }
+        if let Some(op) = &mut self.obfs_param {
+            op.zeroize();
+        }
+    }
+}
+
+#[derive(Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct SnellConfig {
     #[serde(default)]
     pub psk: String,
     #[serde(default = "default_snell_version")]
     pub version: u8,
-    #[serde(default)]
+    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub obfs_mode: Option<String>,
-    #[serde(default)]
+    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub obfs_host: Option<String>,
 }
 
@@ -415,17 +746,34 @@ impl Default for SnellConfig {
     }
 }
 
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+impl std::fmt::Debug for SnellConfig {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("SnellConfig")
+            .field("psk", &redact_str(&self.psk))
+            .field("version", &self.version)
+            .field("obfs_mode", &self.obfs_mode)
+            .field("obfs_host", &self.obfs_host)
+            .finish()
+    }
+}
+
+impl Drop for SnellConfig {
+    fn drop(&mut self) {
+        self.psk.zeroize();
+    }
+}
+
+#[derive(Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct Hysteria1Config {
     #[serde(default)]
     pub auth_str: String,
     #[serde(default = "default_hy1_proto")]
     pub protocol: String,
-    #[serde(default)]
+    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub obfs: Option<String>,
-    #[serde(default = "default_hy1_up_mbps")]
+    #[serde(default = "default_hy1_up_mbps", skip_serializing_if = "Option::is_none")]
     pub up_mbps: Option<u32>,
-    #[serde(default = "default_hy1_down_mbps")]
+    #[serde(default = "default_hy1_down_mbps", skip_serializing_if = "Option::is_none")]
     pub down_mbps: Option<u32>,
     #[serde(default = "default_hy1_tls")]
     pub tls: TlsSettings,
@@ -463,7 +811,29 @@ impl Default for Hysteria1Config {
     }
 }
 
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+impl std::fmt::Debug for Hysteria1Config {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("Hysteria1Config")
+            .field("auth_str", &redact_str(&self.auth_str))
+            .field("protocol", &self.protocol)
+            .field("obfs", &redact_opt(&self.obfs))
+            .field("up_mbps", &self.up_mbps)
+            .field("down_mbps", &self.down_mbps)
+            .field("tls", &self.tls)
+            .finish()
+    }
+}
+
+impl Drop for Hysteria1Config {
+    fn drop(&mut self) {
+        self.auth_str.zeroize();
+        if let Some(obfs) = &mut self.obfs {
+            obfs.zeroize();
+        }
+    }
+}
+
+#[derive(Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct MieruConfig {
     #[serde(default)]
     pub username: String,
@@ -471,9 +841,9 @@ pub struct MieruConfig {
     pub password: String,
     #[serde(default = "default_mieru_transport")]
     pub transport: String,
-    #[serde(default)]
+    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub multiplexing: Option<String>,
-    #[serde(default)]
+    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub port_range: Option<String>,
 }
 
@@ -493,27 +863,73 @@ impl Default for MieruConfig {
     }
 }
 
+impl std::fmt::Debug for MieruConfig {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("MieruConfig")
+            .field("username", &redact_str(&self.username))
+            .field("password", &redact_str(&self.password))
+            .field("transport", &self.transport)
+            .field("multiplexing", &self.multiplexing)
+            .field("port_range", &self.port_range)
+            .finish()
+    }
+}
+
+impl Drop for MieruConfig {
+    fn drop(&mut self) {
+        self.username.zeroize();
+        self.password.zeroize();
+    }
+}
+
 /// Optional dialer-level enhancements (smux/yamux/h2mux multiplexing, ECH, mTLS, TCP Fast Open).
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, Default)]
+#[derive(Clone, PartialEq, Eq, Serialize, Deserialize, Default)]
 pub struct NodeDialOptions {
-    #[serde(default)]
+    #[serde(default, skip_serializing_if = "is_false")]
     pub mux_enabled: bool,
-    #[serde(default)]
+    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub mux_protocol: Option<String>,
-    #[serde(default)]
+    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub mux_max_streams: Option<u16>,
-    #[serde(default)]
+    #[serde(default, skip_serializing_if = "is_false")]
     pub ech_enabled: bool,
-    #[serde(default)]
+    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub ech_config: Option<String>,
-    #[serde(default)]
+    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub mtls_cert_pem: Option<String>,
-    #[serde(default)]
+    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub mtls_key_pem: Option<String>,
-    #[serde(default)]
+    #[serde(default, skip_serializing_if = "is_false")]
     pub tfo: bool,
-    #[serde(default)]
+    #[serde(default, skip_serializing_if = "is_false")]
     pub udp_over_tcp: bool,
+}
+
+impl std::fmt::Debug for NodeDialOptions {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("NodeDialOptions")
+            .field("mux_enabled", &self.mux_enabled)
+            .field("mux_protocol", &self.mux_protocol)
+            .field("mux_max_streams", &self.mux_max_streams)
+            .field("ech_enabled", &self.ech_enabled)
+            .field("ech_config", &redact_opt(&self.ech_config))
+            .field("mtls_cert_pem", &redact_opt(&self.mtls_cert_pem))
+            .field("mtls_key_pem", &redact_opt(&self.mtls_key_pem))
+            .field("tfo", &self.tfo)
+            .field("udp_over_tcp", &self.udp_over_tcp)
+            .finish()
+    }
+}
+
+impl Drop for NodeDialOptions {
+    fn drop(&mut self) {
+        if let Some(ech) = &mut self.ech_config {
+            ech.zeroize();
+        }
+        if let Some(key) = &mut self.mtls_key_pem {
+            key.zeroize();
+        }
+    }
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -563,19 +979,19 @@ impl ProtocolConfig {
 /// Strictly excluded from client outbound compilation and share-link export.
 #[derive(Clone, PartialEq, Eq, Serialize, Deserialize, Default)]
 pub struct ServerReverseHints {
-    #[serde(default)]
+    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub reality_private_key: Option<String>,
-    #[serde(default)]
+    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub wireguard_server_private_key: Option<String>,
-    #[serde(default)]
+    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub tls_cert_path: Option<String>,
-    #[serde(default)]
+    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub tls_key_path: Option<String>,
-    #[serde(default)]
+    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub acme_domain: Option<String>,
-    #[serde(default)]
+    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub listen_port: Option<u16>,
-    #[serde(default)]
+    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub reality_handshake_dest: Option<String>,
 }
 
@@ -584,11 +1000,11 @@ impl std::fmt::Debug for ServerReverseHints {
         f.debug_struct("ServerReverseHints")
             .field(
                 "reality_private_key",
-                &self.reality_private_key.as_ref().map(|_| "[REDACTED]"),
+                &redact_opt(&self.reality_private_key),
             )
             .field(
                 "wireguard_server_private_key",
-                &self.wireguard_server_private_key.as_ref().map(|_| "[REDACTED]"),
+                &redact_opt(&self.wireguard_server_private_key),
             )
             .field("tls_cert_path", &self.tls_cert_path)
             .field("tls_key_path", &self.tls_key_path)
@@ -599,17 +1015,28 @@ impl std::fmt::Debug for ServerReverseHints {
     }
 }
 
+impl Drop for ServerReverseHints {
+    fn drop(&mut self) {
+        if let Some(pk) = &mut self.reality_private_key {
+            pk.zeroize();
+        }
+        if let Some(wg) = &mut self.wireguard_server_private_key {
+            wg.zeroize();
+        }
+    }
+}
+
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, Default)]
 pub struct NodeProbeCache {
-    #[serde(default)]
+    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub tcping_ms: Option<u32>,
-    #[serde(default)]
+    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub http204_ms: Option<u32>,
-    #[serde(default)]
+    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub exit_ip: Option<String>,
-    #[serde(default)]
+    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub exit_region: Option<String>,
-    #[serde(default)]
+    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub checked_at: Option<DateTime<Utc>>,
 }
 
@@ -622,17 +1049,17 @@ pub struct StandaloneNode {
     pub server: String,
     pub port: u16,
     pub protocol: ProtocolConfig,
-    #[serde(default)]
+    #[serde(default, skip_serializing_if = "is_default_dial_opts")]
     pub dial_opts: NodeDialOptions,
-    #[serde(default)]
+    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub source_sub_id: Option<Uuid>,
-    #[serde(default)]
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub tags: Vec<String>,
-    #[serde(default)]
+    #[serde(default, skip_serializing_if = "String::is_empty")]
     pub notes: String,
-    #[serde(default)]
+    #[serde(default, skip_serializing_if = "is_default_reverse_hints")]
     pub reverse_hints: ServerReverseHints,
-    #[serde(default)]
+    #[serde(default, skip_serializing_if = "is_default_probe_cache")]
     pub probe_cache: NodeProbeCache,
     pub created_at: DateTime<Utc>,
     pub updated_at: DateTime<Utc>,
@@ -650,26 +1077,29 @@ pub struct NodeSecretPayload {
     pub preshared_secret: Option<String>,
     pub reality_public_key: Option<String>,
     pub reality_short_id: Option<String>,
-    #[serde(default)]
+    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub mtls_private_key: Option<String>,
-    #[serde(default)]
+    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub plugin_opts: Option<String>,
-    #[serde(default)]
+    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub ech_config: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub ssh_key_passphrase: Option<String>,
     pub reverse_hints: ServerReverseHints,
 }
 
 impl std::fmt::Debug for NodeSecretPayload {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         f.debug_struct("NodeSecretPayload")
-            .field("primary_secret", &self.primary_secret.as_ref().map(|_| "[REDACTED]"))
-            .field("secondary_secret", &self.secondary_secret.as_ref().map(|_| "[REDACTED]"))
-            .field("preshared_secret", &self.preshared_secret.as_ref().map(|_| "[REDACTED]"))
-            .field("reality_public_key", &self.reality_public_key.as_ref().map(|_| "[REDACTED]"))
-            .field("reality_short_id", &self.reality_short_id.as_ref().map(|_| "[REDACTED]"))
-            .field("mtls_private_key", &self.mtls_private_key.as_ref().map(|_| "[REDACTED]"))
-            .field("plugin_opts", &self.plugin_opts.as_ref().map(|_| "[REDACTED]"))
-            .field("ech_config", &self.ech_config.as_ref().map(|_| "[REDACTED]"))
+            .field("primary_secret", &redact_opt(&self.primary_secret))
+            .field("secondary_secret", &redact_opt(&self.secondary_secret))
+            .field("preshared_secret", &redact_opt(&self.preshared_secret))
+            .field("reality_public_key", &redact_opt(&self.reality_public_key))
+            .field("reality_short_id", &redact_opt(&self.reality_short_id))
+            .field("mtls_private_key", &redact_opt(&self.mtls_private_key))
+            .field("plugin_opts", &redact_opt(&self.plugin_opts))
+            .field("ech_config", &redact_opt(&self.ech_config))
+            .field("ssh_key_passphrase", &redact_opt(&self.ssh_key_passphrase))
             .field("reverse_hints", &self.reverse_hints)
             .finish()
     }
@@ -677,7 +1107,6 @@ impl std::fmt::Debug for NodeSecretPayload {
 
 impl Drop for NodeSecretPayload {
     fn drop(&mut self) {
-        use zeroize::Zeroize;
         for s in [
             &mut self.primary_secret,
             &mut self.secondary_secret,
@@ -687,9 +1116,13 @@ impl Drop for NodeSecretPayload {
             &mut self.mtls_private_key,
             &mut self.plugin_opts,
             &mut self.ech_config,
+            &mut self.ssh_key_passphrase,
             &mut self.reverse_hints.reality_private_key,
             &mut self.reverse_hints.wireguard_server_private_key,
-        ].into_iter().flatten() {
+        ]
+        .into_iter()
+        .flatten()
+        {
             s.zeroize();
         }
     }
@@ -747,10 +1180,9 @@ impl StandaloneNode {
     pub fn split_for_storage(&self) -> (StandaloneNode, NodeSecretPayload) {
         let mut scrubbed = self.clone();
         let mut secrets = NodeSecretPayload::default();
-        secrets.reverse_hints = scrubbed.reverse_hints.clone();
+        secrets.reverse_hints = std::mem::take(&mut scrubbed.reverse_hints);
         secrets.mtls_private_key = scrubbed.dial_opts.mtls_key_pem.take();
         secrets.ech_config = scrubbed.dial_opts.ech_config.take();
-        scrubbed.reverse_hints = ServerReverseHints::default();
 
         match &mut scrubbed.protocol {
             ProtocolConfig::Vless(cfg) => {
@@ -806,6 +1238,7 @@ impl StandaloneNode {
                 secrets.primary_secret = cfg.password.take();
                 secrets.secondary_secret = cfg.private_key.take();
                 secrets.preshared_secret = cfg.host_key.take();
+                secrets.ssh_key_passphrase = cfg.private_key_passphrase.take();
             }
             ProtocolConfig::Ssr(cfg) => {
                 secrets.primary_secret = Some(std::mem::take(&mut cfg.password));
@@ -855,7 +1288,8 @@ impl StandaloneNode {
                 if let Some(pw) = secrets.primary_secret.take() {
                     cfg.password = pw;
                 }
-                if let (Some(obfs), Some(obfs_pw)) = (&mut cfg.obfs, secrets.secondary_secret.take()) {
+                if let (Some(obfs), Some(obfs_pw)) = (&mut cfg.obfs, secrets.secondary_secret.take())
+                {
                     obfs.password = obfs_pw;
                 }
                 rehydrate_tls_reality(&mut cfg.tls, &mut secrets);
@@ -914,6 +1348,7 @@ impl StandaloneNode {
                 cfg.password = secrets.primary_secret.take();
                 cfg.private_key = secrets.secondary_secret.take();
                 cfg.host_key = secrets.preshared_secret.take();
+                cfg.private_key_passphrase = secrets.ssh_key_passphrase.take();
             }
             ProtocolConfig::Ssr(cfg) => {
                 if let Some(pw) = secrets.primary_secret.take() {

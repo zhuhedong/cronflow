@@ -1,5 +1,6 @@
 use std::collections::HashSet;
 use std::process::Command;
+use std::sync::Arc;
 
 use async_trait::async_trait;
 use coreflow_ir::EngineMode;
@@ -10,6 +11,11 @@ use crate::{
     DivertError, InterceptionPlan, InterceptorCapabilities, NetworkChangeEvent, Result,
     TrafficInterceptor,
 };
+
+/// Callback invoked synchronously BEFORE CoreFlow mutates proxy/DNS settings on newly attached
+/// macOS network services during `on_network_change` so `NetworkGuard` can persist their clean
+/// pre-existing state to `network_snapshot.json` first.
+pub type PreApplyServiceHook = Arc<dyn Fn(&[String]) + Send + Sync>;
 
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 struct AppliedProxyState {
@@ -46,6 +52,8 @@ pub fn sanitize_bypass_domains(raw: &[String]) -> Vec<String> {
 pub struct MacSystemProxyBackend {
     lifecycle_lock: AsyncMutex<()>,
     state: Mutex<Option<AppliedProxyState>>,
+    pre_apply_hook: Mutex<Option<PreApplyServiceHook>>,
+    newly_attached: Mutex<Vec<String>>,
 }
 
 impl Default for MacSystemProxyBackend {
@@ -59,7 +67,35 @@ impl MacSystemProxyBackend {
         Self {
             lifecycle_lock: AsyncMutex::new(()),
             state: Mutex::new(None),
+            pre_apply_hook: Mutex::new(None),
+            newly_attached: Mutex::new(Vec::new()),
         }
+    }
+
+    /// Registers a pre-mutation hook invoked with any newly attached network service names
+    /// discovered during `on_network_change` BEFORE proxy settings are applied to them.
+    pub fn set_pre_apply_hook(&self, hook: PreApplyServiceHook) {
+        *self.pre_apply_hook.lock() = Some(hook);
+    }
+
+    /// Returns currently active macOS network services that have not yet had CoreFlow's proxy
+    /// applied in this session (allowing callers to snapshot them prior to `on_network_change`).
+    pub fn discover_unapplied_services(&self) -> Vec<String> {
+        let existing: HashSet<String> = self
+            .state
+            .lock()
+            .as_ref()
+            .map(|st| st.services.iter().cloned().collect())
+            .unwrap_or_default();
+        Self::list_active_network_services()
+            .into_iter()
+            .filter(|svc| !existing.contains(svc))
+            .collect()
+    }
+
+    /// Drains the list of network service names newly configured during `on_network_change`.
+    pub fn take_newly_attached_services(&self) -> Vec<String> {
+        std::mem::take(&mut *self.newly_attached.lock())
     }
 
     pub fn list_active_network_services() -> Vec<String> {
@@ -103,6 +139,21 @@ impl MacSystemProxyBackend {
             run_networksetup(&args)?;
         }
         Ok(())
+    }
+
+    /// Returns `true` when `service` still points HTTP, HTTPS and SOCKS proxies at CoreFlow.
+    fn service_points_at_coreflow(service: &str, http_port: u16, socks_port: u16) -> bool {
+        let check = |flag: &str, port: u16| {
+            Command::new("/usr/sbin/networksetup")
+                .args([flag, service])
+                .output()
+                .ok()
+                .filter(|o| o.status.success())
+                .is_some_and(|o| proxy_output_matches(&String::from_utf8_lossy(&o.stdout), port))
+        };
+        check("-getwebproxy", http_port)
+            && check("-getsecurewebproxy", http_port)
+            && check("-getsocksfirewallproxy", socks_port)
     }
 
     pub fn clear_for_service(service: &str) {
@@ -154,18 +205,42 @@ impl TrafficInterceptor for MacSystemProxyBackend {
             }
         }
 
+        let prev_services: HashSet<String> = self
+            .state
+            .lock()
+            .as_ref()
+            .map(|st| st.services.iter().cloned().collect())
+            .unwrap_or_default();
+        let hook_opt = self.pre_apply_hook.lock().clone();
+
         let bypass_clone = bypass.clone();
-        let applied = tokio::task::spawn_blocking(move || {
+        let (applied, newly_added) = tokio::task::spawn_blocking(move || {
+            if !prev_services.is_empty()
+                && let Some(hook) = &hook_opt
+            {
+                let delta: Vec<String> = services
+                    .iter()
+                    .filter(|s| !prev_services.contains(*s))
+                    .cloned()
+                    .collect();
+                if !delta.is_empty() {
+                    hook(&delta);
+                }
+            }
             let mut applied = Vec::new();
+            let mut newly_added = Vec::new();
             for svc in services {
                 if let Err(err) = Self::apply_for_service(&svc, http_port, socks_port, &bypass_clone)
                 {
                     tracing::warn!("设置 macOS 系统代理失败 ({svc}): {err}");
                 } else {
+                    if !prev_services.is_empty() && !prev_services.contains(&svc) {
+                        newly_added.push(svc.clone());
+                    }
                     applied.push(svc);
                 }
             }
-            applied
+            (applied, newly_added)
         })
         .await
         .map_err(|e| DivertError::NetworkConfig(format!("配置系统代理任务异常: {e}")))?;
@@ -175,6 +250,15 @@ impl TrafficInterceptor for MacSystemProxyBackend {
                 "所有 macOS 网络服务的系统代理设置均失败（请检查系统权限或网络服务状态）"
                     .to_string(),
             ));
+        }
+
+        if !newly_added.is_empty() {
+            let mut g = self.newly_attached.lock();
+            for s in newly_added {
+                if !g.contains(&s) {
+                    g.push(s);
+                }
+            }
         }
 
         *self.state.lock() = Some(AppliedProxyState {
@@ -192,6 +276,7 @@ impl TrafficInterceptor for MacSystemProxyBackend {
 
     async fn stop(&self) -> Result<()> {
         let _guard = self.lifecycle_lock.lock().await;
+        self.newly_attached.lock().clear();
         let prev = self.state.lock().take();
         if let Some(st) = prev {
             let _ = tokio::task::spawn_blocking(move || {
@@ -204,6 +289,28 @@ impl TrafficInterceptor for MacSystemProxyBackend {
         Ok(())
     }
 
+    async fn health_check(&self) -> Result<bool> {
+        let _guard = self.lifecycle_lock.lock().await;
+        let Some(st) = self.state.lock().clone() else {
+            return Ok(false);
+        };
+        let repaired = tokio::task::spawn_blocking(move || {
+            let mut repaired = false;
+            for svc in &st.services {
+                if !Self::service_points_at_coreflow(svc, st.http_port, st.socks_port) {
+                    match Self::apply_for_service(svc, st.http_port, st.socks_port, &st.bypass) {
+                        Ok(()) => repaired = true,
+                        Err(err) => tracing::warn!("恢复 macOS 系统代理失败 ({svc}): {err}"),
+                    }
+                }
+            }
+            repaired
+        })
+        .await
+        .map_err(|e| DivertError::NetworkConfig(format!("系统代理巡检任务异常: {e}")))?;
+        Ok(repaired)
+    }
+
     async fn on_network_change(&self, _event: NetworkChangeEvent) -> Result<()> {
         let _guard = self.lifecycle_lock.lock().await;
         let snapshot = self.state.lock().clone();
@@ -212,20 +319,43 @@ impl TrafficInterceptor for MacSystemProxyBackend {
             let http_port = st.http_port;
             let socks_port = st.socks_port;
             let bypass = st.bypass.clone();
-            let updated = tokio::task::spawn_blocking(move || {
+            let hook_opt = self.pre_apply_hook.lock().clone();
+
+            let (updated, newly_added) = tokio::task::spawn_blocking(move || {
                 let latest_services = Self::list_active_network_services();
+                let candidates: Vec<String> = latest_services
+                    .into_iter()
+                    .filter(|svc| !existing.contains(svc))
+                    .collect();
+
+                // Snapshot newly attached services BEFORE mutating their SCPreferences!
+                if !candidates.is_empty()
+                    && let Some(hook) = &hook_opt
+                {
+                    hook(&candidates);
+                }
+
                 let mut updated = existing;
-                for svc in latest_services {
-                    if !updated.contains(&svc)
-                        && Self::apply_for_service(&svc, http_port, socks_port, &bypass).is_ok()
-                    {
+                let mut newly_added = Vec::new();
+                for svc in candidates {
+                    if Self::apply_for_service(&svc, http_port, socks_port, &bypass).is_ok() {
+                        newly_added.push(svc.clone());
                         updated.push(svc);
                     }
                 }
-                updated
+                (updated, newly_added)
             })
             .await
-            .unwrap_or(st.services);
+            .unwrap_or((st.services, Vec::new()));
+
+            if !newly_added.is_empty() {
+                let mut g = self.newly_attached.lock();
+                for s in newly_added {
+                    if !g.contains(&s) {
+                        g.push(s);
+                    }
+                }
+            }
 
             if let Some(cur) = self.state.lock().as_mut() {
                 cur.services = updated;
@@ -233,6 +363,28 @@ impl TrafficInterceptor for MacSystemProxyBackend {
         }
         Ok(())
     }
+
+    fn take_newly_attached_services(&self) -> Vec<String> {
+        MacSystemProxyBackend::take_newly_attached_services(self)
+    }
+}
+
+/// Parses `networksetup -get{web,secureweb,socksfirewall}proxy` output and checks that the
+/// proxy is enabled and points at CoreFlow's loopback listener on `port`.
+fn proxy_output_matches(text: &str, port: u16) -> bool {
+    let mut enabled = false;
+    let mut server_ok = false;
+    let mut port_ok = false;
+    for line in text.lines().map(str::trim) {
+        if let Some(v) = line.strip_prefix("Enabled:") {
+            enabled = v.trim().eq_ignore_ascii_case("yes");
+        } else if let Some(v) = line.strip_prefix("Server:") {
+            server_ok = matches!(v.trim(), "127.0.0.1" | "localhost" | "::1");
+        } else if let Some(v) = line.strip_prefix("Port:") {
+            port_ok = v.trim().parse::<u16>().ok() == Some(port);
+        }
+    }
+    enabled && server_ok && port_ok
 }
 
 fn run_networksetup(args: &[&str]) -> Result<()> {
@@ -254,6 +406,17 @@ mod tests {
     use super::*;
 
     #[test]
+    fn test_proxy_output_matches_only_coreflow_loopback_endpoint() {
+        let ours = "Enabled: Yes\nServer: 127.0.0.1\nPort: 7897\nAuthenticated Proxy Enabled: 0\n";
+        assert!(proxy_output_matches(ours, 7897));
+        assert!(!proxy_output_matches(ours, 7890));
+        let disabled = "Enabled: No\nServer: 127.0.0.1\nPort: 7897\n";
+        assert!(!proxy_output_matches(disabled, 7897));
+        let foreign = "Enabled: Yes\nServer: 10.0.0.2\nPort: 7897\n";
+        assert!(!proxy_output_matches(foreign, 7897));
+    }
+
+    #[test]
     fn test_sanitize_bypass_domains_blocks_flags_and_control_chars() {
         let cleaned = sanitize_bypass_domains(&[
             "  localhost ".to_string(),
@@ -264,6 +427,9 @@ mod tests {
             "localhost".to_string(),
             "".to_string(),
         ]);
-        assert_eq!(cleaned, vec!["localhost".to_string(), "127.0.0.1".to_string()]);
+        assert_eq!(
+            cleaned,
+            vec!["localhost".to_string(), "127.0.0.1".to_string()]
+        );
     }
 }

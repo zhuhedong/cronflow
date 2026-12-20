@@ -14,7 +14,7 @@ use gpui_kit::*;
 
 use crate::app::CoreFlowApp;
 use crate::bridge::GuiCommand;
-use crate::i18n::tr;
+use crate::i18n::{UiLang, proxy_group_kind_label, tr, traffic_rule_kind_label};
 use crate::kubai::{KubaiHoverExt as _, KubaiIcon, KubaiIconName};
 use crate::store::OnDemandNetDraft;
 use crate::views::{
@@ -42,10 +42,20 @@ where
         .label(format!("{label_text} ▾"))
         .dropdown_menu(move |mut menu, _, cx| {
             menu = menu.scrollable(true);
+            let lang = app_entity.read(cx).store.ui_lang;
             for (tgt, label) in [
-                (OutboundTarget::DefaultOutbound, "跟随全局默认出口"),
-                (OutboundTarget::Direct, "物理网卡直连"),
-                (OutboundTarget::Block, "阻断联网 (Block)"),
+                (
+                    OutboundTarget::DefaultOutbound,
+                    tr(lang, "跟随全局默认出口", "Follow Default Outbound"),
+                ),
+                (
+                    OutboundTarget::Direct,
+                    tr(lang, "物理网卡直连 (DIRECT)", "Direct (DIRECT)"),
+                ),
+                (
+                    OutboundTarget::Block,
+                    tr(lang, "阻断联网 (Block)", "Block"),
+                ),
             ] {
                 let selected = cur_target == tgt;
                 let ent = app_entity.clone();
@@ -72,7 +82,7 @@ where
                         (
                             g.id,
                             g.name.clone(),
-                            g.kind.display_name(),
+                            proxy_group_kind_label(lang, g.kind),
                             g.members.len() + g.sub_groups.len(),
                         )
                     })
@@ -96,7 +106,11 @@ where
             if !groups.is_empty() {
                 menu = menu
                     .item(PopupMenuItem::separator())
-                    .item(PopupMenuItem::label("绑定策略组"));
+                    .item(PopupMenuItem::label(tr(
+                        lang,
+                        "绑定策略组",
+                        "Policy Groups",
+                    )));
                 for (gid, name, kind_label, count) in groups {
                     let selected = cur_target == OutboundTarget::Group(gid);
                     let ent = app_entity.clone();
@@ -118,7 +132,7 @@ where
             if !nodes.is_empty() {
                 menu = menu
                     .item(PopupMenuItem::separator())
-                    .item(PopupMenuItem::label("绑定节点"));
+                    .item(PopupMenuItem::label(tr(lang, "绑定节点", "Nodes")));
                 for (nid, name, badge) in nodes {
                     let selected = cur_target == OutboundTarget::Node(nid);
                     let ent = app_entity.clone();
@@ -140,22 +154,28 @@ where
             if !chains.is_empty() {
                 menu = menu
                     .item(PopupMenuItem::separator())
-                    .item(PopupMenuItem::label("绑定链式代理"));
+                    .item(PopupMenuItem::label(tr(
+                        lang,
+                        "绑定链式代理",
+                        "Multi-Hop Chains",
+                    )));
                 for (cid, name, hops) in chains {
                     let selected = cur_target == OutboundTarget::Chain(cid);
                     let ent = app_entity.clone();
                     let cb = on_pick.clone();
-                    menu = menu.item(
-                        PopupMenuItem::new(format!("{name}  [{hops} 跳]"))
-                            .checked(selected)
-                            .on_click(move |_, _, cx| {
-                                let cb2 = cb.clone();
-                                ent.update(cx, move |this, cx| {
-                                    cb2(this, OutboundTarget::Chain(cid));
-                                    cx.notify();
-                                });
-                            }),
-                    );
+                    let hop_lbl = match lang {
+                        UiLang::ZhCn => format!("{name}  [{hops} 跳]"),
+                        UiLang::EnUs => format!("{name}  [{hops} hops]"),
+                    };
+                    menu = menu.item(PopupMenuItem::new(hop_lbl).checked(selected).on_click(
+                        move |_, _, cx| {
+                            let cb2 = cb.clone();
+                            ent.update(cx, move |this, cx| {
+                                cb2(this, OutboundTarget::Chain(cid));
+                                cx.notify();
+                            });
+                        },
+                    ));
                 }
             }
 
@@ -187,7 +207,7 @@ pub fn render_domain_geo_subview(
             for k in ordered_kinds {
                 let ent = ent_kind.clone();
                 menu = menu.item(
-                    PopupMenuItem::new(k.display_name())
+                    PopupMenuItem::new(traffic_rule_kind_label(lang, k))
                         .checked(draft_kind == k)
                         .on_click(move |_, _, cx| {
                             ent.update(cx, |this, cx| {
@@ -300,9 +320,15 @@ pub fn render_domain_geo_subview(
                     .text_xs()
                     .text_color(theme.muted_foreground)
                     .child(if filter_q.is_empty() {
-                        format!("共 {total_rules} 条规则（虚拟滚动已启用）")
+                        match lang {
+                            UiLang::ZhCn => format!("共 {total_rules} 条规则（按顺序自上而下匹配）"),
+                            UiLang::EnUs => format!("{total_rules} rules (evaluated top-to-bottom)"),
+                        }
                     } else {
-                        format!("匹配 {match_count} / {total_rules} 条规则")
+                        match lang {
+                            UiLang::ZhCn => format!("匹配 {match_count} / {total_rules} 条规则"),
+                            UiLang::EnUs => format!("Matched {match_count} / {total_rules} rules"),
+                        }
                     }),
             )
             .child(
@@ -335,6 +361,7 @@ pub fn render_domain_geo_subview(
                                 let theme = cx.theme().clone();
                                 let lang = this.store.ui_lang;
                                 let app_ent = cx.entity().clone();
+                                let total_len = this.store.bundle.traffic_rules.len();
                                 let mut rows = Vec::with_capacity(range.end - range.start);
 
                                 for row_ix in range {
@@ -352,6 +379,8 @@ pub fn render_domain_geo_subview(
                                     let no_resolve = rule.no_resolve;
                                     let cur_target = rule.target.clone();
                                     let target_label = this.store.describe_target(&cur_target);
+                                    let can_up = rule_idx > 0;
+                                    let can_down = rule_idx + 1 < total_len;
 
                                     let row_target_dropdown = build_target_dropdown_button(
                                         format!("traffic-rule-target-{rid}"),
@@ -419,6 +448,42 @@ pub fn render_domain_geo_subview(
                                                     .flex_shrink_0()
                                                     .items_center()
                                                     .gap_1p5()
+                                                    .when(can_up, |el| {
+                                                        el.child(
+                                                            Button::new(SharedString::from(
+                                                                format!("tr-up-{rid}"),
+                                                            ))
+                                                            .xsmall()
+                                                            .ghost()
+                                                            .label("↑")
+                                                            .on_click(cx.listener(
+                                                                move |this, _, _, cx| {
+                                                                    this.store.move_traffic_rule(
+                                                                        rid, true,
+                                                                    );
+                                                                    cx.notify();
+                                                                },
+                                                            )),
+                                                        )
+                                                    })
+                                                    .when(can_down, |el| {
+                                                        el.child(
+                                                            Button::new(SharedString::from(
+                                                                format!("tr-down-{rid}"),
+                                                            ))
+                                                            .xsmall()
+                                                            .ghost()
+                                                            .label("↓")
+                                                            .on_click(cx.listener(
+                                                                move |this, _, _, cx| {
+                                                                    this.store.move_traffic_rule(
+                                                                        rid, false,
+                                                                    );
+                                                                    cx.notify();
+                                                                },
+                                                            )),
+                                                        )
+                                                    })
                                                     .child(row_target_dropdown)
                                                     .child(
                                                         Button::new(SharedString::from(format!(
@@ -458,8 +523,8 @@ pub fn render_domain_geo_subview(
         container = container.child(empty_state_row(
             tr(
                 lang,
-                "尚未配置域名 / IP / Geo 流量规则。在上方选择匹配类型（如 DOMAIN-SUFFIX / GEOSITE / IP-CIDR）并输入匹配负载后点击「添加规则」",
-                "No domain/IP/Geo traffic rules yet.",
+                "尚未配置域名 / IP / Geo 流量规则。在上方选择匹配类型（如 DOMAIN-SUFFIX / DOMAIN-WILDCARD / IP-CIDR / PROCESS-NAME）并输入匹配负载后点击「添加规则」",
+                "No domain/IP/Geo traffic rules yet. Choose a matcher above and enter a payload to add one.",
             ),
             cx,
         ));
@@ -477,10 +542,23 @@ pub fn render_rule_providers_subview(
     let lang = store.ui_lang;
 
     let presets: [(&'static str, &'static str); 4] = [
-        ("apple", "+ Apple 直连"),
-        ("geosite-cn", "+ 国内域名 geosite-cn"),
-        ("geoip-cn", "+ 国内 IP geoip-cn"),
-        ("ads", "+ 广告拦截 category-ads-all"),
+        ("apple", tr(lang, "+ Apple 直连", "+ Apple Direct")),
+        (
+            "geosite-cn",
+            tr(lang, "+ 国内域名 geosite-cn", "+ CN Domains geosite-cn"),
+        ),
+        (
+            "geoip-cn",
+            tr(lang, "+ 国内 IP geoip-cn", "+ CN IP geoip-cn"),
+        ),
+        (
+            "ads",
+            tr(
+                lang,
+                "+ 广告拦截 category-ads-all",
+                "+ AdBlock category-ads-all",
+            ),
+        ),
     ];
 
     let preset_bar = h_flex()
@@ -588,13 +666,15 @@ pub fn render_rule_providers_subview(
                 let p_name_del = provider.name.clone();
                 let updated_str = provider
                     .updated_at
-                    .map(|dt| {
-                        format!(
-                            "同步于 {}",
-                            dt.with_timezone(&Local).format("%m-%d %H:%M")
-                        )
+                    .map(|dt| match lang {
+                        UiLang::ZhCn => {
+                            format!("同步于 {}", dt.with_timezone(&Local).format("%m-%d %H:%M"))
+                        }
+                        UiLang::EnUs => {
+                            format!("Synced {}", dt.with_timezone(&Local).format("%m-%d %H:%M"))
+                        }
                     })
-                    .unwrap_or_else(|| "按需在线拉取".to_string());
+                    .unwrap_or_else(|| tr(lang, "按需在线拉取", "On-Demand Fetch").to_string());
 
                 list_row(idx, cx)
                     .child(
@@ -674,6 +754,22 @@ pub fn render_rule_providers_subview(
     container
 }
 
+fn on_demand_action_label(lang: UiLang, act: &OnDemandAction) -> String {
+    match act {
+        OnDemandAction::Connect => tr(lang, "自动启动代理", "Auto-Start Proxy").to_string(),
+        OnDemandAction::Disconnect => tr(lang, "自动停止代理", "Auto-Stop Proxy").to_string(),
+        OnDemandAction::SwitchMode(RoutingMode::Direct) => {
+            tr(lang, "切换直连模式", "Switch to Direct Mode").to_string()
+        }
+        OnDemandAction::SwitchMode(RoutingMode::Rule) => {
+            tr(lang, "切换规则模式", "Switch to Rule Mode").to_string()
+        }
+        OnDemandAction::SwitchMode(RoutingMode::Global) => {
+            tr(lang, "切换全局模式", "Switch to Global Mode").to_string()
+        }
+    }
+}
+
 pub fn render_on_demand_subview(
     app: &CoreFlowApp,
     cx: &mut Context<CoreFlowApp>,
@@ -690,11 +786,21 @@ pub fn render_on_demand_subview(
         .map(|s| format!("Wi-Fi SSID: {s}"))
         .unwrap_or_else(|| {
             if store.audit_snapshot.is_wifi {
-                "已连接 Wi-Fi（SSID 需定位权限或已隐藏）".to_string()
+                tr(
+                    lang,
+                    "已连接 Wi-Fi（SSID 需系统定位权限或已隐藏）",
+                    "Wi-Fi Connected (SSID hidden or requires OS Location permission)",
+                )
+                .to_string()
             } else if store.audit_snapshot.is_ethernet {
-                "有线以太网连接".to_string()
+                tr(lang, "有线以太网连接", "Wired Ethernet").to_string()
             } else {
-                "未连接 Wi-Fi（有线以太网或离线）".to_string()
+                tr(
+                    lang,
+                    "未检测到 Wi-Fi（有线以太网或离线）",
+                    "Wi-Fi Not Connected (Ethernet or Offline)",
+                )
+                .to_string()
             }
         });
     let lan_display = if store.audit_snapshot.intranet_ips.is_empty() {
@@ -745,27 +851,40 @@ pub fn render_on_demand_subview(
             h_flex()
                 .items_center()
                 .gap_1p5()
-                .when_some(cur_ssid.clone(), |el, live_ssid| {
-                    el.child(
-                        Button::new("ondemand-fill-current-ssid")
-                            .xsmall()
-                            .ghost()
-                            .child(btn_icon_muted(
-                                "ico-ondemand-fill-ssid",
-                                KubaiIconName::Wifi,
-                                cx,
-                            ))
-                            .child("填入当前 SSID")
-                            .on_click(cx.listener(move |this, _, window, cx| {
-                                this.store.draft_ondemand_net = OnDemandNetDraft::WifiSsid;
+                .child(
+                    Button::new("ondemand-fill-current-ssid")
+                        .xsmall()
+                        .ghost()
+                        .child(btn_icon_muted(
+                            "ico-ondemand-fill-ssid",
+                            KubaiIconName::Wifi,
+                            cx,
+                        ))
+                        .child(tr(lang, "填入当前 SSID", "Use Current SSID"))
+                        .on_click(cx.listener(move |this, _, window, cx| {
+                            this.store.draft_ondemand_net = OnDemandNetDraft::WifiSsid;
+                            if let Some(live_ssid) =
+                                this.store.audit_snapshot.current_ssid.clone()
+                                && !live_ssid.trim().is_empty()
+                            {
                                 this.on_demand_ssid_input.update(cx, |s, cx| {
-                                    s.set_value(live_ssid.clone(), window, cx);
+                                    s.set_value(live_ssid, window, cx);
                                 });
-                                cx.notify();
-                            }))
-                            .with_kubai_hover(),
-                    )
-                })
+                            } else {
+                                this.store.bridge.send(GuiCommand::RequestAuditSnapshot);
+                                this.store.set_notice(
+                                    tr(
+                                        this.store.ui_lang,
+                                        "正在读取当前 Wi-Fi SSID（macOS 14+ 若未返回需授予系统定位权限）",
+                                        "Reading current Wi-Fi SSID (grant Location permission on macOS 14+ if hidden)",
+                                    ),
+                                    false,
+                                );
+                            }
+                            cx.notify();
+                        }))
+                        .with_kubai_hover(),
+                )
                 .child(
                     Button::new("ondemand-refresh-env")
                         .xsmall()
@@ -791,7 +910,7 @@ pub fn render_on_demand_subview(
     let net_dropdown = Button::new("ondemand-net-kind-picker")
         .small()
         .outline()
-        .label(format!("{} ▾", draft_net.label()))
+        .label(format!("{} ▾", draft_net.label_i18n(lang)))
         .dropdown_menu(move |mut menu, _, _| {
             for item in [
                 OnDemandNetDraft::WifiSsid,
@@ -800,7 +919,7 @@ pub fn render_on_demand_subview(
             ] {
                 let ent = ent_net.clone();
                 menu = menu.item(
-                    PopupMenuItem::new(item.label())
+                    PopupMenuItem::new(item.label_i18n(lang))
                         .checked(draft_net == item)
                         .on_click(move |_, _, cx| {
                             ent.update(cx, |this, cx| {
@@ -813,24 +932,25 @@ pub fn render_on_demand_subview(
             menu
         });
 
-    let action_choices: [(OnDemandAction, &'static str); 5] = [
-        (OnDemandAction::Connect, "自动启动代理"),
-        (OnDemandAction::Disconnect, "自动停止代理"),
-        (OnDemandAction::SwitchMode(RoutingMode::Direct), "切换直连模式"),
-        (OnDemandAction::SwitchMode(RoutingMode::Rule), "切换规则模式"),
-        (OnDemandAction::SwitchMode(RoutingMode::Global), "切换全局模式"),
+    let action_choices: [OnDemandAction; 5] = [
+        OnDemandAction::Connect,
+        OnDemandAction::Disconnect,
+        OnDemandAction::SwitchMode(RoutingMode::Direct),
+        OnDemandAction::SwitchMode(RoutingMode::Rule),
+        OnDemandAction::SwitchMode(RoutingMode::Global),
     ];
     let ent_act = app_entity.clone();
     let cur_act_for_menu = draft_action.clone();
     let action_dropdown = Button::new("ondemand-action-picker")
         .small()
         .outline()
-        .label(format!("{} ▾", draft_action.summary()))
+        .label(format!("{} ▾", on_demand_action_label(lang, &draft_action)))
         .dropdown_menu(move |mut menu, _, _| {
-            for (act, label) in action_choices.clone() {
+            for act in action_choices.clone() {
                 let ent = ent_act.clone();
                 let selected = cur_act_for_menu == act;
-                menu = menu.item(PopupMenuItem::new(label).checked(selected).on_click(
+                let lbl = on_demand_action_label(lang, &act);
+                menu = menu.item(PopupMenuItem::new(lbl).checked(selected).on_click(
                     move |_, _, cx| {
                         let next_act = act.clone();
                         ent.update(cx, |this, cx| {
@@ -870,7 +990,11 @@ pub fn render_on_demand_subview(
                     .min_w(px(120.))
                     .text_xs()
                     .text_color(theme.muted_foreground)
-                    .child("当本机网络切换至该接口类型时自动触发右侧动作"),
+                    .child(tr(
+                        lang,
+                        "当本机网络切换至该接口类型时自动触发右侧动作",
+                        "Automatically triggers the selected action when network switches to this interface",
+                    )),
             )
         })
         .child(action_dropdown)
@@ -936,7 +1060,7 @@ pub fn render_on_demand_subview(
                                     } else {
                                         theme.muted_foreground
                                     })
-                                    .child(rule.action.summary()),
+                                    .child(on_demand_action_label(lang, &rule.action)),
                             ),
                     )
                     .child(

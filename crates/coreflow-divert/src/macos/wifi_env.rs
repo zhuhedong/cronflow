@@ -2,7 +2,7 @@
 use std::collections::HashMap;
 #[cfg(unix)]
 use std::net::{Ipv4Addr, Ipv6Addr};
-#[cfg(target_os = "macos")]
+#[cfg(any(target_os = "macos", target_os = "linux"))]
 use std::process::Command;
 
 use serde::{Deserialize, Serialize};
@@ -65,8 +65,9 @@ struct IpconfigSummary {
     ssid: Option<String>,
 }
 
-/// Enumerates active non-loopback, non-`utun` network interfaces and their IPv4/IPv6 addresses
-/// via `libc::getifaddrs`, guaranteeing cleanup via `libc::freeifaddrs`.
+/// Enumerates active non-loopback, non-tunnel network interfaces and their IPv4/IPv6 addresses:
+/// - **Unix (macOS / Linux)**: `libc::getifaddrs` with RAII `libc::freeifaddrs` cleanup
+/// - **Windows**: Win32 `GetAdaptersAddresses` (`iphlpapi.dll`)
 pub fn enumerate_active_interfaces() -> Vec<InterfaceAddressSnapshot> {
     #[cfg(unix)]
     {
@@ -111,11 +112,24 @@ pub fn enumerate_active_interfaces() -> Vec<InterfaceAddressSnapshot> {
                 continue;
             }
 
-            let sa = unsafe { std::ptr::read_unaligned(ifa.ifa_addr) };
-            let family = sa.sa_family as i32;
-            #[cfg(any(target_os = "macos", target_os = "freebsd", target_os = "openbsd", target_os = "netbsd"))]
-            let sa_len = sa.sa_len as usize;
-            #[cfg(not(any(target_os = "macos", target_os = "freebsd", target_os = "openbsd", target_os = "netbsd")))]
+            // Read ONLY `sa_family` (and `sa_len` on BSD/Darwin) before reading full `sockaddr_in*`,
+            // avoiding over-reading short link-layer `AF_LINK` / `AF_PACKET` sockaddrs.
+            let family =
+                unsafe { std::ptr::addr_of!((*ifa.ifa_addr).sa_family).read_unaligned() } as i32;
+            #[cfg(any(
+                target_os = "macos",
+                target_os = "freebsd",
+                target_os = "openbsd",
+                target_os = "netbsd"
+            ))]
+            let sa_len =
+                unsafe { std::ptr::addr_of!((*ifa.ifa_addr).sa_len).read_unaligned() } as usize;
+            #[cfg(not(any(
+                target_os = "macos",
+                target_os = "freebsd",
+                target_os = "openbsd",
+                target_os = "netbsd"
+            )))]
             let sa_len = usize::MAX;
 
             if family == libc::AF_INET && sa_len >= std::mem::size_of::<libc::sockaddr_in>() {
@@ -175,7 +189,12 @@ pub fn enumerate_active_interfaces() -> Vec<InterfaceAddressSnapshot> {
             .collect()
     }
 
-    #[cfg(not(unix))]
+    #[cfg(target_os = "windows")]
+    {
+        crate::windows::win_net::enumerate_windows_active_interfaces()
+    }
+
+    #[cfg(not(any(unix, target_os = "windows")))]
     {
         Vec::new()
     }
@@ -199,9 +218,10 @@ pub fn list_intranet_ips() -> Vec<String> {
     ips
 }
 
-/// Quickly detects the current macOS Wi-Fi SSID without root privileges.
-/// Tries `/usr/sbin/ipconfig getsummary <if>` first (fast on macOS Sonoma/Sequoia+),
-/// then falls back to `/usr/sbin/networksetup -getairportnetwork <if>`.
+/// Quickly detects the current Wi-Fi SSID without root privileges across platforms:
+/// - **macOS**: `/usr/sbin/ipconfig getsummary <if>` -> `/usr/sbin/networksetup -getairportnetwork <if>`
+/// - **Linux**: `iwgetid -r` -> `nmcli -t -f ACTIVE,SSID dev wifi` -> `iw dev`
+/// - **Windows**: Dynamic `wlanapi.dll` `WlanQueryInterface` -> `netsh wlan show interfaces`
 pub fn detect_wifi_ssid() -> Option<String> {
     #[cfg(target_os = "macos")]
     {
@@ -221,9 +241,10 @@ pub fn detect_wifi_ssid() -> Option<String> {
 
         for iface in &wifi_candidates {
             if let Some(summary) = query_ipconfig_summary(iface)
-                && let Some(ssid) = summary.ssid {
-                    return Some(ssid);
-                }
+                && let Some(ssid) = summary.ssid
+            {
+                return Some(ssid);
+            }
             if let Some(ssid) = query_networksetup_ssid(iface) {
                 return Some(ssid);
             }
@@ -231,13 +252,23 @@ pub fn detect_wifi_ssid() -> Option<String> {
         None
     }
 
-    #[cfg(not(target_os = "macos"))]
+    #[cfg(target_os = "linux")]
+    {
+        query_linux_wifi_ssid()
+    }
+
+    #[cfg(target_os = "windows")]
+    {
+        crate::windows::win_net::detect_windows_wifi_ssid()
+    }
+
+    #[cfg(not(any(target_os = "macos", target_os = "linux", target_os = "windows")))]
     {
         None
     }
 }
 
-/// Detects the current macOS network environment (`ssid`, `is_wifi`, `is_ethernet`,
+/// Detects the current host network environment (`ssid`, `is_wifi`, `is_ethernet`,
 /// `primary_interface`, `intranet_ipv4`, `intranet_ipv6`) without root privileges.
 pub fn detect_network_environment() -> NetworkEnvironment {
     let interfaces = enumerate_active_interfaces();
@@ -258,30 +289,8 @@ pub fn detect_network_environment() -> NetworkEnvironment {
             })
             .or_else(|| interfaces.first().map(|i| i.name.clone()));
 
-        // Select intranet_ipv4 & intranet_ipv6 preferring primary_interface first.
-        let primary_snap = primary_interface
-            .as_deref()
-            .and_then(|p| interfaces.iter().find(|i| i.name == p));
-
-        let intranet_ipv4 = primary_snap
-            .and_then(|s| {
-                s.ipv4
-                    .iter()
-                    .find(|ip| !ip.starts_with("169.254."))
-                    .or_else(|| s.ipv4.first())
-                    .cloned()
-            })
-            .or_else(|| {
-                interfaces
-                    .iter()
-                    .flat_map(|s| s.ipv4.iter())
-                    .find(|ip| !ip.starts_with("169.254."))
-                    .cloned()
-            });
-
-        let intranet_ipv6 = primary_snap
-            .and_then(|s| s.ipv6.first().cloned())
-            .or_else(|| interfaces.iter().find_map(|s| s.ipv6.first().cloned()));
+        let (intranet_ipv4, intranet_ipv6) =
+            select_primary_intranet_ips(&interfaces, primary_interface.as_deref());
 
         let mut is_wifi = false;
         let mut is_ethernet = false;
@@ -365,25 +374,53 @@ pub fn detect_network_environment() -> NetworkEnvironment {
         }
     }
 
-    #[cfg(not(target_os = "macos"))]
+    #[cfg(target_os = "linux")]
     {
-        let primary = interfaces.first();
-        let primary_interface = primary.map(|i| i.name.clone());
-        let is_wifi = primary_interface
-            .as_deref()
-            .is_some_and(|n| n.starts_with("wl") || n.starts_with("wifi"));
-        let is_ethernet = primary_interface
-            .as_deref()
-            .is_some_and(|n| n.starts_with("en") || n.starts_with("eth"));
-        let intranet_ipv4 = interfaces
-            .iter()
-            .flat_map(|i| i.ipv4.iter())
-            .find(|ip| !ip.starts_with("169.254."))
-            .cloned();
-        let intranet_ipv6 = interfaces.iter().find_map(|i| i.ipv6.first().cloned());
+        let (default_if, _) = crate::linux::detect_linux_primary_route();
+        let primary_interface = default_if
+            .filter(|name| !is_virtual_or_ignored_interface(name))
+            .or_else(|| {
+                interfaces
+                    .iter()
+                    .find(|i| i.ipv4.iter().any(|ip| !ip.starts_with("169.254.")))
+                    .map(|i| i.name.clone())
+            })
+            .or_else(|| interfaces.first().map(|i| i.name.clone()));
+
+        let (intranet_ipv4, intranet_ipv6) =
+            select_primary_intranet_ips(&interfaces, primary_interface.as_deref());
+
+        let mut is_wifi = false;
+        let mut is_ethernet = false;
+        let mut check_ifaces: Vec<String> = Vec::new();
+        if let Some(p) = &primary_interface {
+            check_ifaces.push(p.clone());
+        }
+        for snap in &interfaces {
+            if !check_ifaces.contains(&snap.name) {
+                check_ifaces.push(snap.name.clone());
+            }
+        }
+
+        for iface in &check_ifaces {
+            if is_linux_wifi_interface(iface) {
+                is_wifi = true;
+            } else if is_linux_ethernet_interface(iface) {
+                is_ethernet = true;
+            }
+        }
+
+        let ssid = if is_wifi || check_ifaces.is_empty() {
+            query_linux_wifi_ssid()
+        } else {
+            None
+        };
+        if ssid.is_some() {
+            is_wifi = true;
+        }
 
         NetworkEnvironment {
-            ssid: None,
+            ssid,
             is_wifi,
             is_ethernet,
             primary_interface,
@@ -391,20 +428,199 @@ pub fn detect_network_environment() -> NetworkEnvironment {
             intranet_ipv6,
         }
     }
+
+    #[cfg(target_os = "windows")]
+    {
+        crate::windows::win_net::detect_windows_network_environment(&interfaces)
+    }
+
+    #[cfg(not(any(target_os = "macos", target_os = "linux", target_os = "windows")))]
+    {
+        let primary_interface = interfaces.first().map(|i| i.name.clone());
+        let (intranet_ipv4, intranet_ipv6) =
+            select_primary_intranet_ips(&interfaces, primary_interface.as_deref());
+        NetworkEnvironment {
+            ssid: None,
+            is_wifi: false,
+            is_ethernet: false,
+            primary_interface,
+            intranet_ipv4,
+            intranet_ipv6,
+        }
+    }
+}
+
+pub(crate) fn select_primary_intranet_ips(
+    interfaces: &[InterfaceAddressSnapshot],
+    primary_interface: Option<&str>,
+) -> (Option<String>, Option<String>) {
+    let primary_snap = primary_interface.and_then(|p| interfaces.iter().find(|i| i.name == p));
+    let intranet_ipv4 = primary_snap
+        .and_then(|s| {
+            s.ipv4
+                .iter()
+                .find(|ip| !ip.starts_with("169.254."))
+                .or_else(|| s.ipv4.first())
+                .cloned()
+        })
+        .or_else(|| {
+            interfaces
+                .iter()
+                .flat_map(|s| s.ipv4.iter())
+                .find(|ip| !ip.starts_with("169.254."))
+                .cloned()
+        });
+
+    let intranet_ipv6 = primary_snap
+        .and_then(|s| s.ipv6.first().cloned())
+        .or_else(|| interfaces.iter().find_map(|s| s.ipv6.first().cloned()));
+    (intranet_ipv4, intranet_ipv6)
 }
 
 #[cfg(unix)]
 fn is_virtual_or_ignored_interface(name: &str) -> bool {
+    let lower = name.to_ascii_lowercase();
     const IGNORED_PREFIXES: &[&str] = &[
-        "lo", "utun", "tun", "tap", "gif", "stf", "awdl", "llw", "anpi", "pktap", "ipsec", "ppp",
-        "vmnet", "vboxnet", "vmenet",
+        "lo",
+        "utun",
+        "cftun",
+        "coreflow",
+        "tun",
+        "tap",
+        "wg",
+        "tailscale",
+        "sing",
+        "mihomo",
+        "gif",
+        "stf",
+        "awdl",
+        "llw",
+        "anpi",
+        "pktap",
+        "ipsec",
+        "ppp",
+        "vmnet",
+        "vboxnet",
+        "vmenet",
+        "docker",
+        "br-",
+        "veth",
+        "virbr",
+        "cni",
+        "flannel",
     ];
-    IGNORED_PREFIXES.iter().any(|p| name.starts_with(p))
+    IGNORED_PREFIXES.iter().any(|p| lower.starts_with(p))
 }
 
 #[cfg(unix)]
 fn is_ipv6_link_local(ip: Ipv6Addr) -> bool {
     (ip.segments()[0] & 0xffc0) == 0xfe80
+}
+
+#[cfg(target_os = "linux")]
+fn is_linux_wifi_interface(iface: &str) -> bool {
+    let sys_net = std::path::Path::new("/sys/class/net").join(iface);
+    if sys_net.join("wireless").exists() || sys_net.join("phy80211").exists() {
+        return true;
+    }
+    if let Ok(uevent) = std::fs::read_to_string(sys_net.join("uevent"))
+        && uevent.lines().any(|l| l.trim() == "DEVTYPE=wlan")
+    {
+        return true;
+    }
+    iface.starts_with("wl") || iface.starts_with("wifi")
+}
+
+#[cfg(target_os = "linux")]
+fn is_linux_ethernet_interface(iface: &str) -> bool {
+    if is_linux_wifi_interface(iface) || iface.starts_with("wwan") || iface.starts_with("rmnet") {
+        return false;
+    }
+    let sys_net = std::path::Path::new("/sys/class/net").join(iface);
+    if sys_net.join("bridge").exists() || sys_net.join("tun_flags").exists() {
+        return false;
+    }
+    if let Ok(uevent) = std::fs::read_to_string(sys_net.join("uevent"))
+        && uevent
+            .lines()
+            .any(|l| matches!(l.trim(), "DEVTYPE=wwan" | "DEVTYPE=bridge" | "DEVTYPE=vlan"))
+    {
+        return false;
+    }
+    if let Ok(kind) = std::fs::read_to_string(sys_net.join("type")) {
+        // ARPHRD_ETHER == 1
+        return kind.trim() == "1";
+    }
+    iface.starts_with("en") || iface.starts_with("eth")
+}
+
+#[cfg(target_os = "linux")]
+fn query_linux_wifi_ssid() -> Option<String> {
+    if let Ok(out) = Command::new("iwgetid").arg("-r").output()
+        && out.status.success()
+    {
+        let ssid = String::from_utf8_lossy(&out.stdout).trim().to_string();
+        if !ssid.is_empty() {
+            return Some(ssid);
+        }
+    }
+    if let Ok(out) = Command::new("nmcli")
+        .args(["-t", "-f", "ACTIVE,SSID", "dev", "wifi"])
+        .output()
+        && out.status.success()
+        && let Some(ssid) = parse_nmcli_terse_wifi(&String::from_utf8_lossy(&out.stdout))
+    {
+        return Some(ssid);
+    }
+    if let Ok(out) = Command::new("iw").arg("dev").output()
+        && out.status.success()
+        && let Some(ssid) = parse_iw_dev_ssid(&String::from_utf8_lossy(&out.stdout))
+    {
+        return Some(ssid);
+    }
+    None
+}
+
+#[cfg(any(target_os = "linux", test))]
+fn parse_nmcli_terse_wifi(text: &str) -> Option<String> {
+    for line in text.lines() {
+        let trimmed = line.trim();
+        let Some(rest) = trimmed
+            .strip_prefix("yes:")
+            .or_else(|| trimmed.strip_prefix("是:"))
+        else {
+            continue;
+        };
+        let mut unescaped = String::with_capacity(rest.len());
+        let mut chars = rest.chars();
+        while let Some(c) = chars.next() {
+            if c == '\\' {
+                if let Some(next) = chars.next() {
+                    unescaped.push(next);
+                }
+            } else {
+                unescaped.push(c);
+            }
+        }
+        let ssid = unescaped.trim();
+        if !ssid.is_empty() && ssid != "--" {
+            return Some(ssid.to_string());
+        }
+    }
+    None
+}
+
+#[cfg(any(target_os = "linux", test))]
+fn parse_iw_dev_ssid(text: &str) -> Option<String> {
+    for line in text.lines() {
+        if let Some(rest) = line.trim().strip_prefix("ssid ") {
+            let ssid = rest.trim();
+            if !ssid.is_empty() {
+                return Some(ssid.to_string());
+            }
+        }
+    }
+    None
 }
 
 #[cfg(target_os = "macos")]
@@ -435,9 +651,9 @@ fn query_networksetup_ssid(iface: &str) -> Option<String> {
 
 #[cfg(target_os = "macos")]
 fn query_hardware_ports() -> HashMap<String, HardwarePortMedium> {
+    use parking_lot::Mutex;
     use std::sync::OnceLock;
     use std::time::{Duration, Instant};
-    use parking_lot::Mutex;
 
     type HwPortsCacheEntry = Option<(Instant, HashMap<String, HardwarePortMedium>)>;
     const HW_PORTS_TTL: Duration = Duration::from_secs(30);
@@ -643,11 +859,23 @@ Ethernet Address: f0:18:98:11:22:33
     }
 
     #[test]
+    fn test_parse_linux_nmcli_and_iw_ssid() {
+        let nmcli_out = "no:NeighborWiFi\nyes:Office\\:5GHz\\\\Guest\nno:--\n";
+        assert_eq!(
+            parse_nmcli_terse_wifi(nmcli_out).as_deref(),
+            Some("Office:5GHz\\Guest")
+        );
+        let iw_out = "phy#0\n\tInterface wlan0\n\t\ttype managed\n\t\tssid Homelab-6E\n";
+        assert_eq!(parse_iw_dev_ssid(iw_out).as_deref(), Some("Homelab-6E"));
+    }
+
+    #[test]
     fn test_live_detect_network_environment_no_leak_or_panic() {
         let ifaces = enumerate_active_interfaces();
         for iface in &ifaces {
             assert!(!iface.name.starts_with("lo"));
             assert!(!iface.name.starts_with("utun"));
+            assert!(!iface.name.starts_with("cftun"));
         }
         let env = detect_network_environment();
         if let Some(ip4) = &env.intranet_ipv4 {

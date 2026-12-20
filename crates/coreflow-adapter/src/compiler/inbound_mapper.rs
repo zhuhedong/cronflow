@@ -1,17 +1,39 @@
 use std::collections::HashSet;
+use std::net::TcpListener;
 
 use coreflow_ir::{CoreKind, OutboundTarget, RoutingMode, UnifiedIrBundle};
 use rand::Rng;
 
-use crate::compiler::{DynamicInboundEntry, resolve_outbound_tag};
+use crate::compiler::{DynamicInboundEntry, OutboundIndex};
 use crate::{AdapterError, Result};
 
 /// Scans enabled `AppRule`s and `default_outbound` according to `RoutingMode`, deduplicates distinct
 /// `OutboundTarget`s, and allocates one dedicated `127.0.0.1` loopback SOCKS5 inbound per unique target
 /// while avoiding collisions with reserved local ports (`mixed_port`, `mixed_port + 1`,
-/// `control_api_port`, and Xray DNS port `23953`).
+/// `control_api_port`, and Xray DNS port `23953`) as well as ports already occupied on the host.
 pub fn build_dynamic_inbound_map(
     bundle: &UnifiedIrBundle,
+    port_base: u16,
+    direct_tag: &str,
+    block_tag: &str,
+) -> Result<Vec<DynamicInboundEntry>> {
+    let index = OutboundIndex::from_bundle(bundle);
+    build_dynamic_inbound_map_for_core(
+        bundle,
+        bundle.runtime.active_core,
+        &index,
+        port_base,
+        direct_tag,
+        block_tag,
+    )
+}
+
+/// Core-aware dynamic inbound mapper that reserves ports for the actual `target_core` being compiled
+/// (even when `bundle.runtime.active_core` differs during preview or core switching).
+pub fn build_dynamic_inbound_map_for_core(
+    bundle: &UnifiedIrBundle,
+    target_core: CoreKind,
+    outbound_index: &OutboundIndex,
     port_base: u16,
     direct_tag: &str,
     block_tag: &str,
@@ -23,7 +45,7 @@ pub fn build_dynamic_inbound_map(
     let mut reserved_ports: HashSet<u16> = HashSet::new();
     reserved_ports.insert(bundle.runtime.mixed_port);
     reserved_ports.insert(bundle.runtime.control_api_port);
-    if bundle.runtime.active_core == CoreKind::Xray {
+    if target_core == CoreKind::Xray {
         reserved_ports.insert(bundle.runtime.mixed_port.saturating_add(1));
         reserved_ports.insert(23953);
     }
@@ -59,7 +81,11 @@ pub fn build_dynamic_inbound_map(
     let mut entries = Vec::with_capacity(ordered_targets.len());
 
     for (idx, target) in ordered_targets.into_iter().enumerate() {
-        while next_port <= u32::from(u16::MAX) && reserved_ports.contains(&(next_port as u16)) {
+        while next_port <= u32::from(u16::MAX) {
+            let cand = next_port as u16;
+            if !reserved_ports.contains(&cand) && is_loopback_port_available(cand) {
+                break;
+            }
             next_port += 1;
         }
         if next_port > u32::from(u16::MAX) {
@@ -72,7 +98,12 @@ pub fn build_dynamic_inbound_map(
         reserved_ports.insert(listen_port);
         next_port += 1;
 
-        let target_outbound_tag = resolve_outbound_tag(&target, bundle, direct_tag, block_tag);
+        let target_outbound_tag = outbound_index.resolve_tag(
+            &target,
+            &bundle.runtime.default_outbound,
+            direct_tag,
+            block_tag,
+        );
         let inbound_tag = format!("cf-in-{idx:02}-{listen_port}");
         let token: u64 = rng.r#gen();
         entries.push(DynamicInboundEntry {
@@ -87,4 +118,8 @@ pub fn build_dynamic_inbound_map(
     }
 
     Ok(entries)
+}
+
+fn is_loopback_port_available(port: u16) -> bool {
+    TcpListener::bind(("127.0.0.1", port)).is_ok()
 }

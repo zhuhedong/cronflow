@@ -9,3 +9,16 @@ pub use config::*;
 pub use group::*;
 pub use node::*;
 pub use rule::*;
+
+pub(crate) const fn default_true() -> bool {
+    true
+}
+
+pub(crate) const fn is_false(v: &bool) -> bool {
+    !*v
+}
+
+pub(crate) const fn is_true(v: &bool) -> bool {
+    *v
+}
+

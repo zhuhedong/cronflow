@@ -675,3 +675,376 @@ async fn test_smoltcp_dns_hijack_direct_and_bypass_pids_remediation() {
     dns_task.abort();
     echo_task.abort();
 }
+
+#[tokio::test]
+async fn test_smoltcp_tcp_block_immediate_rst_sni_telemetry_and_close_connection() {
+    // 1. Upstream server that reads ClientHello and stays open until aborted via NetstackControl
+    let hold_listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let hold_port = hold_listener.local_addr().unwrap().port();
+    let hold_task = tokio::spawn(async move {
+        if let Ok((mut s, _)) = hold_listener.accept().await {
+            let mut buf = [0u8; 1024];
+            let _ = s.read(&mut buf).await;
+            let _ = s.write_all(b"HTTP/1.1 200 OK\r\n\r\n").await;
+            tokio::time::sleep(Duration::from_secs(30)).await;
+        }
+    });
+
+    let (socks_port, socks_task) = spawn_mock_socks5_server("u_sni", "p_sni").await;
+
+    let node_id = Uuid::now_v7();
+    let router = Arc::new(ProcessFlowRouter::new());
+    router.update_plan(&InterceptionPlan {
+        mode: EngineMode::UtunSplit,
+        app_rules: vec![
+            AppRule::new(
+                "BlockedCurl",
+                AppMatcher::ProcessName("curl".to_string()),
+                OutboundTarget::Block,
+            ),
+            AppRule::new(
+                "Safari",
+                AppMatcher::BundleId("com.apple.Safari".to_string()),
+                OutboundTarget::Node(node_id),
+            ),
+        ],
+        app_whitelist_only: true,
+        target_ports: vec![TargetPortEntry {
+            target: OutboundTarget::Node(node_id),
+            listen_addr: "127.0.0.1".to_string(),
+            listen_port: socks_port,
+            socks_user: "u_sni".to_string(),
+            socks_pass: "p_sni".to_string(),
+            outbound_label: "SNI-Node".to_string(),
+        }],
+        ..Default::default()
+    });
+
+    let resolver: ProcessResolverFn = Arc::new(|local_port, is_tcp| {
+        if !is_tcp {
+            return None;
+        }
+        match local_port {
+            56001 => Some(RunningProcessInfo {
+                pid: 7001,
+                name: "curl".to_string(),
+                executable_path: "/usr/bin/curl".to_string(),
+                bundle_id: None,
+            }),
+            56002 => Some(RunningProcessInfo {
+                pid: 7002,
+                name: "Safari".to_string(),
+                executable_path: "/Applications/Safari.app/Contents/MacOS/Safari".to_string(),
+                bundle_id: Some("com.apple.Safari".to_string()),
+            }),
+            _ => None,
+        }
+    });
+
+    let telemetry = DivertTelemetry::new();
+    let netstack = SmoltcpNetstack::new(
+        NetstackConfig::default(),
+        router,
+        resolver,
+        Arc::clone(&telemetry),
+    );
+    let control = netstack.control();
+
+    let (to_stack_tx, to_stack_rx) = mpsc::channel::<Vec<u8>>(128);
+    let (from_stack_tx, mut from_stack_rx) = mpsc::channel::<Vec<u8>>(128);
+    let stack_task = tokio::spawn(netstack.run_loop(to_stack_rx, from_stack_tx));
+
+    let mut client_dev = VirtualIpDevice::new(1500);
+    let mut client_cfg = IfaceConfig::new(HardwareAddress::Ip);
+    client_cfg.random_seed = 0x55AA_1122;
+    let epoch = StdInstant::now();
+    let mut client_iface = Interface::new(client_cfg, &mut client_dev, SmolInstant::from_millis(0));
+    client_iface.update_ip_addrs(|a| {
+        let _ = a.push(IpCidr::new(IpAddress::v4(198, 18, 0, 20), 15));
+    });
+    let _ = client_iface
+        .routes_mut()
+        .add_default_ipv4_route(Ipv4Address::new(198, 18, 0, 1));
+
+    let mut client_sockets = SocketSet::new(vec![]);
+
+    // A) Blocked TCP SYN (port 56001) must immediately receive synthesized RST+ACK (< 200ms)
+    let blocked_handle = client_sockets.add(tcp::Socket::new(
+        tcp::SocketBuffer::new(vec![0u8; 16384]),
+        tcp::SocketBuffer::new(vec![0u8; 16384]),
+    ));
+    client_sockets
+        .get_mut::<tcp::Socket>(blocked_handle)
+        .connect(
+            client_iface.context(),
+            IpEndpoint::new(IpAddress::v4(127, 0, 0, 1), hold_port),
+            56001,
+        )
+        .unwrap();
+
+    let rst_deadline = StdInstant::now() + Duration::from_millis(250);
+    let mut blocked_closed = false;
+    while StdInstant::now() < rst_deadline {
+        let now = SmolInstant::from_millis(epoch.elapsed().as_millis() as i64);
+        client_iface.poll(now, &mut client_dev, &mut client_sockets);
+        while let Some(pkt) = client_dev.tx_queue.pop_front() {
+            to_stack_tx.send(pkt).await.unwrap();
+        }
+        while let Ok(pkt) = from_stack_rx.try_recv() {
+            client_dev.rx_queue.push_back(pkt);
+        }
+        let now2 = SmolInstant::from_millis(epoch.elapsed().as_millis() as i64);
+        client_iface.poll(now2, &mut client_dev, &mut client_sockets);
+        if client_sockets.get::<tcp::Socket>(blocked_handle).state() == tcp::State::Closed {
+            blocked_closed = true;
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(2)).await;
+    }
+    assert!(
+        blocked_closed,
+        "FlowAction::Block SYN must immediately receive synthesized TCP RST+ACK"
+    );
+
+    // B) Allowed TCP flow (port 56002) upgrades `target_host` via HTTP Host / SNI and aborts via `close_connection`
+    let sni_handle = client_sockets.add(tcp::Socket::new(
+        tcp::SocketBuffer::new(vec![0u8; 16384]),
+        tcp::SocketBuffer::new(vec![0u8; 16384]),
+    ));
+    client_sockets
+        .get_mut::<tcp::Socket>(sni_handle)
+        .connect(
+            client_iface.context(),
+            IpEndpoint::new(IpAddress::v4(127, 0, 0, 1), hold_port),
+            56002,
+        )
+        .unwrap();
+
+    let http_probe = b"GET / HTTP/1.1\r\nHost: sni.cloudflare.com\r\n\r\n";
+    let mut sent_probe = false;
+    let mut upgraded_conn_id: Option<String> = None;
+    let sni_deadline = StdInstant::now() + Duration::from_secs(2);
+    while StdInstant::now() < sni_deadline {
+        let now = SmolInstant::from_millis(epoch.elapsed().as_millis() as i64);
+        client_iface.poll(now, &mut client_dev, &mut client_sockets);
+        while let Some(pkt) = client_dev.tx_queue.pop_front() {
+            to_stack_tx.send(pkt).await.unwrap();
+        }
+        while let Ok(pkt) = from_stack_rx.try_recv() {
+            client_dev.rx_queue.push_back(pkt);
+        }
+        let now2 = SmolInstant::from_millis(epoch.elapsed().as_millis() as i64);
+        client_iface.poll(now2, &mut client_dev, &mut client_sockets);
+
+        let sock = client_sockets.get_mut::<tcp::Socket>(sni_handle);
+        if sock.can_send() && !sent_probe {
+            let _ = sock.send_slice(http_probe);
+            sent_probe = true;
+        }
+        if let Some(conn) = telemetry
+            .snapshot_connections()
+            .into_iter()
+            .find(|c| c.target_host == "sni.cloudflare.com")
+        {
+            upgraded_conn_id = Some(conn.id);
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(3)).await;
+    }
+
+    let conn_id = upgraded_conn_id.expect("telemetry target_host should upgrade to sni.cloudflare.com");
+    assert!(
+        control.close_connection(&conn_id).await,
+        "NetstackControl::close_connection should find and abort active TCP session"
+    );
+    assert!(
+        !telemetry
+            .snapshot_connections()
+            .iter()
+            .any(|c| c.id == conn_id),
+        "closed connection must be removed from active telemetry snapshot"
+    );
+
+    stack_task.abort();
+    socks_task.abort();
+    hold_task.abort();
+}
+
+#[tokio::test]
+async fn test_smoltcp_full_cone_udp_multiplexing_and_malformed_socks5_resilience() {
+    use std::sync::atomic::{AtomicUsize, Ordering};
+
+    // Start TWO distinct destination UDP echo servers
+    let echo_a = UdpSocket::bind("127.0.0.1:0").await.unwrap();
+    let port_a = echo_a.local_addr().unwrap().port();
+    let task_a = tokio::spawn(async move {
+        let mut buf = [0u8; 1024];
+        while let Ok((n, peer)) = echo_a.recv_from(&mut buf).await {
+            let mut out = b"A:".to_vec();
+            out.extend_from_slice(&buf[..n]);
+            let _ = echo_a.send_to(&out, peer).await;
+        }
+    });
+
+    let echo_b = UdpSocket::bind("127.0.0.1:0").await.unwrap();
+    let port_b = echo_b.local_addr().unwrap().port();
+    let task_b = tokio::spawn(async move {
+        let mut buf = [0u8; 1024];
+        while let Ok((n, peer)) = echo_b.recv_from(&mut buf).await {
+            let mut out = b"B:".to_vec();
+            out.extend_from_slice(&buf[..n]);
+            let _ = echo_b.send_to(&out, peer).await;
+        }
+    });
+
+    // Custom SOCKS5 UDP ASSOCIATE server that counts associations and injects malformed frames
+    let associate_count = Arc::new(AtomicUsize::new(0));
+    let associate_count_srv = Arc::clone(&associate_count);
+    let socks_listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let socks_port = socks_listener.local_addr().unwrap().port();
+    let socks_task = tokio::spawn(async move {
+        while let Ok((mut stream, _)) = socks_listener.accept().await {
+            let counter = Arc::clone(&associate_count_srv);
+            tokio::spawn(async move {
+                let mut head = [0u8; 2];
+                if stream.read_exact(&mut head).await.is_err() {
+                    return;
+                }
+                let mut methods = vec![0u8; head[1] as usize];
+                if stream.read_exact(&mut methods).await.is_err() {
+                    return;
+                }
+                let _ = stream.write_all(&[0x05, 0x00]).await; // no-auth
+                let mut req = [0u8; 10];
+                if stream.read_exact(&mut req).await.is_err() || req[1] != 0x03 {
+                    return;
+                }
+                counter.fetch_add(1, Ordering::SeqCst);
+
+                let relay_sock = UdpSocket::bind("127.0.0.1:0").await.unwrap();
+                let relay_port = relay_sock.local_addr().unwrap().port();
+                let mut reply = [0x05, 0x00, 0x00, 0x01, 127, 0, 0, 1, 0, 0];
+                reply[8..10].copy_from_slice(&relay_port.to_be_bytes());
+                let _ = stream.write_all(&reply).await;
+
+                let relay_task = tokio::spawn(async move {
+                    let upstream_udp = UdpSocket::bind("127.0.0.1:0").await.unwrap();
+                    let mut cbuf = [0u8; 4096];
+                    let mut ubuf = [0u8; 4096];
+                    let mut client_peer: Option<SocketAddr> = None;
+                    loop {
+                        tokio::select! {
+                            Ok((n, peer)) = relay_sock.recv_from(&mut cbuf) => {
+                                client_peer = Some(peer);
+                                // Inject a malformed SOCKS5 UDP frame (`FRAG=1`, invalid `ATYP=0xFE`) BEFORE forwarding!
+                                let _ = relay_sock.send_to(&[0x00, 0x00, 0x01, 0xFE], peer).await;
+                                if let Ok((dst, payload)) = parse_socks5_udp_datagram(&cbuf[..n]) {
+                                    let _ = upstream_udp.send_to(&payload, dst).await;
+                                }
+                            }
+                            Ok((n, src)) = upstream_udp.recv_from(&mut ubuf) => {
+                                if let Some(cpeer) = client_peer {
+                                    let mut frame = vec![0, 0, 0, 0x01];
+                                    if let IpAddr::V4(v4) = src.ip() {
+                                        frame.extend_from_slice(&v4.octets());
+                                    }
+                                    frame.extend_from_slice(&src.port().to_be_bytes());
+                                    frame.extend_from_slice(&ubuf[..n]);
+                                    let _ = relay_sock.send_to(&frame, cpeer).await;
+                                }
+                            }
+                        }
+                    }
+                });
+                let mut drain = [0u8; 8];
+                let _ = stream.read(&mut drain).await;
+                relay_task.abort();
+            });
+        }
+    });
+
+    let node_id = Uuid::now_v7();
+    let router = Arc::new(ProcessFlowRouter::new());
+    router.update_plan(&InterceptionPlan {
+        mode: EngineMode::UtunSplit,
+        app_rules: vec![AppRule::new(
+            "QuicClient",
+            AppMatcher::ProcessName("quic-app".to_string()),
+            OutboundTarget::Node(node_id),
+        )],
+        app_whitelist_only: true,
+        target_ports: vec![TargetPortEntry {
+            target: OutboundTarget::Node(node_id),
+            listen_addr: "127.0.0.1".to_string(),
+            listen_port: socks_port,
+            socks_user: String::new(),
+            socks_pass: String::new(),
+            outbound_label: "FullCone-Node".to_string(),
+        }],
+        ..Default::default()
+    });
+
+    let resolver: ProcessResolverFn = Arc::new(|local_port, is_tcp| {
+        (!is_tcp && local_port == 45000).then(|| RunningProcessInfo {
+            pid: 8800,
+            name: "quic-app".to_string(),
+            executable_path: "/usr/local/bin/quic-app".to_string(),
+            bundle_id: None,
+        })
+    });
+
+    let telemetry = DivertTelemetry::new();
+    let netstack = SmoltcpNetstack::new(
+        NetstackConfig::default(),
+        router,
+        resolver,
+        Arc::clone(&telemetry),
+    );
+    let control = netstack.control();
+
+    let (to_stack_tx, to_stack_rx) = mpsc::channel::<Vec<u8>>(64);
+    let (from_stack_tx, mut from_stack_rx) = mpsc::channel::<Vec<u8>>(64);
+    let stack_task = tokio::spawn(netstack.run_loop(to_stack_rx, from_stack_tx));
+
+    let src_ip = IpAddr::V4(Ipv4Addr::new(198, 18, 0, 33));
+    let dst_ip = IpAddr::V4(Ipv4Addr::new(127, 0, 0, 1));
+
+    // Send datagrams from the SAME `(src_ip, 45000)` to TWO different destination ports (`port_a` and `port_b`)
+    let pkt1 = build_udp_ip_packet(src_ip, 45000, dst_ip, port_a, b"ping-1").unwrap();
+    to_stack_tx.send(pkt1).await.unwrap();
+    let rep1 = tokio::time::timeout(Duration::from_secs(2), from_stack_rx.recv())
+        .await
+        .expect("reply 1 timeout")
+        .unwrap();
+    let (t1, p1) = parse_udp_datagram(&rep1).unwrap();
+    assert_eq!(t1.src_port, port_a);
+    assert_eq!(t1.dst_port, 45000);
+    assert_eq!(p1, b"A:ping-1");
+
+    let pkt2 = build_udp_ip_packet(src_ip, 45000, dst_ip, port_b, b"ping-2").unwrap();
+    to_stack_tx.send(pkt2).await.unwrap();
+    let rep2 = tokio::time::timeout(Duration::from_secs(2), from_stack_rx.recv())
+        .await
+        .expect("reply 2 timeout")
+        .unwrap();
+    let (t2, p2) = parse_udp_datagram(&rep2).unwrap();
+    assert_eq!(t2.src_port, port_b);
+    assert_eq!(t2.dst_port, 45000);
+    assert_eq!(p2, b"B:ping-2");
+
+    // Full-Cone NAT MUST have opened only ONE SOCKS5 UDP ASSOCIATE session for both destinations!
+    assert_eq!(
+        associate_count.load(Ordering::SeqCst),
+        1,
+        "Full-Cone UDP endpoint must multiplex multiple remote destinations over 1 SOCKS5 association"
+    );
+
+    // `close_all_connections` tears down active UDP NAT endpoints
+    let closed_count = control.close_all_connections().await;
+    assert!(closed_count >= 1);
+
+    stack_task.abort();
+    socks_task.abort();
+    task_a.abort();
+    task_b.abort();
+}

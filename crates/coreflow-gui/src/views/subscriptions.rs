@@ -3,7 +3,7 @@ use std::ops::Range;
 use std::rc::Rc;
 
 use chrono::{Local, TimeZone};
-use coreflow_ir::{GroupId, NodeId, OutboundTarget, ProxyGroup, ProxyGroupKind};
+use coreflow_ir::{GroupId, NodeId, OutboundTarget, ProxyGroupKind};
 use gpui_kit::base::Scrollbar;
 use gpui_kit::component::button::{Button, ButtonVariants as _};
 use gpui_kit::component::input::Input;
@@ -15,7 +15,7 @@ use gpui_kit::prelude::FluentBuilder as _;
 use gpui_kit::*;
 
 use crate::app::CoreFlowApp;
-use crate::i18n::tr;
+use crate::i18n::{UiLang, import_mode_label, proxy_group_kind_label, tr};
 use crate::kubai::{KubaiHoverExt as _, KubaiIconName};
 use crate::store::format_bytes;
 use crate::views::{
@@ -25,7 +25,7 @@ use crate::views::{
 
 const GROUP_PICKER_COLS: usize = 3;
 const GROUP_PICKER_ROW_HEIGHT: f32 = 34.0;
-const SAVED_GROUP_ROW_HEIGHT: f32 = 60.0;
+const SAVED_GROUP_ROW_HEIGHT: f32 = 64.0;
 
 pub fn render_subscriptions_subview(
     app: &CoreFlowApp,
@@ -35,6 +35,11 @@ pub fn render_subscriptions_subview(
     let store = &app.store;
     let lang = store.ui_lang;
     let app_entity = cx.entity().clone();
+
+    let active_substore_sid = store
+        .selected_substore_sub_id
+        .filter(|sid| store.bundle.subscriptions.iter().any(|s| s.id == *sid))
+        .or_else(|| store.bundle.subscriptions.first().map(|s| s.id));
 
     let create_bar = h_flex()
         .w_full()
@@ -94,6 +99,7 @@ pub fn render_subscriptions_subview(
             |(idx, sub)| {
                 let sid = sub.id;
                 let sub_url = sub.url.clone();
+                let is_substore_target = active_substore_sid == Some(sid);
                 let used = sub.upload_bytes.saturating_add(sub.download_bytes);
                 let ratio = sub
                     .total_bytes
@@ -104,30 +110,61 @@ pub fn render_subscriptions_subview(
                     Some(ts) if ts > 0 => Local
                         .timestamp_opt(ts, 0)
                         .single()
-                        .map(|dt| format!("到期 {}", dt.format("%Y-%m-%d")))
-                        .unwrap_or_else(|| "不限时".to_string()),
+                        .map(|dt| match lang {
+                            UiLang::ZhCn => format!("到期 {}", dt.format("%Y-%m-%d")),
+                            UiLang::EnUs => format!("Exp {}", dt.format("%Y-%m-%d")),
+                        })
+                        .unwrap_or_else(|| tr(lang, "不限时", "No Expiry").to_string()),
                     _ => tr(lang, "不限时", "No Expiry").to_string(),
                 };
 
                 let quota_text = match sub.total_bytes.filter(|&t| t > 0) {
-                    Some(tot) => format!(
-                        "已用 {} / 总计 {} · {}",
-                        format_bytes(used),
-                        format_bytes(tot),
-                        expire_str
-                    ),
-                    None => format!("已用 {} · {}", format_bytes(used), expire_str),
+                    Some(tot) => match lang {
+                        UiLang::ZhCn => format!(
+                            "已用 {} / 总计 {} · {}",
+                            format_bytes(used),
+                            format_bytes(tot),
+                            expire_str
+                        ),
+                        UiLang::EnUs => format!(
+                            "Used {} / {} · {}",
+                            format_bytes(used),
+                            format_bytes(tot),
+                            expire_str
+                        ),
+                    },
+                    None => match lang {
+                        UiLang::ZhCn => format!("已用 {} · {}", format_bytes(used), expire_str),
+                        UiLang::EnUs => format!("Used {} · {}", format_bytes(used), expire_str),
+                    },
                 };
 
                 let updated_label = sub
                     .updated_at
-                    .map(|dt| {
-                        format!(
-                            "更新于 {}",
-                            dt.with_timezone(&Local).format("%m-%d %H:%M")
-                        )
+                    .map(|dt| match lang {
+                        UiLang::ZhCn => {
+                            format!("更新于 {}", dt.with_timezone(&Local).format("%m-%d %H:%M"))
+                        }
+                        UiLang::EnUs => {
+                            format!("Updated {}", dt.with_timezone(&Local).format("%m-%d %H:%M"))
+                        }
                     })
                     .unwrap_or_else(|| tr(lang, "等待拉取", "Pending").to_string());
+
+                let interval_label = if sub.update_interval_mins == 0 {
+                    tr(lang, "手动更新", "Manual").to_string()
+                } else {
+                    match lang {
+                        UiLang::ZhCn => format!("每 {}h", sub.update_interval_mins / 60),
+                        UiLang::EnUs => format!("Every {}h", sub.update_interval_mins / 60),
+                    }
+                };
+                let ua_short = sub
+                    .user_agent
+                    .split(['/', ' '])
+                    .next()
+                    .unwrap_or("UA")
+                    .to_string();
 
                 let bar_color = match ratio {
                     Some(r) if r > 0.9 => theme.danger,
@@ -136,6 +173,16 @@ pub fn render_subscriptions_subview(
                 };
 
                 let ent_del = app_entity.clone();
+                let del_all_lbl = tr(
+                    lang,
+                    "删除订阅并清理所属节点",
+                    "Delete Subscription & Nodes",
+                );
+                let del_keep_lbl = tr(
+                    lang,
+                    "仅删除订阅记录（保留节点）",
+                    "Delete Record Only (Keep Nodes)",
+                );
                 let delete_menu = Button::new(SharedString::from(format!("sub-del-menu-{sid}")))
                     .xsmall()
                     .ghost()
@@ -148,27 +195,45 @@ pub fn render_subscriptions_subview(
                     .dropdown_menu(move |menu, _, _| {
                         let e1 = ent_del.clone();
                         let e2 = ent_del.clone();
-                        menu.item(
-                            PopupMenuItem::new("删除订阅并清理所属节点").on_click(
-                                move |_, _, cx| {
-                                    e1.update(cx, |this, cx| {
-                                        this.store.delete_subscription(sid, true);
-                                        cx.notify();
-                                    });
-                                },
-                            ),
-                        )
-                        .item(
-                            PopupMenuItem::new("仅删除订阅记录（保留节点）").on_click(
-                                move |_, _, cx| {
-                                    e2.update(cx, |this, cx| {
-                                        this.store.delete_subscription(sid, false);
-                                        cx.notify();
-                                    });
-                                },
-                            ),
-                        )
+                        menu.item(PopupMenuItem::new(del_all_lbl).on_click(move |_, _, cx| {
+                            e1.update(cx, |this, cx| {
+                                this.store.delete_subscription(sid, true);
+                                cx.notify();
+                            });
+                        }))
+                        .item(PopupMenuItem::new(del_keep_lbl).on_click(move |_, _, cx| {
+                            e2.update(cx, |this, cx| {
+                                this.store.delete_subscription(sid, false);
+                                cx.notify();
+                            });
+                        }))
                     });
+
+                let substore_btn = Button::new(SharedString::from(format!("sub-pipe-{sid}")))
+                    .xsmall()
+                    .label(if is_substore_target {
+                        tr(lang, "✓ 清洗目标", "✓ Pipeline")
+                    } else {
+                        tr(lang, "清洗配置", "Pipeline")
+                    })
+                    .on_click(cx.listener(move |this, _, window, cx| {
+                        if let Some(pipe) = this.store.select_substore_subscription(sid) {
+                            this.substore_include_input
+                                .update(cx, |s, cx| s.set_value(pipe.include_regex, window, cx));
+                            this.substore_exclude_input
+                                .update(cx, |s, cx| s.set_value(pipe.exclude_regex, window, cx));
+                            this.substore_rename_from_input
+                                .update(cx, |s, cx| s.set_value(pipe.rename_pattern, window, cx));
+                            this.substore_rename_to_input.update(cx, |s, cx| {
+                                s.set_value(pipe.rename_replacement, window, cx)
+                            });
+                            this.substore_prefix_input
+                                .update(cx, |s, cx| s.set_value(pipe.name_prefix, window, cx));
+                            this.substore_suffix_input
+                                .update(cx, |s, cx| s.set_value(pipe.name_suffix, window, cx));
+                        }
+                        cx.notify();
+                    }));
 
                 list_row(idx, cx)
                     .child(
@@ -200,18 +265,41 @@ pub fn render_subscriptions_subview(
                                                     .child(sub.name.clone()),
                                             )
                                             .child(mono_tag(
-                                                format!("{} 节点", sub.node_ids.len()),
+                                                match lang {
+                                                    UiLang::ZhCn => {
+                                                        format!("{} 节点", sub.node_ids.len())
+                                                    }
+                                                    UiLang::EnUs => {
+                                                        format!("{} nodes", sub.node_ids.len())
+                                                    }
+                                                },
                                                 cx,
                                             ))
                                             .when(!sub.group_ids.is_empty(), |el| {
                                                 el.child(mono_tag(
-                                                    format!("{} 策略组", sub.group_ids.len()),
+                                                    match lang {
+                                                        UiLang::ZhCn => format!(
+                                                            "{} 策略组",
+                                                            sub.group_ids.len()
+                                                        ),
+                                                        UiLang::EnUs => format!(
+                                                            "{} groups",
+                                                            sub.group_ids.len()
+                                                        ),
+                                                    },
                                                     cx,
                                                 ))
                                             })
                                             .when(!sub.rule_ids.is_empty(), |el| {
                                                 el.child(mono_tag(
-                                                    format!("{} 规则", sub.rule_ids.len()),
+                                                    match lang {
+                                                        UiLang::ZhCn => {
+                                                            format!("{} 规则", sub.rule_ids.len())
+                                                        }
+                                                        UiLang::EnUs => {
+                                                            format!("{} rules", sub.rule_ids.len())
+                                                        }
+                                                    },
                                                     cx,
                                                 ))
                                             })
@@ -262,10 +350,43 @@ pub fn render_subscriptions_subview(
                             .items_center()
                             .gap_1p5()
                             .child(
+                                Switch::new(SharedString::from(format!("sub-enabled-{sid}")))
+                                    .checked(sub.enabled)
+                                    .on_click(cx.listener(move |this, _, _, cx| {
+                                        this.store.toggle_subscription_enabled(sid);
+                                        cx.notify();
+                                    })),
+                            )
+                            .child(if is_substore_target {
+                                substore_btn.primary()
+                            } else {
+                                substore_btn.outline()
+                            })
+                            .child(
+                                Button::new(SharedString::from(format!("sub-interval-{sid}")))
+                                    .xsmall()
+                                    .outline()
+                                    .label(interval_label)
+                                    .on_click(cx.listener(move |this, _, _, cx| {
+                                        this.store.cycle_subscription_interval(sid);
+                                        cx.notify();
+                                    })),
+                            )
+                            .child(
+                                Button::new(SharedString::from(format!("sub-ua-{sid}")))
+                                    .xsmall()
+                                    .outline()
+                                    .label(format!("UA:{ua_short}"))
+                                    .on_click(cx.listener(move |this, _, _, cx| {
+                                        this.store.cycle_subscription_user_agent(sid);
+                                        cx.notify();
+                                    })),
+                            )
+                            .child(
                                 Button::new(SharedString::from(format!("sub-mode-{sid}")))
                                     .xsmall()
                                     .outline()
-                                    .label(sub.import_mode.display_name())
+                                    .label(import_mode_label(lang, sub.import_mode))
                                     .on_click(cx.listener(move |this, _, _, cx| {
                                         this.store.toggle_subscription_import_mode(sid);
                                         cx.notify();
@@ -301,7 +422,14 @@ pub fn render_subscriptions_subview(
                                         cx.write_to_clipboard(ClipboardItem::new_string(
                                             sub_url.clone(),
                                         ));
-                                        this.store.set_notice("已复制订阅地址", false);
+                                        this.store.set_notice(
+                                            tr(
+                                                this.store.ui_lang,
+                                                "已复制订阅地址",
+                                                "Copied subscription URL",
+                                            ),
+                                            false,
+                                        );
                                         cx.notify();
                                     }))
                                     .with_kubai_hover(),
@@ -311,6 +439,11 @@ pub fn render_subscriptions_subview(
             },
         ));
     }
+
+    let target_sub_name = active_substore_sid
+        .and_then(|sid| store.bundle.subscriptions.iter().find(|s| s.id == sid))
+        .map(|s| s.name.clone())
+        .unwrap_or_else(|| tr(lang, "未选择远程订阅", "No Subscription Selected").to_string());
 
     let substore_panel = list_container(cx)
         .child(
@@ -324,13 +457,94 @@ pub fn render_subscriptions_subview(
                                 .text_sm()
                                 .font_medium()
                                 .text_color(theme.foreground)
-                                .child("正则节点筛选（保留 / 剔除）"),
+                                .child(tr(lang, "作用目标订阅", "Target Subscription")),
                         )
                         .child(
                             div()
                                 .text_xs()
                                 .text_color(theme.muted_foreground)
-                                .child("自动过滤套餐到期提示、高倍率与冷门地区节点"),
+                                .child(tr(
+                                    lang,
+                                    "仅清洗所选订阅所属节点，绝不改动手动自建节点或其他订阅",
+                                    "Applies strictly to the selected subscription's nodes; standalone nodes stay untouched",
+                                )),
+                        ),
+                )
+                .child(
+                    h_flex()
+                        .flex_1()
+                        .min_w(px(260.))
+                        .flex_wrap()
+                        .items_center()
+                        .gap_1p5()
+                        .when(store.bundle.subscriptions.is_empty(), |el| {
+                            el.child(status_pill(target_sub_name.clone(), theme.muted_foreground))
+                        })
+                        .children(store.bundle.subscriptions.iter().map(|sub| {
+                            let sid = sub.id;
+                            let picked = active_substore_sid == Some(sid);
+                            let btn = Button::new(SharedString::from(format!(
+                                "substore-target-chip-{sid}"
+                            )))
+                            .xsmall()
+                            .label(if picked {
+                                format!("✓ {}", sub.name)
+                            } else {
+                                sub.name.clone()
+                            })
+                            .on_click(cx.listener(move |this, _, window, cx| {
+                                if let Some(pipe) = this.store.select_substore_subscription(sid) {
+                                    this.substore_include_input.update(cx, |s, cx| {
+                                        s.set_value(pipe.include_regex, window, cx)
+                                    });
+                                    this.substore_exclude_input.update(cx, |s, cx| {
+                                        s.set_value(pipe.exclude_regex, window, cx)
+                                    });
+                                    this.substore_rename_from_input.update(cx, |s, cx| {
+                                        s.set_value(pipe.rename_pattern, window, cx)
+                                    });
+                                    this.substore_rename_to_input.update(cx, |s, cx| {
+                                        s.set_value(pipe.rename_replacement, window, cx)
+                                    });
+                                    this.substore_prefix_input.update(cx, |s, cx| {
+                                        s.set_value(pipe.name_prefix, window, cx)
+                                    });
+                                    this.substore_suffix_input.update(cx, |s, cx| {
+                                        s.set_value(pipe.name_suffix, window, cx)
+                                    });
+                                }
+                                cx.notify();
+                            }));
+                            if picked { btn.primary() } else { btn.outline() }
+                        })),
+                ),
+        )
+        .child(
+            list_row(1, cx)
+                .child(
+                    v_flex()
+                        .w(px(230.))
+                        .gap(px(2.))
+                        .child(
+                            div()
+                                .text_sm()
+                                .font_medium()
+                                .text_color(theme.foreground)
+                                .child(tr(
+                                    lang,
+                                    "正则节点筛选（保留 / 剔除）",
+                                    "Regex Filter (Include / Exclude)",
+                                )),
+                        )
+                        .child(
+                            div()
+                                .text_xs()
+                                .text_color(theme.muted_foreground)
+                                .child(tr(
+                                    lang,
+                                    "自动过滤套餐到期提示、高倍率与冷门地区节点",
+                                    "Strip quota notices, high-multiplier hops, and unwanted regions",
+                                )),
                         ),
                 )
                 .child(
@@ -354,7 +568,7 @@ pub fn render_subscriptions_subview(
                 ),
         )
         .child(
-            list_row(1, cx)
+            list_row(2, cx)
                 .child(
                     v_flex()
                         .w(px(230.))
@@ -364,13 +578,17 @@ pub fn render_subscriptions_subview(
                                 .text_sm()
                                 .font_medium()
                                 .text_color(theme.foreground)
-                                .child("正则批量重命名"),
+                                .child(tr(lang, "正则批量重命名", "Regex Batch Rename")),
                         )
                         .child(
                             div()
                                 .text_xs()
                                 .text_color(theme.muted_foreground)
-                                .child("清理机场广告前后缀，支持捕获组替换（如 $1）"),
+                                .child(tr(
+                                    lang,
+                                    "清理机场广告标签，支持正则捕获组替换（如 $1）",
+                                    "Clean provider tags using regex capture groups (e.g. $1)",
+                                )),
                         ),
                 )
                 .child(
@@ -394,7 +612,55 @@ pub fn render_subscriptions_subview(
                 ),
         )
         .child(
-            list_row(2, cx)
+            list_row(3, cx)
+                .child(
+                    v_flex()
+                        .w(px(230.))
+                        .gap(px(2.))
+                        .child(
+                            div()
+                                .text_sm()
+                                .font_medium()
+                                .text_color(theme.foreground)
+                                .child(tr(
+                                    lang,
+                                    "统一前缀与后缀注入",
+                                    "Name Prefix & Suffix",
+                                )),
+                        )
+                        .child(
+                            div()
+                                .text_xs()
+                                .text_color(theme.muted_foreground)
+                                .child(tr(
+                                    lang,
+                                    "在多机场并存时快速区分线路来源与专线标识",
+                                    "Tag nodes with provider prefixes or line suffixes",
+                                )),
+                        ),
+                )
+                .child(
+                    h_flex()
+                        .flex_1()
+                        .min_w(px(260.))
+                        .flex_wrap()
+                        .gap_2()
+                        .child(
+                            div()
+                                .flex_1()
+                                .min_w(px(180.))
+                                .child(Input::new(&app.substore_prefix_input)),
+                        )
+                        .child(
+                            div()
+                                .flex_1()
+                                .min_w(px(180.))
+                                .child(Input::new(&app.substore_suffix_input)),
+                        ),
+                ),
+        )
+        .child(
+            list_row(4, cx)
                 .child(
                     h_flex()
                         .flex_1()
@@ -405,7 +671,11 @@ pub fn render_subscriptions_subview(
                         .child(
                             Switch::new("substore-auto-flag")
                                 .checked(store.substore_auto_flag)
-                                .label("自动识别 26 国/地区并注入旗帜 Emoji")
+                                .label(tr(
+                                    lang,
+                                    "自动识别 26 国/地区并注入旗帜 Emoji",
+                                    "Auto-inject 26 Region Flag Emojis",
+                                ))
                                 .on_click(cx.listener(|this, _, _, cx| {
                                     this.store.substore_auto_flag = !this.store.substore_auto_flag;
                                     cx.notify();
@@ -414,7 +684,11 @@ pub fn render_subscriptions_subview(
                         .child(
                             Switch::new("substore-dedup")
                                 .checked(store.substore_dedup)
-                                .label("按服务器地址与协议自动去重")
+                                .label(tr(
+                                    lang,
+                                    "按服务器地址与协议自动去重",
+                                    "Deduplicate by Endpoint & Protocol",
+                                ))
                                 .on_click(cx.listener(|this, _, _, cx| {
                                     this.store.substore_dedup = !this.store.substore_dedup;
                                     cx.notify();
@@ -430,13 +704,16 @@ pub fn render_subscriptions_subview(
                             KubaiIconName::Sparkles,
                             cx,
                         ))
-                        .child(tr(lang, "应用并清洗节点池", "Apply Sub-Store"))
+                        .child(tr(lang, "应用并清洗当前订阅", "Apply to Subscription"))
                         .on_click(cx.listener(|this, _, _, cx| {
                             let inc = this.substore_include_input.read(cx).value().to_string();
                             let exc = this.substore_exclude_input.read(cx).value().to_string();
                             let rf = this.substore_rename_from_input.read(cx).value().to_string();
                             let rt = this.substore_rename_to_input.read(cx).value().to_string();
-                            this.store.apply_substore_to_pool(&inc, &exc, &rf, &rt);
+                            let pfx = this.substore_prefix_input.read(cx).value().to_string();
+                            let sfx = this.substore_suffix_input.read(cx).value().to_string();
+                            this.store
+                                .apply_substore_to_pool(&inc, &exc, &rf, &rt, &pfx, &sfx);
                             cx.notify();
                         }))
                         .with_kubai_hover(),
@@ -458,10 +735,10 @@ pub fn render_subscriptions_subview(
                     KubaiIconName::Filter,
                     tr(
                         lang,
-                        "Sub-Store 节点清洗与重命名流水线（订阅拉取时自动生效）",
-                        "Sub-Store Node Transform Pipeline",
+                        "Sub-Store 节点清洗与重命名流水线（按订阅独立保存）",
+                        "Sub-Store Node Transform Pipeline (Per-Subscription)",
                     ),
-                    None,
+                    Some(SharedString::from(target_sub_name)),
                     None,
                     cx,
                 ))
@@ -476,18 +753,31 @@ pub fn render_groups_subview(
     let theme = cx.theme().clone();
     let store = &app.store;
     let lang = store.ui_lang;
+    let editing_gid = store.editing_group_id;
 
-    let kind_choices: [(ProxyGroupKind, &'static str); 5] = [
-        (ProxyGroupKind::UrlTest, "自动测速 URL-Test"),
-        (ProxyGroupKind::Smart, "智能优选 Smart"),
-        (ProxyGroupKind::Fallback, "故障转移 Fallback"),
-        (ProxyGroupKind::LoadBalance, "负载均衡"),
-        (ProxyGroupKind::Select, "手动选择"),
+    let kind_choices: [ProxyGroupKind; 5] = [
+        ProxyGroupKind::UrlTest,
+        ProxyGroupKind::Smart,
+        ProxyGroupKind::Fallback,
+        ProxyGroupKind::LoadBalance,
+        ProxyGroupKind::Select,
     ];
     let selected_kind_idx = kind_choices
         .iter()
-        .position(|(k, _)| *k == store.selected_group_kind)
+        .position(|k| *k == store.selected_group_kind)
         .unwrap_or(0);
+
+    let needs_health_check = store.selected_group_kind != ProxyGroupKind::Select;
+    let needs_tolerance = matches!(
+        store.selected_group_kind,
+        ProxyGroupKind::UrlTest | ProxyGroupKind::Smart
+    );
+    let is_load_balance = store.selected_group_kind == ProxyGroupKind::LoadBalance;
+    let cur_lb_strategy = store
+        .selected_group_lb_strategy
+        .as_deref()
+        .unwrap_or("consistent-hashing");
+    let lb_is_rr = cur_lb_strategy == "round-robin";
 
     let composer = list_container(cx)
         .child(
@@ -515,16 +805,14 @@ pub fn render_groups_subview(
                                 .xsmall()
                                 .selected_index(selected_kind_idx)
                                 .on_click(cx.listener(move |this, idx: &usize, _, cx| {
-                                    if let Some((kind, _)) = kind_choices.get(*idx) {
-                                        this.store.selected_group_kind = *kind;
+                                    if let Some(&kind) = kind_choices.get(*idx) {
+                                        this.store.selected_group_kind = kind;
                                         cx.notify();
                                     }
                                 }))
-                                .children(
-                                    kind_choices
-                                        .into_iter()
-                                        .map(|(_, label)| Tab::new().label(label)),
-                                ),
+                                .children(kind_choices.into_iter().map(|kind| {
+                                    Tab::new().label(proxy_group_kind_label(lang, kind))
+                                })),
                         ),
                 )
                 .child(
@@ -548,7 +836,13 @@ pub fn render_groups_subview(
                                             .read(cx)
                                             .value()
                                             .to_string();
-                                        this.store.select_filtered_group_members(&filter_re);
+                                        let exclude_re = this
+                                            .group_exclude_regex_input
+                                            .read(cx)
+                                            .value()
+                                            .to_string();
+                                        this.store
+                                            .select_filtered_group_members(&filter_re, &exclude_re);
                                         cx.notify();
                                     }))
                                     .with_kubai_hover(),
@@ -577,16 +871,53 @@ pub fn render_groups_subview(
                                 )
                             },
                         )
+                        .when(editing_gid.is_some(), |el| {
+                            el.child(
+                                Button::new("group-cancel-edit-btn")
+                                    .small()
+                                    .outline()
+                                    .label(tr(lang, "取消编辑", "Cancel"))
+                                    .on_click(cx.listener(|this, _, window, cx| {
+                                        this.store.cancel_edit_proxy_group();
+                                        this.group_name_input
+                                            .update(cx, |s, cx| s.set_value("", window, cx));
+                                        this.group_filter_regex_input
+                                            .update(cx, |s, cx| s.set_value("", window, cx));
+                                        this.group_exclude_regex_input
+                                            .update(cx, |s, cx| s.set_value("", window, cx));
+                                        this.group_test_url_input.update(cx, |s, cx| {
+                                            s.set_value(
+                                                "https://www.gstatic.com/generate_204",
+                                                window,
+                                                cx,
+                                            )
+                                        });
+                                        this.group_interval_input
+                                            .update(cx, |s, cx| s.set_value("300", window, cx));
+                                        this.group_tolerance_input
+                                            .update(cx, |s, cx| s.set_value("50", window, cx));
+                                        cx.notify();
+                                    })),
+                            )
+                        })
                         .child(
                             Button::new("group-create-btn")
                                 .small()
                                 .primary()
                                 .child(btn_icon_primary(
                                     "ico-grp-create",
-                                    KubaiIconName::CirclePlus,
+                                    if editing_gid.is_some() {
+                                        KubaiIconName::Save
+                                    } else {
+                                        KubaiIconName::CirclePlus
+                                    },
                                     cx,
                                 ))
-                                .child(tr(lang, "创建策略组", "Create Group"))
+                                .child(if editing_gid.is_some() {
+                                    tr(lang, "保存策略组", "Save Group")
+                                } else {
+                                    tr(lang, "创建策略组", "Create Group")
+                                })
                                 .on_click(cx.listener(|this, _, window, cx| {
                                     let name = this.group_name_input.read(cx).value().to_string();
                                     let filter_re = this
@@ -594,11 +925,42 @@ pub fn render_groups_subview(
                                         .read(cx)
                                         .value()
                                         .to_string();
-                                    if this.store.create_proxy_group(&name, &filter_re) {
+                                    let exclude_re = this
+                                        .group_exclude_regex_input
+                                        .read(cx)
+                                        .value()
+                                        .to_string();
+                                    let test_url =
+                                        this.group_test_url_input.read(cx).value().to_string();
+                                    let interval =
+                                        this.group_interval_input.read(cx).value().to_string();
+                                    let tolerance =
+                                        this.group_tolerance_input.read(cx).value().to_string();
+                                    if this.store.save_proxy_group_full(
+                                        &name,
+                                        &filter_re,
+                                        &exclude_re,
+                                        &test_url,
+                                        &interval,
+                                        &tolerance,
+                                    ) {
                                         this.group_name_input
                                             .update(cx, |s, cx| s.set_value("", window, cx));
                                         this.group_filter_regex_input
                                             .update(cx, |s, cx| s.set_value("", window, cx));
+                                        this.group_exclude_regex_input
+                                            .update(cx, |s, cx| s.set_value("", window, cx));
+                                        this.group_test_url_input.update(cx, |s, cx| {
+                                            s.set_value(
+                                                "https://www.gstatic.com/generate_204",
+                                                window,
+                                                cx,
+                                            )
+                                        });
+                                        this.group_interval_input
+                                            .update(cx, |s, cx| s.set_value("300", window, cx));
+                                        this.group_tolerance_input
+                                            .update(cx, |s, cx| s.set_value("50", window, cx));
                                     }
                                     cx.notify();
                                 }))
@@ -623,21 +985,46 @@ pub fn render_groups_subview(
                     h_flex()
                         .flex_1()
                         .min_w(px(240.))
+                        .flex_wrap()
                         .items_center()
-                        .gap_2()
+                        .gap_2p5()
                         .child(
                             div()
-                                .flex_1()
-                                .max_w(px(340.))
+                                .w(px(230.))
                                 .child(Input::new(&app.group_filter_regex_input)),
+                        )
+                        .child(
+                            div()
+                                .w(px(230.))
+                                .child(Input::new(&app.group_exclude_regex_input)),
+                        )
+                        .child(
+                            Switch::new("group-include-all-switch")
+                                .checked(store.selected_group_include_all)
+                                .label(tr(lang, "动态包含全部节点", "Include All Nodes"))
+                                .on_click(cx.listener(|this, _, _, cx| {
+                                    this.store.selected_group_include_all =
+                                        !this.store.selected_group_include_all;
+                                    cx.notify();
+                                })),
                         )
                         .child(
                             Switch::new("group-include-direct-switch")
                                 .checked(store.selected_group_include_direct)
-                                .label("包含 DIRECT 直连")
+                                .label(tr(lang, "包含 DIRECT", "Include DIRECT"))
                                 .on_click(cx.listener(|this, _, _, cx| {
                                     this.store.selected_group_include_direct =
                                         !this.store.selected_group_include_direct;
+                                    cx.notify();
+                                })),
+                        )
+                        .child(
+                            Switch::new("group-include-reject-switch")
+                                .checked(store.selected_group_include_reject)
+                                .label(tr(lang, "包含 REJECT", "Include REJECT"))
+                                .on_click(cx.listener(|this, _, _, cx| {
+                                    this.store.selected_group_include_reject =
+                                        !this.store.selected_group_include_reject;
                                     cx.notify();
                                 })),
                         ),
@@ -652,30 +1039,104 @@ pub fn render_groups_subview(
                                 div()
                                     .text_xs()
                                     .text_color(theme.muted_foreground)
-                                    .child("嵌套子策略组:"),
+                                    .child(tr(lang, "嵌套子策略组:", "Sub-Groups:")),
                             )
-                            .children(store.bundle.proxy_groups.iter().map(|sg| {
-                                let sgid = sg.id;
-                                let picked = store.selected_group_subgroups.contains(&sgid);
-                                let label = if picked {
-                                    format!("✓ [组] {}", sg.name)
-                                } else {
-                                    format!("+ [组] {}", sg.name)
-                                };
-                                let btn = Button::new(SharedString::from(format!(
-                                    "grp-subgrp-chip-{sgid}"
-                                )))
-                                .xsmall()
-                                .label(label)
-                                .on_click(cx.listener(move |this, _, _, cx| {
-                                    this.store.toggle_group_subgroup_draft(sgid);
-                                    cx.notify();
-                                }));
-                                if picked { btn.primary() } else { btn.outline() }
-                            })),
+                            .children(
+                                store
+                                    .bundle
+                                    .proxy_groups
+                                    .iter()
+                                    .filter(|sg| editing_gid != Some(sg.id))
+                                    .map(|sg| {
+                                        let sgid = sg.id;
+                                        let picked = store.selected_group_subgroups.contains(&sgid);
+                                        let label = if picked {
+                                            format!("✓ [{}] {}", tr(lang, "组", "Grp"), sg.name)
+                                        } else {
+                                            format!("+ [{}] {}", tr(lang, "组", "Grp"), sg.name)
+                                        };
+                                        let btn = Button::new(SharedString::from(format!(
+                                            "grp-subgrp-chip-{sgid}"
+                                        )))
+                                        .xsmall()
+                                        .label(label)
+                                        .on_click(cx.listener(move |this, _, _, cx| {
+                                            this.store.toggle_group_subgroup_draft(sgid);
+                                            cx.notify();
+                                        }));
+                                        if picked { btn.primary() } else { btn.outline() }
+                                    }),
+                            ),
                     )
                 }),
         )
+        .when(needs_health_check, |el| {
+            el.child(
+                h_flex()
+                    .w_full()
+                    .min_w_0()
+                    .flex_wrap()
+                    .items_center()
+                    .gap_2p5()
+                    .px_4()
+                    .py_2()
+                    .bg(theme.background.opacity(0.15))
+                    .border_b_1()
+                    .border_color(theme.border.opacity(0.45))
+                    .child(
+                        div()
+                            .text_xs()
+                            .text_color(theme.muted_foreground)
+                            .child(tr(lang, "探测 URL:", "Probe URL:")),
+                    )
+                    .child(
+                        div()
+                            .flex_1()
+                            .min_w(px(220.))
+                            .max_w(px(360.))
+                            .child(Input::new(&app.group_test_url_input)),
+                    )
+                    .child(
+                        div()
+                            .text_xs()
+                            .text_color(theme.muted_foreground)
+                            .child(tr(lang, "间隔(秒):", "Interval(s):")),
+                    )
+                    .child(div().w(px(86.)).child(Input::new(&app.group_interval_input)))
+                    .when(needs_tolerance, |row| {
+                        row.child(
+                            div()
+                                .text_xs()
+                                .text_color(theme.muted_foreground)
+                                .child(tr(lang, "切换容差(ms):", "Tolerance(ms):")),
+                        )
+                        .child(div().w(px(82.)).child(Input::new(&app.group_tolerance_input)))
+                    })
+                    .when(is_load_balance, |row| {
+                        let lb_btn = Button::new("group-lb-strategy-btn")
+                            .xsmall()
+                            .outline()
+                            .label(if lb_is_rr {
+                                tr(lang, "调度: 轮询 (Round-Robin)", "Strategy: Round-Robin")
+                            } else {
+                                tr(
+                                    lang,
+                                    "调度: 一致性哈希 (Consistent-Hash)",
+                                    "Strategy: Consistent-Hash",
+                                )
+                            })
+                            .on_click(cx.listener(|this, _, _, cx| {
+                                let next = match this.store.selected_group_lb_strategy.as_deref() {
+                                    Some("round-robin") => "consistent-hashing",
+                                    _ => "round-robin",
+                                };
+                                this.store.selected_group_lb_strategy = Some(next.to_string());
+                                cx.notify();
+                            }));
+                        row.child(lb_btn)
+                    }),
+            )
+        })
         .child(if store.bundle.nodes.is_empty() {
             div()
                 .w_full()
@@ -683,7 +1144,11 @@ pub fn render_groups_subview(
                 .py_3()
                 .text_xs()
                 .text_color(theme.muted_foreground)
-                .child("请先在「节点列表」或「机场订阅」中导入节点后再组建策略组")
+                .child(tr(
+                    lang,
+                    "请先在「节点列表」或「机场订阅」中导入节点后再组建策略组",
+                    "Import nodes in Nodes or Subscriptions before creating policy groups.",
+                ))
                 .into_any_element()
         } else {
             let filter_raw = app
@@ -692,35 +1157,40 @@ pub fn render_groups_subview(
                 .value()
                 .trim()
                 .to_string();
-            let matching_indices: Rc<Vec<usize>> = Rc::new(if filter_raw.is_empty() {
-                (0..store.bundle.nodes.len()).collect()
-            } else {
-                let mut temp = ProxyGroup::new("_draft_filter", ProxyGroupKind::Select, Vec::new());
-                temp.filter_regex = Some(filter_raw.clone());
-                let matched_ids: HashSet<NodeId> = temp
-                    .resolve_matching_nodes(&store.bundle.nodes)
-                    .into_iter()
-                    .collect();
-                if !matched_ids.is_empty() {
-                    store
-                        .bundle
-                        .nodes
-                        .iter()
-                        .enumerate()
-                        .filter(|(_, n)| matched_ids.contains(&n.id))
-                        .map(|(i, _)| i)
-                        .collect()
+            let exclude_raw = app
+                .group_exclude_regex_input
+                .read(cx)
+                .value()
+                .trim()
+                .to_string();
+            let matching_indices: Rc<Vec<usize>> =
+                Rc::new(if filter_raw.is_empty() && exclude_raw.is_empty() {
+                    (0..store.bundle.nodes.len()).collect()
                 } else {
-                    store
-                        .bundle
-                        .nodes
-                        .iter()
-                        .enumerate()
-                        .filter(|(_, n)| contains_ascii_case_insensitive(&n.name, &filter_raw))
-                        .map(|(i, _)| i)
-                        .collect()
-                }
-            });
+                    let matched_ids: HashSet<NodeId> = store
+                        .preview_group_regex_matches(&filter_raw, &exclude_raw)
+                        .into_iter()
+                        .collect();
+                    if !matched_ids.is_empty() || !exclude_raw.is_empty() {
+                        store
+                            .bundle
+                            .nodes
+                            .iter()
+                            .enumerate()
+                            .filter(|(_, n)| matched_ids.contains(&n.id))
+                            .map(|(i, _)| i)
+                            .collect()
+                    } else {
+                        store
+                            .bundle
+                            .nodes
+                            .iter()
+                            .enumerate()
+                            .filter(|(_, n)| contains_ascii_case_insensitive(&n.name, &filter_raw))
+                            .map(|(i, _)| i)
+                            .collect()
+                    }
+                });
 
             if matching_indices.is_empty() {
                 div()
@@ -729,7 +1199,11 @@ pub fn render_groups_subview(
                     .py_3()
                     .text_xs()
                     .text_color(theme.muted_foreground)
-                    .child("当前正则未匹配到任何节点")
+                    .child(tr(
+                        lang,
+                        "当前筛选/排除正则未匹配到任何节点",
+                        "No nodes match the current filter/exclude regex",
+                    ))
                     .into_any_element()
             } else {
                 let row_count = matching_indices.len().div_ceil(GROUP_PICKER_COLS);
@@ -848,6 +1322,7 @@ pub fn render_groups_subview(
                             let theme = cx.theme().clone();
                             let lang = this.store.ui_lang;
                             let app_for_sel = cx.entity().clone();
+                            let cur_editing = this.store.editing_group_id;
                             let node_names: HashMap<NodeId, &str> = this
                                 .store
                                 .bundle
@@ -871,12 +1346,16 @@ pub fn render_groups_subview(
                                 let gid = group.id;
                                 let is_default = this.store.bundle.runtime.default_outbound
                                     == OutboundTarget::Group(gid);
+                                let is_editing = cur_editing == Some(gid);
                                 let is_select = group.kind == ProxyGroupKind::Select;
                                 let group_name = group.name.clone();
-                                let kind_label = group.kind.display_name();
+                                let kind_label = proxy_group_kind_label(lang, group.kind);
                                 let sub_group_len = group.sub_groups.len();
                                 let member_len = group.members.len();
                                 let filter_re_opt = group.filter_regex.clone();
+                                let exclude_re_opt = group.exclude_regex.clone();
+                                let include_all = group.include_all_nodes;
+                                let lb_strat = group.load_balance_strategy.clone();
 
                                 let sub_group_labels: Vec<String> = group
                                     .sub_groups
@@ -885,31 +1364,49 @@ pub fn render_groups_subview(
                                     .map(|sgid| {
                                         group_names
                                             .get(sgid)
-                                            .map(|n| format!("[组:{n}]"))
-                                            .unwrap_or_else(|| "[缺失子组]".to_string())
+                                            .map(|n| format!("[{}:{n}]", tr(lang, "组", "Grp")))
+                                            .unwrap_or_else(|| {
+                                                tr(lang, "[缺失子组]", "[Missing Group]")
+                                                    .to_string()
+                                            })
                                     })
                                     .collect();
                                 let member_labels: Vec<&str> = group
                                     .members
                                     .iter()
                                     .take(5)
-                                    .map(|mid| node_names.get(mid).copied().unwrap_or("缺失节点"))
+                                    .map(|mid| {
+                                        node_names
+                                            .get(mid)
+                                            .copied()
+                                            .unwrap_or(tr(lang, "缺失节点", "Missing Node"))
+                                    })
                                     .collect();
                                 let mut combined_items = sub_group_labels;
                                 combined_items.extend(member_labels.into_iter().map(String::from));
                                 if group.include_direct {
                                     combined_items.push("DIRECT".to_string());
                                 }
+                                if group.include_reject {
+                                    combined_items.push("REJECT".to_string());
+                                }
                                 let suffix = if member_len > 5 {
-                                    format!(" 等 {member_len} 个节点")
+                                    match lang {
+                                        UiLang::ZhCn => format!(" 等 {member_len} 个节点"),
+                                        UiLang::EnUs => format!(" ({member_len} nodes total)"),
+                                    }
                                 } else {
                                     String::new()
                                 };
                                 let members_desc = if combined_items.is_empty() {
-                                    filter_re_opt
-                                        .as_ref()
-                                        .map(|re| format!("动态正则匹配: {re}"))
-                                        .unwrap_or_else(|| "动态匹配全部节点".to_string())
+                                    if let Some(re) = &filter_re_opt {
+                                        format!("{}: {re}", tr(lang, "动态正则匹配", "Regex match"))
+                                    } else if include_all {
+                                        tr(lang, "动态匹配全部节点", "Dynamic match: all nodes")
+                                            .to_string()
+                                    } else {
+                                        tr(lang, "空成员组", "Empty group").to_string()
+                                    }
                                 } else {
                                     format!("{}{}", combined_items.join(" / "), suffix)
                                 };
@@ -929,6 +1426,7 @@ pub fn render_groups_subview(
                                         .items_center()
                                         .gap_3()
                                         .px_4()
+                                        .when(is_editing, |el| el.bg(theme.primary.opacity(0.08)))
                                         .when(idx > 0, |el| {
                                             el.border_t_1()
                                                 .border_color(theme.border.opacity(0.65))
@@ -942,6 +1440,8 @@ pub fn render_groups_subview(
                                                 .overflow_hidden()
                                                 .child(live_dot(if is_default {
                                                     theme.success
+                                                } else if is_editing {
+                                                    theme.primary
                                                 } else {
                                                     theme.border
                                                 }))
@@ -960,7 +1460,7 @@ pub fn render_groups_subview(
                                                                 .overflow_hidden()
                                                                 .child(
                                                                     div()
-                                                                        .max_w(px(240.))
+                                                                        .max_w(px(220.))
                                                                         .truncate()
                                                                         .text_sm()
                                                                         .font_medium()
@@ -972,23 +1472,59 @@ pub fn render_groups_subview(
                                                                 .child(mono_tag(kind_label, cx))
                                                                 .when(sub_group_len > 0, |el| {
                                                                     el.child(mono_tag(
-                                                                        format!(
-                                                                            "{sub_group_len} 子组"
-                                                                        ),
+                                                                        match lang {
+                                                                            UiLang::ZhCn => format!(
+                                                                                "{sub_group_len} 子组"
+                                                                            ),
+                                                                            UiLang::EnUs => format!(
+                                                                                "{sub_group_len} sub"
+                                                                            ),
+                                                                        },
                                                                         cx,
                                                                     ))
                                                                 })
                                                                 .child(mono_tag(
-                                                                    format!("{member_len} 节点"),
+                                                                    if include_all {
+                                                                        tr(
+                                                                            lang,
+                                                                            "ALL 节点",
+                                                                            "ALL nodes",
+                                                                        )
+                                                                        .to_string()
+                                                                    } else {
+                                                                        match lang {
+                                                                            UiLang::ZhCn => format!(
+                                                                                "{member_len} 节点"
+                                                                            ),
+                                                                            UiLang::EnUs => format!(
+                                                                                "{member_len} nodes"
+                                                                            ),
+                                                                        }
+                                                                    },
                                                                     cx,
                                                                 ))
                                                                 .when_some(
                                                                     filter_re_opt,
                                                                     |el, re| {
                                                                         el.child(mono_tag(
-                                                                            format!("re:{re}"),
+                                                                            format!("+re:{re}"),
                                                                             cx,
                                                                         ))
+                                                                    },
+                                                                )
+                                                                .when_some(
+                                                                    exclude_re_opt,
+                                                                    |el, re| {
+                                                                        el.child(mono_tag(
+                                                                            format!("-re:{re}"),
+                                                                            cx,
+                                                                        ))
+                                                                    },
+                                                                )
+                                                                .when_some(
+                                                                    lb_strat,
+                                                                    |el, st| {
+                                                                        el.child(mono_tag(st, cx))
                                                                     },
                                                                 )
                                                                 .when_some(
@@ -996,7 +1532,12 @@ pub fn render_groups_subview(
                                                                     |el, sel_lbl| {
                                                                         el.child(status_pill(
                                                                             format!(
-                                                                                "当前: {sel_lbl}"
+                                                                                "{}: {sel_lbl}",
+                                                                                tr(
+                                                                                    lang,
+                                                                                    "当前",
+                                                                                    "Sel"
+                                                                                )
                                                                             ),
                                                                             theme.primary,
                                                                         ))
@@ -1004,7 +1545,11 @@ pub fn render_groups_subview(
                                                                 )
                                                                 .when(is_default, |el| {
                                                                     el.child(status_pill(
-                                                                        "默认出口",
+                                                                        tr(
+                                                                            lang,
+                                                                            "默认出口",
+                                                                            "Default",
+                                                                        ),
                                                                         theme.success,
                                                                     ))
                                                                 }),
@@ -1041,6 +1586,7 @@ pub fn render_groups_subview(
                                                                 bool,
                                                             )> = {
                                                                 let store = &ent_sel.read(cx).store;
+                                                                let lang = store.ui_lang;
                                                                 let Some(grp) = store
                                                                     .bundle
                                                                     .proxy_groups
@@ -1085,7 +1631,12 @@ pub fn render_groups_subview(
                                                                         out.push((
                                                                             tgt,
                                                                             format!(
-                                                                                "[策略组] {}",
+                                                                                "[{}] {}",
+                                                                                tr(
+                                                                                    lang,
+                                                                                    "策略组",
+                                                                                    "Group"
+                                                                                ),
                                                                                 sg.name
                                                                             ),
                                                                             checked,
@@ -1124,8 +1675,28 @@ pub fn render_groups_subview(
                                                                         cur_sel == Some(&tgt);
                                                                     out.push((
                                                                         tgt,
-                                                                        "物理网卡直连 (DIRECT)"
-                                                                            .to_string(),
+                                                                        tr(
+                                                                            lang,
+                                                                            "物理网卡直连 (DIRECT)",
+                                                                            "Direct (DIRECT)",
+                                                                        )
+                                                                        .to_string(),
+                                                                        checked,
+                                                                    ));
+                                                                }
+                                                                if grp.include_reject {
+                                                                    let tgt =
+                                                                        OutboundTarget::Block;
+                                                                    let checked =
+                                                                        cur_sel == Some(&tgt);
+                                                                    out.push((
+                                                                        tgt,
+                                                                        tr(
+                                                                            lang,
+                                                                            "拦截阻断 (REJECT)",
+                                                                            "Block (REJECT)",
+                                                                        )
+                                                                        .to_string(),
                                                                         checked,
                                                                     ));
                                                                 }
@@ -1160,6 +1731,89 @@ pub fn render_groups_subview(
                                                         }),
                                                     )
                                                 })
+                                                .child(
+                                                    Button::new(SharedString::from(format!(
+                                                        "grp-edit-{gid}"
+                                                    )))
+                                                    .xsmall()
+                                                    .ghost()
+                                                    .child(btn_icon_muted(
+                                                        SharedString::from(format!(
+                                                            "ico-grp-edit-{gid}"
+                                                        )),
+                                                        KubaiIconName::Pencil,
+                                                        cx,
+                                                    ))
+                                                    .child(tr(lang, "编辑", "Edit"))
+                                                    .on_click(cx.listener(
+                                                        move |this, _, window, cx| {
+                                                            if let Some(grp) =
+                                                                this.store.start_edit_proxy_group(gid)
+                                                            {
+                                                                this.group_name_input.update(
+                                                                    cx,
+                                                                    |s, cx| {
+                                                                        s.set_value(
+                                                                            grp.name, window, cx,
+                                                                        )
+                                                                    },
+                                                                );
+                                                                this.group_filter_regex_input
+                                                                    .update(cx, |s, cx| {
+                                                                        s.set_value(
+                                                                            grp.filter_regex
+                                                                                .unwrap_or_default(),
+                                                                            window,
+                                                                            cx,
+                                                                        )
+                                                                    });
+                                                                this.group_exclude_regex_input
+                                                                    .update(cx, |s, cx| {
+                                                                        s.set_value(
+                                                                            grp.exclude_regex
+                                                                                .unwrap_or_default(),
+                                                                            window,
+                                                                            cx,
+                                                                        )
+                                                                    });
+                                                                this.group_test_url_input.update(
+                                                                    cx,
+                                                                    |s, cx| {
+                                                                        s.set_value(
+                                                                            grp.test_url,
+                                                                            window,
+                                                                            cx,
+                                                                        )
+                                                                    },
+                                                                );
+                                                                this.group_interval_input.update(
+                                                                    cx,
+                                                                    |s, cx| {
+                                                                        s.set_value(
+                                                                            grp.interval_secs
+                                                                                .to_string(),
+                                                                            window,
+                                                                            cx,
+                                                                        )
+                                                                    },
+                                                                );
+                                                                this.group_tolerance_input.update(
+                                                                    cx,
+                                                                    |s, cx| {
+                                                                        s.set_value(
+                                                                            grp.tolerance_ms
+                                                                                .to_string(),
+                                                                            window,
+                                                                            cx,
+                                                                        )
+                                                                    },
+                                                                );
+                                                            }
+                                                            cx.notify();
+                                                        },
+                                                    ))
+                                                    .with_kubai_hover(),
+                                                )
                                                 .when(!is_default, |el| {
                                                     el.child(
                                                         Button::new(SharedString::from(format!(

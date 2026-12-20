@@ -276,53 +276,78 @@ const BUILTIN_THEME_HUB_JSON: &str = r##"{
   ]
 }"##;
 
-/// Returns the names of custom themes loaded from `~/Library/Application Support/CoreFlow/themes/*.json`.
-pub fn list_custom_theme_names() -> Vec<String> {
-    CUSTOM_THEME_NAMES.read().clone()
+#[derive(serde::Deserialize)]
+struct CustomThemeManifest {
+    #[serde(default)]
+    themes: Vec<CustomThemeEntry>,
 }
 
-/// Reloads user `.json` theme files (capped at 1 MiB each) from `themes/`.
-pub fn reload_custom_themes(cx: &mut App) -> usize {
+#[derive(serde::Deserialize)]
+struct CustomThemeEntry {
+    #[serde(default)]
+    name: String,
+}
+
+/// Reads and pre-validates user `.json` theme files (capped at 1 MiB each) from `themes/`
+/// without touching GPUI state, suitable for background worker execution.
+pub fn read_custom_theme_files_from_disk() -> Vec<(String, Vec<String>)> {
     let custom_dir = CoreFlowStore::default_data_dir().join("themes");
     let _ = fs::create_dir_all(&custom_dir);
 
+    let mut out = Vec::new();
+    let Ok(entries) = fs::read_dir(&custom_dir) else {
+        return out;
+    };
+    for entry in entries.flatten() {
+        let p = entry.path();
+        if p.extension().and_then(|e| e.to_str()) != Some("json") {
+            continue;
+        }
+        let Ok(meta) = fs::metadata(&p) else {
+            continue;
+        };
+        if !meta.is_file() || meta.len() > MAX_CUSTOM_THEME_FILE_BYTES {
+            continue;
+        }
+        let Ok(raw) = fs::read_to_string(&p) else {
+            continue;
+        };
+        let Ok(manifest) = serde_json::from_str::<CustomThemeManifest>(&raw) else {
+            continue;
+        };
+        let names: Vec<String> = manifest
+            .themes
+            .into_iter()
+            .map(|t| t.name.trim().to_string())
+            .filter(|n| !n.is_empty())
+            .collect();
+        if !names.is_empty() {
+            out.push((raw, names));
+        }
+    }
+    out
+}
+
+/// Applies pre-read custom theme payloads onto GPUI's `ThemeRegistry` in a single pass.
+pub fn apply_custom_theme_files(files: Vec<(String, Vec<String>)>, cx: &mut App) -> usize {
     let builtin_names: std::collections::HashSet<&str> = THEME_HUB_FAMILIES
         .iter()
         .flat_map(|f| [f.light_name, f.dark_name])
         .collect();
 
     let mut discovered = Vec::new();
-    if let Ok(entries) = fs::read_dir(&custom_dir) {
-        for entry in entries.flatten() {
-            let p = entry.path();
-            if p.extension().and_then(|e| e.to_str()) != Some("json") {
-                continue;
-            }
-            let Ok(meta) = fs::metadata(&p) else {
-                continue;
-            };
-            if !meta.is_file() || meta.len() > MAX_CUSTOM_THEME_FILE_BYTES {
-                continue;
-            }
-            let Ok(raw) = fs::read_to_string(&p) else {
-                continue;
-            };
-            if ThemeRegistry::global_mut(cx)
-                .load_themes_from_str(&raw)
-                .is_ok()
-                && let Ok(val) = serde_json::from_str::<serde_json::Value>(&raw)
-                && let Some(arr) = val.get("themes").and_then(|t| t.as_array())
-            {
-                for item in arr {
-                    if let Some(name) = item.get("name").and_then(|n| n.as_str()) {
-                        let trimmed = name.trim();
-                        if !trimmed.is_empty()
-                            && !builtin_names.contains(trimmed)
-                            && !discovered.iter().any(|n: &String| n.eq_ignore_ascii_case(trimmed))
-                        {
-                            discovered.push(trimmed.to_string());
-                        }
-                    }
+    for (raw, names) in files {
+        if ThemeRegistry::global_mut(cx)
+            .load_themes_from_str(&raw)
+            .is_ok()
+        {
+            for trimmed in names {
+                if !builtin_names.contains(trimmed.as_str())
+                    && !discovered
+                        .iter()
+                        .any(|n: &String| n.eq_ignore_ascii_case(&trimmed))
+                {
+                    discovered.push(trimmed);
                 }
             }
         }
@@ -331,6 +356,17 @@ pub fn reload_custom_themes(cx: &mut App) -> usize {
     let count = discovered.len();
     *CUSTOM_THEME_NAMES.write() = discovered;
     count
+}
+
+/// Returns the names of custom themes loaded from `~/Library/Application Support/CoreFlow/themes/*.json`.
+pub fn list_custom_theme_names() -> Vec<String> {
+    CUSTOM_THEME_NAMES.read().clone()
+}
+
+/// Reloads user `.json` theme files (capped at 1 MiB each) from `themes/`.
+pub fn reload_custom_themes(cx: &mut App) -> usize {
+    let files = read_custom_theme_files_from_disk();
+    apply_custom_theme_files(files, cx)
 }
 
 /// Registers CoreFlow's built-in Theme Hub presets and loads custom user themes.

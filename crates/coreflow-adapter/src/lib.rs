@@ -34,6 +34,8 @@ pub enum AdapterError {
     Probe(String),
     #[error("telemetry error: {0}")]
     Telemetry(String),
+    #[error("operation unsupported: {0}")]
+    Unsupported(String),
     #[error("io error: {0}")]
     Io(#[from] std::io::Error),
 }

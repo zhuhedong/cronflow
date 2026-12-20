@@ -75,6 +75,7 @@ pub const OVERRIDE_HUB_TEMPLATES: &[OverrideTemplate] = &[
   ];
 
   config["proxy-groups"] = Array.isArray(config["proxy-groups"]) ? config["proxy-groups"] : [];
+  const createdNames = [];
   for (const r of regions) {
     const matched = proxies.filter(p => r.re.test(p.name)).map(p => p.name);
     if (matched.length > 0 && !config["proxy-groups"].some(g => g.name === r.name)) {
@@ -86,6 +87,15 @@ pub const OVERRIDE_HUB_TEMPLATES: &[OverrideTemplate] = &[
         interval: 300,
         tolerance: 50
       });
+      createdNames.push(r.name);
+    }
+  }
+  if (createdNames.length > 0) {
+    for (const g of config["proxy-groups"]) {
+      if (g && g.type === "select" && Array.isArray(g.proxies) && !createdNames.includes(g.name)) {
+        const toAdd = createdNames.filter(n => !g.proxies.includes(n));
+        g.proxies.unshift(...toAdd);
+      }
     }
   }
   return config;
@@ -355,9 +365,7 @@ fn append_rules_before_match(root: &mut Mapping, items: Vec<YamlValue>) {
                 .unwrap_or(false)
         });
         if let Some(pos) = match_pos {
-            for (offset, item) in items.into_iter().enumerate() {
-                existing.insert(pos + offset, item);
-            }
+            existing.splice(pos..pos, items);
         } else {
             existing.extend(items);
         }
@@ -368,11 +376,65 @@ fn append_rules_before_match(root: &mut Mapping, items: Vec<YamlValue>) {
 
 // ─── Native JavaScript `function main(config, profileName)` Override Engine ──
 
-/// Executes a Clash Party compatible JavaScript override script (`function main(config, profileName)`)
+/// Rewrites top-level ES module `export` declarations in Clash Verge / Clash Party / Sub-Store
+/// scripts so they evaluate cleanly inside a function scope alongside a CommonJS `module.exports` shim.
+fn normalize_override_script_syntax(script: &str) -> String {
+    let mut out = String::with_capacity(script.len() + 32);
+    for line in script.lines() {
+        let leading_ws_len = line.len() - line.trim_start().len();
+        let ws = &line[..leading_ws_len];
+        let trimmed = &line[leading_ws_len..];
+        if let Some(rest) = trimmed.strip_prefix("export default function ") {
+            out.push_str(ws);
+            out.push_str("function ");
+            out.push_str(rest);
+        } else if let Some(rest) = trimmed.strip_prefix("export default ") {
+            out.push_str(ws);
+            out.push_str("module.exports = ");
+            out.push_str(rest);
+        } else if let Some(rest) = trimmed.strip_prefix("export function ") {
+            out.push_str(ws);
+            out.push_str("function ");
+            out.push_str(rest);
+        } else if let Some(rest) = trimmed.strip_prefix("export const ") {
+            out.push_str(ws);
+            out.push_str("const ");
+            out.push_str(rest);
+        } else if let Some(rest) = trimmed.strip_prefix("export let ") {
+            out.push_str(ws);
+            out.push_str("let ");
+            out.push_str(rest);
+        } else if let Some(rest) = trimmed.strip_prefix("export var ") {
+            out.push_str(ws);
+            out.push_str("var ");
+            out.push_str(rest);
+        } else {
+            out.push_str(line);
+        }
+        out.push('\n');
+    }
+    out
+}
+
+/// Escapes U+2028 / U+2029 so serialized JSON can be embedded directly as a JS expression
+/// without double-JSON-encoding (`JSON.parse("...")`) a multi-megabyte profile string.
+fn json_to_js_expr(json_str: &str) -> String {
+    if !json_str.contains('\u{2028}') && !json_str.contains('\u{2029}') {
+        return json_str.to_string();
+    }
+    json_str
+        .replace('\u{2028}', "\\u2028")
+        .replace('\u{2029}', "\\u2029")
+}
+
+/// Executes a Clash Party / Clash Verge / Sub-Store compatible JavaScript override script
+/// (`function main(config, profileName)`, `export default function main(...)`, or `module.exports`)
 /// against a JSON-serialized configuration object and returns the mutated configuration.
 ///
-/// - **macOS**: Uses Apple's built-in `JavaScriptCore.framework` in-process C API (zero external dependencies).
-/// - **Linux / Windows**: Probes `qjs`, `node`, or `deno` in non-interactive subprocess mode.
+/// - **macOS**: Uses Apple's `JavaScriptCore.framework` with `JSContextGroupSetExecutionTimeLimit`
+///   in-process VM watchdog so infinite loops (`while(true){}`) terminate cleanly without leaking threads.
+/// - **Linux / Windows**: Spawns `deno`, `qjs`, or `node` with concurrent bounded pipe I/O,
+///   per-run random result nonces, temp-file execution on Windows, and `nobody` privilege drop when root.
 pub fn run_js_override(
     config: &serde_json::Value,
     script: &str,
@@ -383,21 +445,33 @@ pub fn run_js_override(
         return Ok(config.clone());
     }
 
+    let normalized_script = normalize_override_script_syntax(trimmed);
     let input_json =
         serde_json::to_string(config).map_err(|e| AdapterError::Compile(e.to_string()))?;
-    let input_json_literal =
-        serde_json::to_string(&input_json).map_err(|e| AdapterError::Compile(e.to_string()))?;
+    let input_expr = json_to_js_expr(&input_json);
     let profile_literal =
         serde_json::to_string(profile_name).map_err(|e| AdapterError::Compile(e.to_string()))?;
 
     let wrapper = format!(
         r#"(function() {{
-{trimmed}
-if (typeof main !== "function") {{
+const module = {{ exports: {{}} }};
+const exports = module.exports;
+if (typeof globalThis.console === "undefined") {{
+    globalThis.console = {{ log(){{}}, warn(){{}}, error(){{}}, info(){{}}, debug(){{}} }};
+}}
+const __cf_user_fn = (function() {{
+{normalized_script}
+if (typeof main === "function") return main;
+if (typeof module.exports === "function") return module.exports;
+if (module.exports && typeof module.exports.main === "function") return module.exports.main;
+if (module.exports && typeof module.exports.parse === "function") return module.exports.parse;
+return null;
+}})();
+if (typeof __cf_user_fn !== "function") {{
     throw new Error("JS 覆写脚本必须定义 function main(config) 函数");
 }}
-const __cfg = JSON.parse({input_json_literal});
-const __out = main(__cfg, {profile_literal});
+const __cfg = ({input_expr});
+const __out = __cf_user_fn(__cfg, {profile_literal});
 return JSON.stringify(__out === undefined ? __cfg : __out);
 }})()"#
     );
@@ -410,7 +484,8 @@ return JSON.stringify(__out === undefined ? __cfg : __out);
     })
 }
 
-/// Applies `run_js_override` directly to a `serde_yaml::Mapping` (Mihomo root config).
+/// Applies `run_js_override` directly to a `serde_yaml::Mapping` (Mihomo root config)
+/// without cloning the full `Mapping` upfront.
 pub fn apply_js_override_to_yaml(
     root: &mut Mapping,
     script: &str,
@@ -419,47 +494,68 @@ pub fn apply_js_override_to_yaml(
     if script.trim().is_empty() {
         return Ok(());
     }
-    let json_val = serde_json::to_value(YamlValue::Mapping(root.clone()))
+    let json_val = serde_json::to_value(&*root)
         .map_err(|e| AdapterError::Compile(format!("转换 YAML 至 JSON 供 JS 覆写失败: {e}")))?;
     let mutated_json = run_js_override(&json_val, script, profile_name)?;
     let mutated_yaml: YamlValue = serde_json::from_value(mutated_json)
         .map_err(|e| AdapterError::Compile(format!("转换 JS 覆写结果回 YAML 失败: {e}")))?;
-    let Some(new_map) = mutated_yaml.as_mapping() else {
-        return Err(AdapterError::Compile(
+    match mutated_yaml {
+        YamlValue::Mapping(new_map) => {
+            *root = new_map;
+            Ok(())
+        }
+        _ => Err(AdapterError::Compile(
             "JS 覆写 main(config) 必须返回顶层配置对象".to_string(),
-        ));
-    };
-    *root = new_map.clone();
-    Ok(())
+        )),
+    }
 }
 
 #[cfg(target_os = "macos")]
 fn eval_js_expression(source: &str) -> Result<String> {
-    use std::ffi::{CStr, CString, c_char, c_void};
+    use std::ffi::{CStr, CString, c_char, c_double, c_void};
     use std::ptr;
-    use std::sync::atomic::{AtomicUsize, Ordering};
+    use std::sync::Arc;
+    use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
     use std::sync::mpsc;
     use std::time::Duration;
 
-    const JS_TIMEOUT: Duration = Duration::from_secs(2);
+    const JS_WATCHDOG_SECS: c_double = 1.8;
+    const JS_WAIT_TIMEOUT: Duration = Duration::from_millis(2500);
     const MAX_CONCURRENT_JSC_WORKERS: usize = 4;
     static ACTIVE_JSC_WORKERS: AtomicUsize = AtomicUsize::new(0);
 
+    type JSContextGroupRef = *mut c_void;
     type JSGlobalContextRef = *mut c_void;
     type JSContextRef = *const c_void;
     type JSStringRef = *mut c_void;
     type JSObjectRef = *mut c_void;
     type JSValueRef = *const c_void;
+    type JSShouldTerminateCallback =
+        unsafe extern "C" fn(ctx: JSContextRef, context: *mut c_void) -> bool;
 
     #[link(name = "JavaScriptCore", kind = "framework")]
     unsafe extern "C" {
-        fn JSGlobalContextCreate(global_object_class: *mut c_void) -> JSGlobalContextRef;
+        fn JSContextGroupCreate() -> JSContextGroupRef;
+        fn JSContextGroupRelease(group: JSContextGroupRef);
+        fn JSContextGroupSetExecutionTimeLimit(
+            group: JSContextGroupRef,
+            limit: c_double,
+            callback: Option<JSShouldTerminateCallback>,
+            context: *mut c_void,
+        );
+        fn JSGlobalContextCreateInGroup(
+            group: JSContextGroupRef,
+            global_object_class: *mut c_void,
+        ) -> JSGlobalContextRef;
         fn JSGlobalContextRelease(ctx: JSGlobalContextRef);
         fn JSStringCreateWithUTF8CString(string: *const c_char) -> JSStringRef;
         fn JSStringRelease(string: JSStringRef);
         fn JSStringGetMaximumUTF8CStringSize(string: JSStringRef) -> usize;
-        fn JSStringGetUTF8CString(string: JSStringRef, buffer: *mut c_char, buffer_size: usize)
-            -> usize;
+        fn JSStringGetUTF8CString(
+            string: JSStringRef,
+            buffer: *mut c_char,
+            buffer_size: usize,
+        ) -> usize;
         fn JSEvaluateScript(
             ctx: JSContextRef,
             script: JSStringRef,
@@ -473,6 +569,14 @@ fn eval_js_expression(source: &str) -> Result<String> {
             value: JSValueRef,
             exception: *mut JSValueRef,
         ) -> JSStringRef;
+    }
+
+    unsafe extern "C" fn on_jsc_timeout(_ctx: JSContextRef, context: *mut c_void) -> bool {
+        if !context.is_null() {
+            let flag = unsafe { &*(context as *const AtomicBool) };
+            flag.store(true, Ordering::Release);
+        }
+        true
     }
 
     unsafe fn js_string_to_rust(ctx: JSContextRef, val: JSValueRef) -> Option<String> {
@@ -501,10 +605,12 @@ fn eval_js_expression(source: &str) -> Result<String> {
     if prev >= MAX_CONCURRENT_JSC_WORKERS {
         ACTIVE_JSC_WORKERS.fetch_sub(1, Ordering::AcqRel);
         return Err(AdapterError::Compile(
-            "JS 覆写执行队列繁忙（可能存在先前超时的脚本），请稍后重试".to_string(),
+            "JS 覆写执行队列繁忙，请稍后重试".to_string(),
         ));
     }
 
+    let timed_out = Arc::new(AtomicBool::new(false));
+    let timed_out_worker = Arc::clone(&timed_out);
     let (tx, rx) = mpsc::channel();
     std::thread::Builder::new()
         .name("coreflow-jsc-eval".to_string())
@@ -518,43 +624,64 @@ fn eval_js_expression(source: &str) -> Result<String> {
             let _guard = WorkerGuard;
 
             let res = unsafe {
-                let ctx = JSGlobalContextCreate(ptr::null_mut());
-                if ctx.is_null() {
+                let group = JSContextGroupCreate();
+                if group.is_null() {
                     Err(AdapterError::Compile(
-                        "初始化 macOS JavaScriptCore 上下文失败".to_string(),
+                        "初始化 macOS JavaScriptCore 上下文组失败".to_string(),
                     ))
                 } else {
-                    let script_ref = JSStringCreateWithUTF8CString(c_source.as_ptr());
-                    if script_ref.is_null() {
-                        JSGlobalContextRelease(ctx);
+                    let flag_ptr = Arc::as_ptr(&timed_out_worker) as *mut c_void;
+                    JSContextGroupSetExecutionTimeLimit(
+                        group,
+                        JS_WATCHDOG_SECS,
+                        Some(on_jsc_timeout),
+                        flag_ptr,
+                    );
+                    let ctx = JSGlobalContextCreateInGroup(group, ptr::null_mut());
+                    if ctx.is_null() {
+                        JSContextGroupRelease(group);
                         Err(AdapterError::Compile(
-                            "创建 JavaScriptCore 脚本文本对象失败".to_string(),
+                            "初始化 macOS JavaScriptCore 上下文失败".to_string(),
                         ))
                     } else {
-                        let mut exception: JSValueRef = ptr::null();
-                        let result = JSEvaluateScript(
-                            ctx as JSContextRef,
-                            script_ref,
-                            ptr::null_mut(),
-                            ptr::null_mut(),
-                            1,
-                            &mut exception,
-                        );
-                        JSStringRelease(script_ref);
-
-                        if !exception.is_null() {
-                            let err_msg = js_string_to_rust(ctx as JSContextRef, exception)
-                                .unwrap_or_else(|| "未知 JS 执行异常".to_string());
+                        let script_ref = JSStringCreateWithUTF8CString(c_source.as_ptr());
+                        if script_ref.is_null() {
                             JSGlobalContextRelease(ctx);
-                            Err(AdapterError::Compile(format!(
-                                "JS 覆写脚本执行异常: {err_msg}"
-                            )))
+                            JSContextGroupRelease(group);
+                            Err(AdapterError::Compile(
+                                "创建 JavaScriptCore 脚本文本对象失败".to_string(),
+                            ))
                         } else {
-                            let output = js_string_to_rust(ctx as JSContextRef, result);
+                            let mut exception: JSValueRef = ptr::null();
+                            let result = JSEvaluateScript(
+                                ctx as JSContextRef,
+                                script_ref,
+                                ptr::null_mut(),
+                                ptr::null_mut(),
+                                1,
+                                &mut exception,
+                            );
+                            JSStringRelease(script_ref);
+
+                            let out = if timed_out_worker.load(Ordering::Acquire) {
+                                Err(AdapterError::Compile(
+                                    "JS 覆写脚本执行超时（超过 1.8 秒，已被看门狗强制终止）"
+                                        .to_string(),
+                                ))
+                            } else if !exception.is_null() {
+                                let err_msg = js_string_to_rust(ctx as JSContextRef, exception)
+                                    .unwrap_or_else(|| "未知 JS 执行异常".to_string());
+                                Err(AdapterError::Compile(format!(
+                                    "JS 覆写脚本执行异常: {err_msg}"
+                                )))
+                            } else {
+                                js_string_to_rust(ctx as JSContextRef, result).ok_or_else(|| {
+                                    AdapterError::Compile("JS 覆写脚本未返回有效字符串".to_string())
+                                })
+                            };
                             JSGlobalContextRelease(ctx);
-                            output.ok_or_else(|| {
-                                AdapterError::Compile("JS 覆写脚本未返回有效字符串".to_string())
-                            })
+                            JSContextGroupRelease(group);
+                            out
                         }
                     }
                 }
@@ -566,7 +693,7 @@ fn eval_js_expression(source: &str) -> Result<String> {
             AdapterError::Compile(format!("启动 JS 执行线程失败: {e}"))
         })?;
 
-    match rx.recv_timeout(JS_TIMEOUT) {
+    match rx.recv_timeout(JS_WAIT_TIMEOUT) {
         Ok(res) => res,
         Err(_) => Err(AdapterError::Compile(
             "JS 覆写脚本执行超时（超过 2 秒，已强制中止等待）".to_string(),
@@ -576,46 +703,182 @@ fn eval_js_expression(source: &str) -> Result<String> {
 
 #[cfg(not(target_os = "macos"))]
 fn eval_js_expression(source: &str) -> Result<String> {
+    use std::fs::OpenOptions;
     use std::io::{Read, Write};
+    use std::path::{Path, PathBuf};
     use std::process::{Command, Stdio};
     use std::time::{Duration, Instant};
 
-    #[cfg(unix)]
-    if unsafe { libc::geteuid() } == 0 {
-        return Err(AdapterError::Compile(
-            "出于安全隔离原则，禁止在 root 特权进程内通过外部子进程执行不受信任的 JS 覆写脚本"
-                .to_string(),
-        ));
-    }
-
-    const START_MARK: &str = "__COREFLOW_JS_RESULT_START__";
-    const END_MARK: &str = "__COREFLOW_JS_RESULT_END__";
+    const MAX_STDOUT_BYTES: u64 = 16 * 1024 * 1024;
+    const MAX_STDERR_BYTES: u64 = 64 * 1024;
+    let nonce = uuid::Uuid::new_v4().simple();
+    let start_mark = format!("__CF_JS_START_{nonce}__");
+    let end_mark = format!("__CF_JS_END_{nonce}__");
     let runner_code = format!(
-        "const __cf_res = ({source});\nconsole.log(\"{START_MARK}\" + __cf_res + \"{END_MARK}\");\n"
+        r#"const __cf_emit = typeof print === "function" ? print : console.log.bind(console);
+if (typeof console !== "undefined") {{
+    console.log = function(){{}};
+    console.info = function(){{}};
+    console.warn = function(){{}};
+    console.debug = function(){{}};
+}}
+const __cf_res = ({source});
+__cf_emit("{start_mark}" + __cf_res + "{end_mark}");
+"#
     );
     let timeout = Duration::from_secs(2);
 
-    // Never pass secrets or script source via argv (`-e`) and never enable `qjs --std` (OS/file access).
-    // Prefer `deno eval --no-prompt` (zero permissions by default), then sandbox-less `qjs` via stdin.
-    let candidates: &[(&str, &[&str])] = &[
-        ("deno", &["eval", "--no-prompt", "-"]),
-        ("qjs", &["/dev/stdin"]),
-    ];
+    #[cfg(unix)]
+    let running_as_root = unsafe { libc::geteuid() == 0 };
+    #[cfg(not(unix))]
+    let running_as_root = false;
 
-    for (bin, args) in candidates {
-        let Ok(mut child) = Command::new(bin)
-            .args(*args)
-            .stdin(Stdio::piped())
-            .stdout(Stdio::piped())
-            .stderr(Stdio::piped())
-            .spawn()
-        else {
+    // Resolve trusted absolute binary locations first before falling back to system directories.
+    fn resolve_js_runtime_bin(name: &str) -> Option<PathBuf> {
+        #[cfg(unix)]
+        {
+            for dir in ["/usr/bin", "/usr/local/bin", "/opt/homebrew/bin", "/bin"] {
+                let cand = Path::new(dir).join(name);
+                if cand.is_file() {
+                    return Some(cand);
+                }
+            }
+            None
+        }
+        #[cfg(windows)]
+        {
+            let exe = format!("{name}.exe");
+            if let Ok(pf) = std::env::var("ProgramFiles") {
+                for sub in ["nodejs", "Deno", "QuickJS"] {
+                    let cand = Path::new(&pf).join(sub).join(&exe);
+                    if cand.is_file() {
+                        return Some(cand);
+                    }
+                }
+            }
+            if let Ok(home) = std::env::var("USERPROFILE") {
+                let deno_cand = Path::new(&home).join(".deno").join("bin").join(&exe);
+                if deno_cand.is_file() {
+                    return Some(deno_cand);
+                }
+            }
+            Some(PathBuf::from(exe))
+        }
+    }
+
+    struct TempScriptGuard(Option<PathBuf>);
+    impl Drop for TempScriptGuard {
+        fn drop(&mut self) {
+            if let Some(ref p) = self.0 {
+                let _ = std::fs::remove_file(p);
+            }
+        }
+    }
+
+    // When non-root (including Windows, where `/dev/stdin` does not exist), write to a restricted
+    // 0600 temporary `.js` file so `stdin` is `Stdio::null()`. When root on Unix, pass via
+    // concurrent piped `stdin` and drop child UID/GID to `65534` (`nobody`) in `pre_exec`.
+    let temp_script = if !running_as_root {
+        let path = std::env::temp_dir().join(format!(".cf-override-{nonce}.js"));
+        let mut opts = OpenOptions::new();
+        opts.write(true).create_new(true);
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::OpenOptionsExt;
+            opts.mode(0o600).custom_flags(libc::O_NOFOLLOW);
+        }
+        let mut f = opts
+            .open(&path)
+            .map_err(|e| AdapterError::Compile(format!("创建临时 JS 脚本失败: {e}")))?;
+        f.write_all(runner_code.as_bytes())
+            .map_err(|e| AdapterError::Compile(format!("写入临时 JS 脚本失败: {e}")))?;
+        drop(f);
+        Some(path)
+    } else {
+        None
+    };
+    let _temp_guard = TempScriptGuard(temp_script.clone());
+
+    let runtime_names = ["deno", "qjs", "node"];
+    for rt_name in runtime_names {
+        let Some(bin_path) = resolve_js_runtime_bin(rt_name) else {
+            continue;
+        };
+        let mut cmd = Command::new(&bin_path);
+        if let Some(ref script_file) = temp_script {
+            match rt_name {
+                "deno" => {
+                    cmd.args(["run", "--no-prompt"]).arg(script_file);
+                }
+                "qjs" => {
+                    cmd.arg(script_file);
+                }
+                _ => {
+                    cmd.arg("--disallow-code-generation-from-strings")
+                        .arg(script_file);
+                }
+            }
+            cmd.stdin(Stdio::null());
+        } else {
+            match rt_name {
+                "deno" => {
+                    cmd.args(["eval", "--no-prompt", "-"]);
+                }
+                "qjs" => {
+                    cmd.arg("/dev/stdin");
+                }
+                _ => {
+                    cmd.args(["--disallow-code-generation-from-strings", "-"]);
+                }
+            }
+            cmd.stdin(Stdio::piped());
+        }
+        cmd.stdout(Stdio::piped()).stderr(Stdio::piped());
+
+        #[cfg(unix)]
+        if running_as_root {
+            use std::os::unix::process::CommandExt;
+            unsafe {
+                cmd.pre_exec(|| {
+                    let _ = libc::setgroups(0, std::ptr::null());
+                    if libc::setgid(65534) != 0 || libc::setuid(65534) != 0 {
+                        return Err(std::io::Error::last_os_error());
+                    }
+                    Ok(())
+                });
+            }
+        }
+        #[cfg(windows)]
+        {
+            use std::os::windows::process::CommandExt;
+            cmd.creation_flags(0x0800_0000);
+        }
+
+        let Ok(mut child) = cmd.spawn() else {
             continue;
         };
 
-        if let Some(mut stdin) = child.stdin.take() {
-            let _ = stdin.write_all(runner_code.as_bytes());
-        }
+        // Drain stdout/stderr and feed stdin concurrently BEFORE waiting so >64KiB/4KiB payloads never deadlock!
+        let stdin_writer = child.stdin.take().map(|mut stdin| {
+            let payload = runner_code.clone().into_bytes();
+            std::thread::spawn(move || {
+                let _ = stdin.write_all(&payload);
+            })
+        });
+        let stdout_reader = child.stdout.take().map(|out_pipe| {
+            std::thread::spawn(move || {
+                let mut s = String::new();
+                let _ = out_pipe.take(MAX_STDOUT_BYTES).read_to_string(&mut s);
+                s
+            })
+        });
+        let stderr_reader = child.stderr.take().map(|err_pipe| {
+            std::thread::spawn(move || {
+                let mut s = String::new();
+                let _ = err_pipe.take(MAX_STDERR_BYTES).read_to_string(&mut s);
+                s
+            })
+        });
 
         let deadline = Instant::now() + timeout;
         let status = loop {
@@ -626,33 +889,35 @@ fn eval_js_expression(source: &str) -> Result<String> {
                         let _ = child.kill();
                         let _ = child.wait();
                         return Err(AdapterError::Compile(format!(
-                            "JS 覆写脚本执行超时（{bin}，超过 2 秒）"
+                            "JS 覆写脚本执行超时（{rt_name}，超过 2 秒）"
                         )));
                     }
-                    std::thread::sleep(Duration::from_millis(20));
+                    std::thread::sleep(Duration::from_millis(15));
                 }
                 Err(e) => {
                     let _ = child.kill();
+                    let _ = child.wait();
                     return Err(AdapterError::Compile(format!(
-                        "等待 JS 运行时失败 ({bin}): {e}"
+                        "等待 JS 运行时失败 ({rt_name}): {e}"
                     )));
                 }
             }
         };
 
-        let mut stdout = String::new();
-        let mut stderr = String::new();
-        if let Some(out_pipe) = child.stdout.take() {
-            let _ = out_pipe.take(8 * 1024 * 1024).read_to_string(&mut stdout);
+        if let Some(w) = stdin_writer {
+            let _ = w.join();
         }
-        if let Some(err_pipe) = child.stderr.take() {
-            let _ = err_pipe.take(64 * 1024).read_to_string(&mut stderr);
-        }
+        let stdout = stdout_reader
+            .and_then(|r| r.join().ok())
+            .unwrap_or_default();
+        let stderr = stderr_reader
+            .and_then(|r| r.join().ok())
+            .unwrap_or_default();
 
         if status.success() {
-            if let Some(start) = stdout.find(START_MARK) {
-                let rest = &stdout[start + START_MARK.len()..];
-                if let Some(end) = rest.find(END_MARK) {
+            if let Some(start) = stdout.find(&start_mark) {
+                let rest = &stdout[start + start_mark.len()..];
+                if let Some(end) = rest.find(&end_mark) {
                     return Ok(rest[..end].to_string());
                 }
             }
@@ -661,14 +926,14 @@ fn eval_js_expression(source: &str) -> Result<String> {
             ));
         } else {
             return Err(AdapterError::Compile(format!(
-                "JS 覆写脚本执行失败 ({bin}): {}",
+                "JS 覆写脚本执行失败 ({rt_name}): {}",
                 stderr.trim()
             )));
         }
     }
 
     Err(AdapterError::Compile(
-        "当前系统未检测到 Deno 或 QuickJS (qjs) 安全运行时，无法执行 JS 覆写脚本".to_string(),
+        "当前系统未检测到 Deno、QuickJS (qjs) 或 Node.js 运行时，无法执行 JS 覆写脚本".to_string(),
     ))
 }
 

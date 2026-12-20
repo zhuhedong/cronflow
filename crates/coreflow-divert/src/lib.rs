@@ -17,6 +17,8 @@ pub enum DivertError {
     PrivilegeRequired(String),
     #[error("platform feature unavailable: {0}")]
     Unavailable(String),
+    #[error("unsupported feature: {0}")]
+    Unsupported(String),
     #[error("network configuration error: {0}")]
     NetworkConfig(String),
     #[error("socks5 relay error: {0}")]

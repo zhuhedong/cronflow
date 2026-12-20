@@ -7,7 +7,7 @@ use gpui_kit::prelude::FluentBuilder as _;
 use gpui_kit::*;
 
 use crate::app::CoreFlowApp;
-use crate::i18n::{strings, tr};
+use crate::i18n::{strings, tr, unlock_status_label};
 use crate::kubai::{KubaiHoverExt as _, KubaiIcon, KubaiIconName};
 use crate::views::{
     MONO_FONT, empty_state_row, list_container, list_row, live_dot, mono_tag,
@@ -236,22 +236,13 @@ pub fn render_ip_intel_panel(
 
             container = container.child(summary_row).children(
                 items.into_iter().enumerate().map(|(idx, item)| {
-                    let (dot_col, pill_col, status_label) = match item.status {
-                        ServiceUnlockStatus::Unlocked => (
-                            theme.success,
-                            theme.success,
-                            tr(lang, "已解锁", "Unlocked"),
-                        ),
-                        ServiceUnlockStatus::Restricted => (
-                            theme.warning,
-                            theme.warning,
-                            tr(lang, "区域受限", "Restricted"),
-                        ),
-                        ServiceUnlockStatus::Failed => (
-                            theme.muted_foreground,
-                            theme.muted_foreground,
-                            tr(lang, "不可达", "Failed"),
-                        ),
+                    let status_label = unlock_status_label(lang, item.status);
+                    let (dot_col, pill_col) = match item.status {
+                        ServiceUnlockStatus::Unlocked => (theme.success, theme.success),
+                        ServiceUnlockStatus::Restricted => (theme.warning, theme.warning),
+                        ServiceUnlockStatus::Failed => {
+                            (theme.muted_foreground, theme.muted_foreground)
+                        }
                     };
 
                     let latency_str = item

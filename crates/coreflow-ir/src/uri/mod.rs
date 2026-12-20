@@ -4,7 +4,7 @@ use base64::{Engine, engine::general_purpose};
 use percent_encoding::{AsciiSet, NON_ALPHANUMERIC, percent_decode_str, utf8_percent_encode};
 use url::Url;
 
-/// RFC 3986 unreserved characters are left unescaped; everything else is percent-encoded.
+/// RFC 3986 unreserved characters are left unescaped; everything else (including `+`, `/`, ` `, `&`, `=`) is percent-encoded.
 const URI_COMPONENT_SET: &AsciiSet = &NON_ALPHANUMERIC
     .remove(b'-')
     .remove(b'_')
@@ -15,14 +15,16 @@ const MAX_BATCH_INPUT_BYTES: usize = 16 * 1024 * 1024;
 
 use crate::{
     AnyTlsConfig, HttpProxyConfig, Hysteria1Config, Hysteria2Config, Hysteria2Obfs, IrError,
-    MieruConfig, PortHopping, ProtocolConfig, RealityConfig, Result, ShadowsocksConfig,
-    SnellConfig, Socks5Config, SshConfig, SsrConfig, StandaloneNode, TlsSettings,
-    TransportSettings, TrojanConfig, TuicV5Config, VlessConfig, VmessConfig, WireGuardConfig,
+    MieruConfig, NodeDialOptions, PortHopping, ProtocolConfig, RealityConfig, Result,
+    ShadowsocksConfig, SnellConfig, Socks5Config, SshConfig, SsrConfig, StandaloneNode,
+    TlsSettings, TransportSettings, TrojanConfig, TuicV5Config, VlessConfig, VmessConfig,
+    WireGuardConfig,
 };
 
 /// Extracts the target subscription URL from `clash://install-config?url=...`,
 /// `clashmeta://install-config?url=...`, `flclash://install-config?url=...`, or
-/// `coreflow://install-config?url=...` deep links, ensuring the inner URL is `http://` or `https://`.
+/// `coreflow://install-config?url=...` deep links using RFC 3986 percent-decoding (preserving `+`),
+/// ensuring the inner URL is `http://` or `https://`.
 pub fn extract_subscription_deep_link(raw: &str) -> Option<String> {
     let trimmed = raw.trim();
     if trimmed.is_empty() {
@@ -30,7 +32,10 @@ pub fn extract_subscription_deep_link(raw: &str) -> Option<String> {
     }
     let url = Url::parse(trimmed).ok()?;
     let scheme = url.scheme().to_ascii_lowercase();
-    if !matches!(scheme.as_str(), "clash" | "clashmeta" | "flclash" | "coreflow") {
+    if !matches!(
+        scheme.as_str(),
+        "clash" | "clashmeta" | "flclash" | "coreflow"
+    ) {
         return None;
     }
     let host_ok = url
@@ -44,13 +49,16 @@ pub fn extract_subscription_deep_link(raw: &str) -> Option<String> {
     if !host_ok && !path_ok {
         return None;
     }
-    url.query_pairs()
+    parse_raw_query(url.query())
+        .into_iter()
         .find(|(k, _)| k.eq_ignore_ascii_case("url"))
         .map(|(_, v)| v.trim().to_string())
         .filter(|v| {
             Url::parse(v)
                 .ok()
-                .map(|inner| matches!(inner.scheme(), "http" | "https") && inner.host_str().is_some())
+                .map(|inner| {
+                    matches!(inner.scheme(), "http" | "https") && inner.host_str().is_some()
+                })
                 .unwrap_or(false)
         })
 }
@@ -164,6 +172,7 @@ pub fn to_share_link(node: &StandaloneNode) -> Result<String> {
                 params.push(("security".to_string(), "tls".to_string()));
             }
             push_common_tls_params(&cfg.tls, &mut params);
+            push_dial_opt_params(&node.dial_opts, &mut params);
             Ok(format!(
                 "vless://{}@{}:{}?{}#{}",
                 percent_encode(&cfg.uuid),
@@ -205,7 +214,14 @@ pub fn to_share_link(node: &StandaloneNode) -> Result<String> {
                     "mport".to_string(),
                     format!("{}-{}", hopping.start_port, hopping.end_port),
                 ));
+                if hopping.hop_interval_secs != 30 {
+                    params.push((
+                        "hop-interval".to_string(),
+                        hopping.hop_interval_secs.to_string(),
+                    ));
+                }
             }
+            push_dial_opt_params(&node.dial_opts, &mut params);
             let query = if params.is_empty() {
                 String::new()
             } else {
@@ -228,6 +244,9 @@ pub fn to_share_link(node: &StandaloneNode) -> Result<String> {
             if cfg.zero_rtt {
                 params.push(("reduce_rtt".to_string(), "1".to_string()));
             }
+            if cfg.disable_sni {
+                params.push(("disable_sni".to_string(), "1".to_string()));
+            }
             if let Some(sni) = &cfg.tls.server_name {
                 params.push(("sni".to_string(), sni.clone()));
             }
@@ -237,9 +256,13 @@ pub fn to_share_link(node: &StandaloneNode) -> Result<String> {
             if cfg.tls.insecure {
                 params.push(("allow_insecure".to_string(), "1".to_string()));
             }
+            if let Some(fp) = &cfg.tls.fingerprint {
+                params.push(("fp".to_string(), fp.clone()));
+            }
             if let Some(pin) = &cfg.tls.cert_sha256_pin {
                 params.push(("pinSHA256".to_string(), pin.clone()));
             }
+            push_dial_opt_params(&node.dial_opts, &mut params);
             Ok(format!(
                 "tuic://{}:{}@{}:{}?{}#{}",
                 percent_encode(&cfg.uuid),
@@ -276,6 +299,7 @@ pub fn to_share_link(node: &StandaloneNode) -> Result<String> {
             if let Some(m) = cfg.min_idle_session {
                 params.push(("min_idle_session".to_string(), m.to_string()));
             }
+            push_dial_opt_params(&node.dial_opts, &mut params);
             let query = if params.is_empty() {
                 String::new()
             } else {
@@ -301,14 +325,20 @@ pub fn to_share_link(node: &StandaloneNode) -> Result<String> {
                 general_purpose::URL_SAFE_NO_PAD
                     .encode(format!("{}:{}", cfg.method, cfg.password))
             };
-            let mut query = String::new();
+            let mut params = Vec::new();
             if let Some(plugin) = &cfg.plugin {
                 let value = match &cfg.plugin_opts {
                     Some(opts) if !opts.is_empty() => format!("{plugin};{opts}"),
                     _ => plugin.clone(),
                 };
-                query = format!("?plugin={}", percent_encode(&value));
+                params.push(("plugin".to_string(), value));
             }
+            push_dial_opt_params(&node.dial_opts, &mut params);
+            let query = if params.is_empty() {
+                String::new()
+            } else {
+                format!("?{}", encode_query(&params))
+            };
             Ok(format!(
                 "ss://{}@{}:{}{}#{}",
                 userinfo, host, node.port, query, name_enc
@@ -329,6 +359,7 @@ pub fn to_share_link(node: &StandaloneNode) -> Result<String> {
                     format!("{},{},{}", res[0], res[1], res[2]),
                 ));
             }
+            push_dial_opt_params(&node.dial_opts, &mut params);
             Ok(format!(
                 "wireguard://{}@{}:{}?{}#{}",
                 percent_encode(&cfg.private_key),
@@ -341,7 +372,20 @@ pub fn to_share_link(node: &StandaloneNode) -> Result<String> {
         ProtocolConfig::Trojan(cfg) => {
             let mut params = Vec::new();
             push_transport_params(&cfg.transport, &mut params);
+            if let Some(reality) = &cfg.tls.reality {
+                params.push(("security".to_string(), "reality".to_string()));
+                params.push(("pbk".to_string(), reality.public_key.clone()));
+                if !reality.short_id.is_empty() {
+                    params.push(("sid".to_string(), reality.short_id.clone()));
+                }
+                if let Some(spx) = &reality.spider_x {
+                    params.push(("spx".to_string(), spx.clone()));
+                }
+            } else if !cfg.tls.enabled {
+                params.push(("security".to_string(), "none".to_string()));
+            }
             push_common_tls_params(&cfg.tls, &mut params);
+            push_dial_opt_params(&node.dial_opts, &mut params);
             let query = if params.is_empty() {
                 String::new()
             } else {
@@ -371,6 +415,7 @@ pub fn to_share_link(node: &StandaloneNode) -> Result<String> {
                 params.push(("tls".to_string(), "1".to_string()));
                 push_common_tls_params(tls, &mut params);
             }
+            push_dial_opt_params(&node.dial_opts, &mut params);
             let query = if params.is_empty() {
                 String::new()
             } else {
@@ -433,6 +478,11 @@ pub fn to_share_link(node: &StandaloneNode) -> Result<String> {
             if cfg.tls.insecure {
                 doc["allowInsecure"] = serde_json::json!(1);
             }
+            if let Some(pin) = &cfg.tls.cert_sha256_pin
+                && !pin.is_empty()
+            {
+                doc["pinSHA256"] = serde_json::json!(pin);
+            }
             if let Some(reality) = &cfg.tls.reality {
                 doc["pbk"] = serde_json::json!(reality.public_key);
                 if !reality.short_id.is_empty() {
@@ -441,6 +491,39 @@ pub fn to_share_link(node: &StandaloneNode) -> Result<String> {
                 if let Some(spx) = &reality.spider_x {
                     doc["spx"] = serde_json::json!(spx);
                 }
+            }
+            if node.dial_opts.tfo {
+                doc["tfo"] = serde_json::json!(true);
+            }
+            if node.dial_opts.udp_over_tcp {
+                doc["uot"] = serde_json::json!(true);
+            }
+            if node.dial_opts.mux_enabled {
+                doc["mux"] = serde_json::json!(true);
+                if let Some(mp) = &node.dial_opts.mux_protocol {
+                    doc["mux_proto"] = serde_json::json!(mp);
+                }
+                if let Some(ms) = node.dial_opts.mux_max_streams {
+                    doc["mux_streams"] = serde_json::json!(ms);
+                }
+            }
+            if node.dial_opts.ech_enabled {
+                doc["ech"] = serde_json::json!(true);
+            }
+            if let Some(ec) = &node.dial_opts.ech_config
+                && !ec.is_empty()
+            {
+                doc["ech_config"] = serde_json::json!(ec);
+            }
+            if let Some(cert) = &node.dial_opts.mtls_cert_pem
+                && !cert.is_empty()
+            {
+                doc["mtls_cert"] = serde_json::json!(cert);
+            }
+            if let Some(key) = &node.dial_opts.mtls_key_pem
+                && !key.is_empty()
+            {
+                doc["mtls_key"] = serde_json::json!(key);
             }
             let json_bytes =
                 serde_json::to_vec(&doc).map_err(|e| IrError::Serialization(e.to_string()))?;
@@ -462,6 +545,7 @@ pub fn to_share_link(node: &StandaloneNode) -> Result<String> {
             if cfg.tls.enabled {
                 push_common_tls_params(&cfg.tls, &mut params);
             }
+            push_dial_opt_params(&node.dial_opts, &mut params);
             let query = if params.is_empty() {
                 String::new()
             } else {
@@ -482,13 +566,21 @@ pub fn to_share_link(node: &StandaloneNode) -> Result<String> {
             };
             let mut params = Vec::new();
             if let Some(pk) = &cfg.private_key
-                && !pk.is_empty() {
-                    params.push(("private_key".to_string(), pk.clone()));
-                }
+                && !pk.is_empty()
+            {
+                params.push(("private_key".to_string(), pk.clone()));
+            }
+            if let Some(pp) = &cfg.private_key_passphrase
+                && !pp.is_empty()
+            {
+                params.push(("private_key_passphrase".to_string(), pp.clone()));
+            }
             if let Some(hk) = &cfg.host_key
-                && !hk.is_empty() {
-                    params.push(("host_key".to_string(), hk.clone()));
-                }
+                && !hk.is_empty()
+            {
+                params.push(("host_key".to_string(), hk.clone()));
+            }
+            push_dial_opt_params(&node.dial_opts, &mut params);
             let query = if params.is_empty() {
                 String::new()
             } else {
@@ -500,23 +592,28 @@ pub fn to_share_link(node: &StandaloneNode) -> Result<String> {
             let pw_b64 = general_purpose::URL_SAFE_NO_PAD.encode(cfg.password.as_bytes());
             let mut q = Vec::new();
             if let Some(op) = &cfg.obfs_param
-                && !op.is_empty() {
-                    q.push((
-                        "obfsparam".to_string(),
-                        general_purpose::URL_SAFE_NO_PAD.encode(op.as_bytes()),
-                    ));
-                }
+                && !op.is_empty()
+            {
+                q.push((
+                    "obfsparam".to_string(),
+                    general_purpose::URL_SAFE_NO_PAD.encode(op.as_bytes()),
+                ));
+            }
             if let Some(pp) = &cfg.protocol_param
-                && !pp.is_empty() {
-                    q.push((
-                        "protoparam".to_string(),
-                        general_purpose::URL_SAFE_NO_PAD.encode(pp.as_bytes()),
-                    ));
-                }
+                && !pp.is_empty()
+            {
+                q.push((
+                    "protoparam".to_string(),
+                    general_purpose::URL_SAFE_NO_PAD.encode(pp.as_bytes()),
+                ));
+            }
             q.push((
                 "remarks".to_string(),
                 general_purpose::URL_SAFE_NO_PAD.encode(node.name.as_bytes()),
             ));
+            let mut dial_params = Vec::new();
+            push_dial_opt_params(&node.dial_opts, &mut dial_params);
+            q.extend(dial_params);
             let inner = format!(
                 "{}:{}:{}:{}:{}:{}/?{}",
                 node.server,
@@ -533,15 +630,24 @@ pub fn to_share_link(node: &StandaloneNode) -> Result<String> {
             ))
         }
         ProtocolConfig::Snell(cfg) => {
+            if !(3..=5).contains(&cfg.version) {
+                return Err(IrError::InvalidShareLink(format!(
+                    "Snell 协议版本仅支持 v3–v5，当前为 v{}",
+                    cfg.version
+                )));
+            }
             let mut params = vec![("version".to_string(), cfg.version.to_string())];
             if let Some(mode) = &cfg.obfs_mode
-                && !mode.is_empty() {
-                    params.push(("obfs".to_string(), mode.clone()));
-                }
+                && !mode.is_empty()
+            {
+                params.push(("obfs".to_string(), mode.clone()));
+            }
             if let Some(oh) = &cfg.obfs_host
-                && !oh.is_empty() {
-                    params.push(("obfs-host".to_string(), oh.clone()));
-                }
+                && !oh.is_empty()
+            {
+                params.push(("obfs-host".to_string(), oh.clone()));
+            }
+            push_dial_opt_params(&node.dial_opts, &mut params);
             Ok(format!(
                 "snell://{}@{}:{}?{}#{}",
                 percent_encode(&cfg.psk),
@@ -563,16 +669,32 @@ pub fn to_share_link(node: &StandaloneNode) -> Result<String> {
                 params.push(("downmbps".to_string(), down.to_string()));
             }
             if let Some(obfs) = &cfg.obfs
-                && !obfs.is_empty() {
-                    params.push(("obfsParam".to_string(), obfs.clone()));
-                }
+                && !obfs.is_empty()
+            {
+                params.push(("obfsParam".to_string(), obfs.clone()));
+            }
             if let Some(sni) = &cfg.tls.server_name
-                && !sni.is_empty() {
-                    params.push(("peer".to_string(), sni.clone()));
-                }
+                && !sni.is_empty()
+            {
+                params.push(("peer".to_string(), sni.clone()));
+            }
+            if !cfg.tls.alpn.is_empty() {
+                params.push(("alpn".to_string(), cfg.tls.alpn.join(",")));
+            }
+            if let Some(fp) = &cfg.tls.fingerprint
+                && !fp.is_empty()
+            {
+                params.push(("fp".to_string(), fp.clone()));
+            }
+            if let Some(pin) = &cfg.tls.cert_sha256_pin
+                && !pin.is_empty()
+            {
+                params.push(("pinSHA256".to_string(), pin.clone()));
+            }
             if cfg.tls.insecure {
                 params.push(("insecure".to_string(), "1".to_string()));
             }
+            push_dial_opt_params(&node.dial_opts, &mut params);
             Ok(format!(
                 "hysteria://{}:{}?{}#{}",
                 host,
@@ -584,13 +706,16 @@ pub fn to_share_link(node: &StandaloneNode) -> Result<String> {
         ProtocolConfig::Mieru(cfg) => {
             let mut params = vec![("transport".to_string(), cfg.transport.clone())];
             if let Some(mux) = &cfg.multiplexing
-                && !mux.is_empty() {
-                    params.push(("multiplexing".to_string(), mux.clone()));
-                }
+                && !mux.is_empty()
+            {
+                params.push(("multiplexing".to_string(), mux.clone()));
+            }
             if let Some(pr) = &cfg.port_range
-                && !pr.is_empty() {
-                    params.push(("port-range".to_string(), pr.clone()));
-                }
+                && !pr.is_empty()
+            {
+                params.push(("port-range".to_string(), pr.clone()));
+            }
+            push_dial_opt_params(&node.dial_opts, &mut params);
             Ok(format!(
                 "mieru://{}:{}@{}:{}?{}#{}",
                 percent_encode(&cfg.username),
@@ -604,8 +729,46 @@ pub fn to_share_link(node: &StandaloneNode) -> Result<String> {
     }
 }
 
+/// Escapes unencoded `/` characters inside the `userinfo` portion (before `@`) so `url::Url::parse`
+/// does not prematurely terminate authority on standard Base64 keys containing `/`.
+fn escape_userinfo_slashes(raw: &str) -> String {
+    let Some((scheme, after_scheme)) = raw.split_once("://") else {
+        return raw.to_string();
+    };
+    let (before_hash, hash_suffix) = match after_scheme.split_once('#') {
+        Some((l, r)) => (l, Some(r)),
+        None => (after_scheme, None),
+    };
+    let (authority_and_path, query_suffix) = match before_hash.split_once('?') {
+        Some((l, r)) => (l, Some(r)),
+        None => (before_hash, None),
+    };
+    let Some((userinfo, host_and_path)) = authority_and_path.rsplit_once('@') else {
+        return raw.to_string();
+    };
+    if !userinfo.contains('/') {
+        return raw.to_string();
+    }
+    let escaped_userinfo = userinfo.replace('/', "%2F");
+    let mut out = format!("{scheme}://{escaped_userinfo}@{host_and_path}");
+    if let Some(q) = query_suffix {
+        out.push('?');
+        out.push_str(q);
+    }
+    if let Some(h) = hash_suffix {
+        out.push('#');
+        out.push_str(h);
+    }
+    out
+}
+
+fn parse_url_with_flex_userinfo(raw: &str) -> Result<Url> {
+    let safe = escape_userinfo_slashes(raw);
+    Url::parse(&safe).map_err(|e| IrError::InvalidShareLink(e.to_string()))
+}
+
 fn parse_vless(raw: &str) -> Result<StandaloneNode> {
-    let url = Url::parse(raw).map_err(|e| IrError::InvalidShareLink(e.to_string()))?;
+    let url = parse_url_with_flex_userinfo(raw)?;
     let uuid = percent_decode(url.username());
     if uuid.is_empty() {
         return Err(IrError::InvalidShareLink("VLESS 缺少 UUID".to_string()));
@@ -642,7 +805,7 @@ fn parse_vless(raw: &str) -> Result<StandaloneNode> {
     let transport = parse_transport(&q);
     let flow = q.get("flow").cloned().filter(|s| !s.is_empty());
 
-    Ok(StandaloneNode::new(
+    let mut node = StandaloneNode::new(
         name,
         server,
         port,
@@ -652,7 +815,9 @@ fn parse_vless(raw: &str) -> Result<StandaloneNode> {
             tls,
             transport,
         }),
-    ))
+    );
+    apply_dial_opt_params(&q, &mut node.dial_opts);
+    Ok(node)
 }
 
 fn parse_hysteria2(raw: &str) -> Result<StandaloneNode> {
@@ -661,7 +826,7 @@ fn parse_hysteria2(raw: &str) -> Result<StandaloneNode> {
     } else {
         raw.to_string()
     };
-    let url = Url::parse(&normalized).map_err(|e| IrError::InvalidShareLink(e.to_string()))?;
+    let url = parse_url_with_flex_userinfo(&normalized)?;
     let password = match url.password() {
         Some(pw) => format!("{}:{}", percent_decode(url.username()), percent_decode(pw)),
         None => percent_decode(url.username()),
@@ -684,16 +849,28 @@ fn parse_hysteria2(raw: &str) -> Result<StandaloneNode> {
         }
     });
 
+    let hop_interval_secs = q
+        .get("hop-interval")
+        .or_else(|| q.get("hop_interval"))
+        .or_else(|| q.get("mport-hop-interval"))
+        .and_then(|v| v.trim().trim_end_matches('s').parse::<u32>().ok())
+        .filter(|&v| v > 0)
+        .unwrap_or(30);
+
     let port_hopping = q
         .get("mport")
         .or_else(|| q.get("ports"))
-        .and_then(|s| parse_port_range(s));
+        .and_then(|s| parse_port_range_with_interval(s, hop_interval_secs));
 
     let tls = TlsSettings {
         enabled: true,
         server_name: q.get("sni").cloned().filter(|s| !s.is_empty()),
         alpn: split_csv(q.get("alpn")),
-        insecure: is_truthy(q.get("insecure")),
+        insecure: is_truthy(
+            q.get("insecure")
+                .or_else(|| q.get("allowInsecure"))
+                .or_else(|| q.get("allow_insecure")),
+        ),
         fingerprint: q
             .get("fp")
             .or_else(|| q.get("fingerprint"))
@@ -707,7 +884,7 @@ fn parse_hysteria2(raw: &str) -> Result<StandaloneNode> {
         reality: None,
     };
 
-    Ok(StandaloneNode::new(
+    let mut node = StandaloneNode::new(
         name,
         server,
         port,
@@ -719,11 +896,13 @@ fn parse_hysteria2(raw: &str) -> Result<StandaloneNode> {
             port_hopping,
             tls,
         }),
-    ))
+    );
+    apply_dial_opt_params(&q, &mut node.dial_opts);
+    Ok(node)
 }
 
 fn parse_tuic(raw: &str) -> Result<StandaloneNode> {
-    let url = Url::parse(raw).map_err(|e| IrError::InvalidShareLink(e.to_string()))?;
+    let url = parse_url_with_flex_userinfo(raw)?;
     let uuid = percent_decode(url.username());
     let password = url.password().map(percent_decode).unwrap_or_default();
     if uuid.is_empty() {
@@ -745,7 +924,11 @@ fn parse_tuic(raw: &str) -> Result<StandaloneNode> {
             }
         },
         insecure: is_truthy(q.get("allow_insecure").or_else(|| q.get("insecure"))),
-        fingerprint: None,
+        fingerprint: q
+            .get("fp")
+            .or_else(|| q.get("fingerprint"))
+            .cloned()
+            .filter(|s| !s.is_empty()),
         cert_sha256_pin: q
             .get("pinSHA256")
             .or_else(|| q.get("pinsha256"))
@@ -754,7 +937,7 @@ fn parse_tuic(raw: &str) -> Result<StandaloneNode> {
         reality: None,
     };
 
-    Ok(StandaloneNode::new(
+    let mut node = StandaloneNode::new(
         name,
         server,
         port,
@@ -770,13 +953,16 @@ fn parse_tuic(raw: &str) -> Result<StandaloneNode> {
                 .cloned()
                 .unwrap_or_else(|| "native".to_string()),
             zero_rtt: is_truthy(q.get("reduce_rtt").or_else(|| q.get("zero_rtt"))),
+            disable_sni: is_truthy(q.get("disable_sni").or_else(|| q.get("disable-sni"))),
             tls,
         }),
-    ))
+    );
+    apply_dial_opt_params(&q, &mut node.dial_opts);
+    Ok(node)
 }
 
 fn parse_anytls(raw: &str) -> Result<StandaloneNode> {
-    let url = Url::parse(raw).map_err(|e| IrError::InvalidShareLink(e.to_string()))?;
+    let url = parse_url_with_flex_userinfo(raw)?;
     let password = match url.password() {
         Some(pw) => format!("{}:{}", percent_decode(url.username()), percent_decode(pw)),
         None => percent_decode(url.username()),
@@ -812,7 +998,7 @@ fn parse_anytls(raw: &str) -> Result<StandaloneNode> {
         reality: None,
     };
 
-    Ok(StandaloneNode::new(
+    let mut node = StandaloneNode::new(
         name,
         server,
         port,
@@ -827,7 +1013,9 @@ fn parse_anytls(raw: &str) -> Result<StandaloneNode> {
                 .and_then(|v| v.trim_end_matches('s').parse().ok()),
             min_idle_session: q.get("min_idle_session").and_then(|v| v.parse().ok()),
         }),
-    ))
+    );
+    apply_dial_opt_params(&q, &mut node.dial_opts);
+    Ok(node)
 }
 
 fn parse_shadowsocks(raw: &str) -> Result<StandaloneNode> {
@@ -838,7 +1026,7 @@ fn parse_shadowsocks(raw: &str) -> Result<StandaloneNode> {
     };
 
     if main_part.contains('@') {
-        let url = Url::parse(raw).map_err(|e| IrError::InvalidShareLink(e.to_string()))?;
+        let url = parse_url_with_flex_userinfo(raw)?;
         let (server, port) = extract_host_port(&url, 8388)?;
         let q = query_map(&url);
         let (method, password) = if let Some(pw) = url.password() {
@@ -861,7 +1049,7 @@ fn parse_shadowsocks(raw: &str) -> Result<StandaloneNode> {
         let name = fragment
             .filter(|s| !s.is_empty())
             .unwrap_or_else(|| format!("SS-{server}"));
-        Ok(StandaloneNode::new(
+        let mut node = StandaloneNode::new(
             name,
             server,
             port,
@@ -871,7 +1059,9 @@ fn parse_shadowsocks(raw: &str) -> Result<StandaloneNode> {
                 plugin,
                 plugin_opts,
             }),
-        ))
+        );
+        apply_dial_opt_params(&q, &mut node.dial_opts);
+        Ok(node)
     } else {
         // Legacy full-base64 format: ss://base64(method:password@host:port)#name
         let decoded = String::from_utf8(decode_base64_flex(main_part)?)
@@ -906,7 +1096,7 @@ fn parse_wireguard_uri(raw: &str) -> Result<StandaloneNode> {
     } else {
         raw.to_string()
     };
-    let url = Url::parse(&normalized).map_err(|e| IrError::InvalidShareLink(e.to_string()))?;
+    let url = parse_url_with_flex_userinfo(&normalized)?;
     let private_key = percent_decode(url.username());
     let (server, port) = extract_host_port(&url, 51820)?;
     let q = query_map(&url);
@@ -932,7 +1122,7 @@ fn parse_wireguard_uri(raw: &str) -> Result<StandaloneNode> {
     let reserved = q.get("reserved").and_then(|s| parse_reserved(s));
     let name = extract_fragment_name(&url, &format!("WG-{server}"));
 
-    Ok(StandaloneNode::new(
+    let mut node = StandaloneNode::new(
         name,
         server,
         port,
@@ -948,7 +1138,9 @@ fn parse_wireguard_uri(raw: &str) -> Result<StandaloneNode> {
             mtu,
             reserved,
         }),
-    ))
+    );
+    apply_dial_opt_params(&q, &mut node.dial_opts);
+    Ok(node)
 }
 
 fn parse_wireguard_conf(conf: &str) -> Result<StandaloneNode> {
@@ -997,7 +1189,9 @@ fn parse_wireguard_conf(conf: &str) -> Result<StandaloneNode> {
                     }
                 }
                 ("peer", "publickey") => peer_public_key = val.to_string(),
-                ("peer", "presharedkey") if !val.is_empty() => preshared_key = Some(val.to_string()),
+                ("peer", "presharedkey") if !val.is_empty() => {
+                    preshared_key = Some(val.to_string());
+                }
                 ("peer", "endpoint") => endpoint = val.to_string(),
                 ("peer", "reserved") => reserved = parse_reserved(val),
                 _ => {}
@@ -1031,7 +1225,7 @@ fn parse_wireguard_conf(conf: &str) -> Result<StandaloneNode> {
 }
 
 fn parse_trojan(raw: &str) -> Result<StandaloneNode> {
-    let url = Url::parse(raw).map_err(|e| IrError::InvalidShareLink(e.to_string()))?;
+    let url = parse_url_with_flex_userinfo(raw)?;
     let password = match url.password() {
         Some(pw) => format!("{}:{}", percent_decode(url.username()), percent_decode(pw)),
         None => percent_decode(url.username()),
@@ -1043,8 +1237,26 @@ fn parse_trojan(raw: &str) -> Result<StandaloneNode> {
     let q = query_map(&url);
     let name = extract_fragment_name(&url, &format!("Trojan-{server}"));
 
+    let security = q.get("security").map(String::as_str);
+    let reality = if security.is_some_and(|s| s.eq_ignore_ascii_case("reality")) {
+        Some(RealityConfig {
+            public_key: q.get("pbk").cloned().unwrap_or_default(),
+            short_id: q.get("sid").cloned().unwrap_or_default(),
+            spider_x: q.get("spx").cloned(),
+        })
+    } else {
+        None
+    };
+    let tls_enabled = if reality.is_some() {
+        true
+    } else if let Some(sec) = security {
+        !sec.eq_ignore_ascii_case("none")
+    } else {
+        true
+    };
+
     let tls = TlsSettings {
-        enabled: true,
+        enabled: tls_enabled,
         server_name: q.get("sni").cloned().filter(|s| !s.is_empty()),
         alpn: split_csv(q.get("alpn")),
         insecure: is_truthy(q.get("allowInsecure").or_else(|| q.get("insecure"))),
@@ -1054,11 +1266,11 @@ fn parse_trojan(raw: &str) -> Result<StandaloneNode> {
             .or_else(|| q.get("pinsha256"))
             .cloned()
             .filter(|s| !s.is_empty()),
-        reality: None,
+        reality,
     };
     let transport = parse_transport(&q);
 
-    Ok(StandaloneNode::new(
+    let mut node = StandaloneNode::new(
         name,
         server,
         port,
@@ -1067,7 +1279,9 @@ fn parse_trojan(raw: &str) -> Result<StandaloneNode> {
             tls,
             transport,
         }),
-    ))
+    );
+    apply_dial_opt_params(&q, &mut node.dial_opts);
+    Ok(node)
 }
 
 fn parse_socks5(raw: &str) -> Result<StandaloneNode> {
@@ -1076,7 +1290,7 @@ fn parse_socks5(raw: &str) -> Result<StandaloneNode> {
     } else {
         raw.to_string()
     };
-    let url = Url::parse(&normalized).map_err(|e| IrError::InvalidShareLink(e.to_string()))?;
+    let url = parse_url_with_flex_userinfo(&normalized)?;
     let (server, port) = extract_host_port(&url, 1080)?;
     let username = Some(percent_decode(url.username())).filter(|s| !s.is_empty());
     let password = url.password().map(percent_decode).filter(|s| !s.is_empty());
@@ -1100,7 +1314,7 @@ fn parse_socks5(raw: &str) -> Result<StandaloneNode> {
         None
     };
 
-    Ok(StandaloneNode::new(
+    let mut node = StandaloneNode::new(
         name,
         server,
         port,
@@ -1109,7 +1323,9 @@ fn parse_socks5(raw: &str) -> Result<StandaloneNode> {
             password,
             tls,
         }),
-    ))
+    );
+    apply_dial_opt_params(&q, &mut node.dial_opts);
+    Ok(node)
 }
 
 fn parse_vmess(raw: &str) -> Result<StandaloneNode> {
@@ -1120,7 +1336,7 @@ fn parse_vmess(raw: &str) -> Result<StandaloneNode> {
     };
 
     if before_hash.contains('@') {
-        let url = Url::parse(raw).map_err(|e| IrError::InvalidShareLink(e.to_string()))?;
+        let url = parse_url_with_flex_userinfo(raw)?;
         let uuid = percent_decode(url.username());
         if uuid.is_empty() {
             return Err(IrError::InvalidShareLink("VMess 缺少 UUID".to_string()));
@@ -1135,23 +1351,21 @@ fn parse_vmess(raw: &str) -> Result<StandaloneNode> {
             .unwrap_or(0);
 
         let security_param = q.get("security").map(String::as_str);
-        let reality = if security_param.map(|s| s.eq_ignore_ascii_case("reality")).unwrap_or(false) {
-            Some(RealityConfig {
-                public_key: q.get("pbk").cloned().unwrap_or_default(),
-                short_id: q.get("sid").cloned().unwrap_or_default(),
-                spider_x: q.get("spx").cloned(),
-            })
-        } else {
-            None
-        };
+        let reality =
+            if security_param.is_some_and(|s| s.eq_ignore_ascii_case("reality")) {
+                Some(RealityConfig {
+                    public_key: q.get("pbk").cloned().unwrap_or_default(),
+                    short_id: q.get("sid").cloned().unwrap_or_default(),
+                    spider_x: q.get("spx").cloned(),
+                })
+            } else {
+                None
+            };
 
         let tls_enabled = is_truthy(q.get("tls"))
             || q.get("tls")
-                .map(|s| s.eq_ignore_ascii_case("tls"))
-                .unwrap_or(false)
-            || security_param
-                .map(|s| s.eq_ignore_ascii_case("tls"))
-                .unwrap_or(false)
+                .is_some_and(|s| s.eq_ignore_ascii_case("tls"))
+            || security_param.is_some_and(|s| s.eq_ignore_ascii_case("tls"))
             || reality.is_some();
 
         let security = q
@@ -1191,7 +1405,7 @@ fn parse_vmess(raw: &str) -> Result<StandaloneNode> {
         };
         let transport = parse_transport(&q);
 
-        return Ok(StandaloneNode::new(
+        let mut node = StandaloneNode::new(
             name,
             server,
             port,
@@ -1202,10 +1416,12 @@ fn parse_vmess(raw: &str) -> Result<StandaloneNode> {
                 tls,
                 transport,
             }),
-        ));
+        );
+        apply_dial_opt_params(&q, &mut node.dial_opts);
+        return Ok(node);
     }
 
-    // Standard Base64 JSON format: vmess://base64({v, ps, add, port, id, aid, scy, net, type, host, path, tls, sni, alpn, fp})
+    // Standard Base64 JSON format: vmess://base64({v, ps, add, port, id, aid, scy, net, type, host, path, tls, sni, alpn, fp, ...})
     let decoded = decode_base64_flex(before_hash)?;
     let v: serde_json::Value = serde_json::from_slice(&decoded)
         .map_err(|e| IrError::InvalidShareLink(format!("VMess JSON 解析失败: {e}")))?;
@@ -1259,7 +1475,10 @@ fn parse_vmess(raw: &str) -> Result<StandaloneNode> {
     };
 
     let is_reality = matches!(
-        v.get("tls").and_then(|t| t.as_str()).map(|s| s.trim().to_ascii_lowercase()).as_deref(),
+        v.get("tls")
+            .and_then(|t| t.as_str())
+            .map(|s| s.trim().to_ascii_lowercase())
+            .as_deref(),
         Some("reality")
     );
     let reality = if is_reality {
@@ -1277,7 +1496,10 @@ fn parse_vmess(raw: &str) -> Result<StandaloneNode> {
             Some(serde_json::Value::Bool(b)) => *b,
             Some(serde_json::Value::Number(n)) => n.as_u64() == Some(1),
             Some(serde_json::Value::String(s)) => {
-                matches!(s.trim().to_ascii_lowercase().as_str(), "tls" | "1" | "true" | "yes")
+                matches!(
+                    s.trim().to_ascii_lowercase().as_str(),
+                    "tls" | "1" | "true" | "yes"
+                )
             }
             _ => false,
         };
@@ -1293,14 +1515,7 @@ fn parse_vmess(raw: &str) -> Result<StandaloneNode> {
         _ => Vec::new(),
     };
 
-    let insecure = match v.get("allowInsecure").or_else(|| v.get("insecure")) {
-        Some(serde_json::Value::Bool(b)) => *b,
-        Some(serde_json::Value::Number(n)) => n.as_u64() == Some(1),
-        Some(serde_json::Value::String(s)) => {
-            matches!(s.trim().to_ascii_lowercase().as_str(), "1" | "true" | "yes")
-        }
-        _ => false,
-    };
+    let insecure = json_bool(&v, "allowInsecure") || json_bool(&v, "insecure");
 
     let sni = json_non_empty_str(&v, "sni").or_else(|| {
         if tls_enabled && net == "tcp" {
@@ -1316,11 +1531,12 @@ fn parse_vmess(raw: &str) -> Result<StandaloneNode> {
         alpn,
         insecure,
         fingerprint: json_non_empty_str(&v, "fp"),
-        cert_sha256_pin: json_non_empty_str(&v, "pinSHA256"),
+        cert_sha256_pin: json_non_empty_str(&v, "pinSHA256")
+            .or_else(|| json_non_empty_str(&v, "pinsha256")),
         reality,
     };
 
-    Ok(StandaloneNode::new(
+    let mut node = StandaloneNode::new(
         name,
         server,
         port,
@@ -1331,11 +1547,24 @@ fn parse_vmess(raw: &str) -> Result<StandaloneNode> {
             tls,
             transport,
         }),
-    ))
+    );
+    node.dial_opts.tfo = json_bool(&v, "tfo");
+    node.dial_opts.udp_over_tcp = json_bool(&v, "uot");
+    node.dial_opts.mux_enabled = json_bool(&v, "mux");
+    node.dial_opts.mux_protocol = json_non_empty_str(&v, "mux_proto");
+    node.dial_opts.mux_max_streams = json_u16(&v, "mux_streams");
+    node.dial_opts.ech_enabled = json_bool(&v, "ech");
+    node.dial_opts.ech_config = json_non_empty_str(&v, "ech_config");
+    if node.dial_opts.ech_config.is_some() {
+        node.dial_opts.ech_enabled = true;
+    }
+    node.dial_opts.mtls_cert_pem = json_non_empty_str(&v, "mtls_cert");
+    node.dial_opts.mtls_key_pem = json_non_empty_str(&v, "mtls_key");
+    Ok(node)
 }
 
 fn parse_http_proxy(raw: &str) -> Result<StandaloneNode> {
-    let url = Url::parse(raw).map_err(|e| IrError::InvalidShareLink(e.to_string()))?;
+    let url = parse_url_with_flex_userinfo(raw)?;
     let is_https = url.scheme().eq_ignore_ascii_case("https");
     let default_port = if is_https { 443 } else { 80 };
     let (server, port) = extract_host_port(&url, default_port)?;
@@ -1362,7 +1591,7 @@ fn parse_http_proxy(raw: &str) -> Result<StandaloneNode> {
         TlsSettings::default()
     };
 
-    Ok(StandaloneNode::new(
+    let mut node = StandaloneNode::new(
         name,
         server,
         port,
@@ -1371,11 +1600,13 @@ fn parse_http_proxy(raw: &str) -> Result<StandaloneNode> {
             password,
             tls,
         }),
-    ))
+    );
+    apply_dial_opt_params(&q, &mut node.dial_opts);
+    Ok(node)
 }
 
 fn parse_ssh(raw: &str) -> Result<StandaloneNode> {
-    let url = Url::parse(raw).map_err(|e| IrError::InvalidShareLink(e.to_string()))?;
+    let url = parse_url_with_flex_userinfo(raw)?;
     let (server, port) = extract_host_port(&url, 22)?;
     let decoded_user = percent_decode(url.username());
     let user = if decoded_user.is_empty() {
@@ -1390,6 +1621,12 @@ fn parse_ssh(raw: &str) -> Result<StandaloneNode> {
         .or_else(|| q.get("pk"))
         .cloned()
         .filter(|s| !s.is_empty());
+    let private_key_passphrase = q
+        .get("private_key_passphrase")
+        .or_else(|| q.get("passphrase"))
+        .or_else(|| q.get("pk_passphrase"))
+        .cloned()
+        .filter(|s| !s.is_empty());
     let host_key = q
         .get("host_key")
         .or_else(|| q.get("hk"))
@@ -1397,7 +1634,7 @@ fn parse_ssh(raw: &str) -> Result<StandaloneNode> {
         .filter(|s| !s.is_empty());
     let name = extract_fragment_name(&url, &format!("SSH-{server}"));
 
-    Ok(StandaloneNode::new(
+    let mut node = StandaloneNode::new(
         name,
         server,
         port,
@@ -1405,9 +1642,12 @@ fn parse_ssh(raw: &str) -> Result<StandaloneNode> {
             user,
             password,
             private_key,
+            private_key_passphrase,
             host_key,
         }),
-    ))
+    );
+    apply_dial_opt_params(&q, &mut node.dial_opts);
+    Ok(node)
 }
 
 fn json_non_empty_str(v: &serde_json::Value, key: &str) -> Option<String> {
@@ -1422,6 +1662,17 @@ fn json_non_empty_str(v: &serde_json::Value, key: &str) -> Option<String> {
         }
         Some(serde_json::Value::Number(n)) => Some(n.to_string()),
         _ => None,
+    }
+}
+
+fn json_bool(v: &serde_json::Value, key: &str) -> bool {
+    match v.get(key) {
+        Some(serde_json::Value::Bool(b)) => *b,
+        Some(serde_json::Value::Number(n)) => n.as_u64() == Some(1),
+        Some(serde_json::Value::String(s)) => {
+            matches!(s.trim().to_ascii_lowercase().as_str(), "1" | "true" | "yes")
+        }
+        _ => false,
     }
 }
 
@@ -1516,6 +1767,106 @@ fn push_common_tls_params(tls: &TlsSettings, params: &mut Vec<(String, String)>)
     }
 }
 
+fn push_dial_opt_params(opts: &NodeDialOptions, params: &mut Vec<(String, String)>) {
+    if opts.tfo {
+        params.push(("tfo".to_string(), "1".to_string()));
+    }
+    if opts.udp_over_tcp {
+        params.push(("uot".to_string(), "1".to_string()));
+    }
+    if opts.mux_enabled {
+        params.push(("mux".to_string(), "1".to_string()));
+        if let Some(proto) = &opts.mux_protocol
+            && !proto.is_empty()
+        {
+            params.push(("mux-proto".to_string(), proto.clone()));
+        }
+        if let Some(streams) = opts.mux_max_streams {
+            params.push(("mux-streams".to_string(), streams.to_string()));
+        }
+    }
+    if opts.ech_enabled {
+        params.push(("ech".to_string(), "1".to_string()));
+    }
+    if let Some(ech_cfg) = &opts.ech_config
+        && !ech_cfg.is_empty()
+    {
+        params.push(("ech-config".to_string(), ech_cfg.clone()));
+    }
+    if let Some(cert) = &opts.mtls_cert_pem
+        && !cert.is_empty()
+    {
+        params.push(("mtls-cert".to_string(), cert.clone()));
+    }
+    if let Some(key) = &opts.mtls_key_pem
+        && !key.is_empty()
+    {
+        params.push(("mtls-key".to_string(), key.clone()));
+    }
+}
+
+fn apply_dial_opt_params(q: &HashMap<String, String>, opts: &mut NodeDialOptions) {
+    if is_truthy(
+        q.get("tfo")
+            .or_else(|| q.get("fast-open"))
+            .or_else(|| q.get("tcp_fast_open")),
+    ) {
+        opts.tfo = true;
+    }
+    if is_truthy(
+        q.get("uot")
+            .or_else(|| q.get("udp_over_tcp"))
+            .or_else(|| q.get("udp-over-tcp")),
+    ) {
+        opts.udp_over_tcp = true;
+    }
+    if is_truthy(q.get("mux").or_else(|| q.get("smux"))) {
+        opts.mux_enabled = true;
+    }
+    if let Some(mp) = q
+        .get("mux-proto")
+        .or_else(|| q.get("mux_protocol"))
+        .or_else(|| q.get("smux-protocol"))
+        .filter(|s| !s.is_empty())
+    {
+        opts.mux_protocol = Some(mp.clone());
+        opts.mux_enabled = true;
+    }
+    if let Some(ms) = q
+        .get("mux-streams")
+        .or_else(|| q.get("mux_max_streams"))
+        .and_then(|v| v.parse::<u16>().ok())
+    {
+        opts.mux_max_streams = Some(ms);
+        opts.mux_enabled = true;
+    }
+    if is_truthy(q.get("ech")) {
+        opts.ech_enabled = true;
+    }
+    if let Some(ec) = q
+        .get("ech-config")
+        .or_else(|| q.get("ech_config"))
+        .filter(|s| !s.is_empty())
+    {
+        opts.ech_config = Some(ec.clone());
+        opts.ech_enabled = true;
+    }
+    if let Some(cert) = q
+        .get("mtls-cert")
+        .or_else(|| q.get("mtls_cert"))
+        .filter(|s| !s.is_empty())
+    {
+        opts.mtls_cert_pem = Some(cert.clone());
+    }
+    if let Some(key) = q
+        .get("mtls-key")
+        .or_else(|| q.get("mtls_key"))
+        .filter(|s| !s.is_empty())
+    {
+        opts.mtls_key_pem = Some(key.clone());
+    }
+}
+
 fn extract_host_port(url: &Url, default_port: u16) -> Result<(String, u16)> {
     let host = url
         .host_str()
@@ -1535,9 +1886,9 @@ fn extract_host_port(url: &Url, default_port: u16) -> Result<(String, u16)> {
 fn split_host_port_strict(hostport: &str, label: &str) -> Result<(String, u16)> {
     let trimmed = hostport.trim();
     let (host, port_str) = if let Some(rest) = trimmed.strip_prefix('[') {
-        let (h, p) = rest
-            .split_once("]:")
-            .ok_or_else(|| IrError::InvalidShareLink(format!("{label} IPv6 地址格式无效或缺少端口")))?;
+        let (h, p) = rest.split_once("]:").ok_or_else(|| {
+            IrError::InvalidShareLink(format!("{label} IPv6 地址格式无效或缺少端口"))
+        })?;
         (h.trim(), p.trim())
     } else {
         let (h, p) = trimmed
@@ -1568,10 +1919,28 @@ fn extract_fragment_name(url: &Url, fallback: &str) -> String {
         .unwrap_or_else(|| fallback.to_string())
 }
 
+/// Parses a raw RFC 3986 query string without converting literal `+` into space (`0x20`),
+/// preserving Base64 keys (`publickey`, `presharedkey`, `pbk`, `host_key`) intact.
+fn parse_raw_query(query: Option<&str>) -> Vec<(String, String)> {
+    let Some(qs) = query else {
+        return Vec::new();
+    };
+    let mut out = Vec::new();
+    for seg in qs.split('&') {
+        if seg.is_empty() {
+            continue;
+        }
+        let (raw_k, raw_v) = match seg.split_once('=') {
+            Some((k, v)) => (k, v),
+            None => (seg, ""),
+        };
+        out.push((percent_decode(raw_k), percent_decode(raw_v)));
+    }
+    out
+}
+
 fn query_map(url: &Url) -> HashMap<String, String> {
-    url.query_pairs()
-        .map(|(k, v)| (k.into_owned(), v.into_owned()))
-        .collect()
+    parse_raw_query(url.query()).into_iter().collect()
 }
 
 fn split_csv(val: Option<&String>) -> Vec<String> {
@@ -1590,7 +1959,7 @@ fn is_truthy(val: Option<&String>) -> bool {
         .unwrap_or(false)
 }
 
-fn parse_port_range(raw: &str) -> Option<PortHopping> {
+fn parse_port_range_with_interval(raw: &str, hop_interval_secs: u32) -> Option<PortHopping> {
     let (a, b) = raw.split_once('-').or_else(|| raw.split_once(':'))?;
     let start_port: u16 = a.trim().parse().ok()?;
     let end_port: u16 = b.trim().parse().ok()?;
@@ -1598,7 +1967,7 @@ fn parse_port_range(raw: &str) -> Option<PortHopping> {
         Some(PortHopping {
             start_port,
             end_port,
-            hop_interval_secs: 30,
+            hop_interval_secs,
         })
     } else {
         None
@@ -1643,12 +2012,14 @@ fn percent_decode(input: &str) -> String {
     percent_decode_str(input).decode_utf8_lossy().into_owned()
 }
 
+/// Encodes query parameters using strict RFC 3986 percent-encoding (`%20` for spaces, `%2B` for `+`),
+/// avoiding `application/x-www-form-urlencoded` `+` ambiguity.
 fn encode_query(params: &[(String, String)]) -> String {
-    let mut ser = url::form_urlencoded::Serializer::new(String::new());
-    for (k, v) in params {
-        ser.append_pair(k, v);
-    }
-    ser.finish()
+    params
+        .iter()
+        .map(|(k, v)| format!("{}={}", percent_encode(k), percent_encode(v)))
+        .collect::<Vec<_>>()
+        .join("&")
 }
 
 fn parse_ssr(raw: &str) -> Result<StandaloneNode> {
@@ -1708,29 +2079,35 @@ fn parse_ssr(raw: &str) -> Result<StandaloneNode> {
     let mut obfs_param = None;
     let mut protocol_param = None;
     let mut name = format!("SSR-{server}");
+    let mut raw_q_map = HashMap::new();
 
     if let Some(qs) = query_part {
-        // Parse manually with RFC 3986 percent_decode so `+` inside Base64 values is preserved.
-        for pair in qs.split('&') {
-            let Some((raw_k, raw_v)) = pair.split_once('=') else {
-                continue;
-            };
-            let k = percent_decode(raw_k);
-            let v = percent_decode(raw_v);
-            let decoded_val = decode_base64_flex(&v)
-                .ok()
-                .and_then(|b| String::from_utf8(b).ok())
-                .unwrap_or(v);
+        for (k, v) in parse_raw_query(Some(qs)) {
             match k.as_str() {
-                "obfsparam" if !decoded_val.is_empty() => obfs_param = Some(decoded_val),
-                "protoparam" if !decoded_val.is_empty() => protocol_param = Some(decoded_val),
-                "remarks" if !decoded_val.trim().is_empty() => name = decoded_val.trim().to_string(),
-                _ => {}
+                "obfsparam" | "protoparam" | "remarks" => {
+                    let decoded_val = decode_base64_flex(&v)
+                        .ok()
+                        .and_then(|b| String::from_utf8(b).ok())
+                        .unwrap_or(v);
+                    match k.as_str() {
+                        "obfsparam" if !decoded_val.is_empty() => obfs_param = Some(decoded_val),
+                        "protoparam" if !decoded_val.is_empty() => {
+                            protocol_param = Some(decoded_val);
+                        }
+                        "remarks" if !decoded_val.trim().is_empty() => {
+                            name = decoded_val.trim().to_string();
+                        }
+                        _ => {}
+                    }
+                }
+                _ => {
+                    raw_q_map.insert(k, v);
+                }
             }
         }
     }
 
-    Ok(StandaloneNode::new(
+    let mut node = StandaloneNode::new(
         name,
         server,
         port,
@@ -1742,11 +2119,13 @@ fn parse_ssr(raw: &str) -> Result<StandaloneNode> {
             obfs: obfs.to_string(),
             obfs_param,
         }),
-    ))
+    );
+    apply_dial_opt_params(&raw_q_map, &mut node.dial_opts);
+    Ok(node)
 }
 
 fn parse_snell(raw: &str) -> Result<StandaloneNode> {
-    let url = Url::parse(raw).map_err(|e| IrError::InvalidShareLink(e.to_string()))?;
+    let url = parse_url_with_flex_userinfo(raw)?;
     let (server, port) = extract_host_port(&url, 8388)?;
     let q = query_map(&url);
     let psk = {
@@ -1760,10 +2139,21 @@ fn parse_snell(raw: &str) -> Result<StandaloneNode> {
     if psk.is_empty() {
         return Err(IrError::InvalidShareLink("Snell 缺少 psk 密钥".to_string()));
     }
-    let version = q
-        .get("version")
-        .and_then(|v| v.parse::<u8>().ok())
-        .unwrap_or(4);
+    let version = match q.get("version") {
+        Some(v) => {
+            let parsed = v
+                .trim()
+                .parse::<u8>()
+                .map_err(|_| IrError::InvalidShareLink(format!("Snell 版本号无效: {v}")))?;
+            if !(3..=5).contains(&parsed) {
+                return Err(IrError::InvalidShareLink(format!(
+                    "Snell 仅支持 v3–v5，不支持 v{parsed}"
+                )));
+            }
+            parsed
+        }
+        None => 4,
+    };
     let obfs_mode = q.get("obfs").cloned().filter(|s| !s.is_empty());
     let obfs_host = q
         .get("obfs-host")
@@ -1771,7 +2161,7 @@ fn parse_snell(raw: &str) -> Result<StandaloneNode> {
         .cloned()
         .filter(|s| !s.is_empty());
     let name = extract_fragment_name(&url, &format!("Snell-{server}"));
-    Ok(StandaloneNode::new(
+    let mut node = StandaloneNode::new(
         name,
         server,
         port,
@@ -1781,7 +2171,9 @@ fn parse_snell(raw: &str) -> Result<StandaloneNode> {
             obfs_mode,
             obfs_host,
         }),
-    ))
+    );
+    apply_dial_opt_params(&q, &mut node.dial_opts);
+    Ok(node)
 }
 
 fn parse_hysteria1(raw: &str) -> Result<StandaloneNode> {
@@ -1790,7 +2182,7 @@ fn parse_hysteria1(raw: &str) -> Result<StandaloneNode> {
     } else {
         raw.to_string()
     };
-    let url = Url::parse(&normalized).map_err(|e| IrError::InvalidShareLink(e.to_string()))?;
+    let url = parse_url_with_flex_userinfo(&normalized)?;
     let (server, port) = extract_host_port(&url, 443)?;
     let q = query_map(&url);
     let auth_str = q
@@ -1822,12 +2214,20 @@ fn parse_hysteria1(raw: &str) -> Result<StandaloneNode> {
         server_name: sni,
         alpn: split_csv(q.get("alpn")),
         insecure: is_truthy(q.get("insecure").or_else(|| q.get("allowInsecure"))),
-        fingerprint: None,
-        cert_sha256_pin: None,
+        fingerprint: q
+            .get("fp")
+            .or_else(|| q.get("fingerprint"))
+            .cloned()
+            .filter(|s| !s.is_empty()),
+        cert_sha256_pin: q
+            .get("pinSHA256")
+            .or_else(|| q.get("pinsha256"))
+            .cloned()
+            .filter(|s| !s.is_empty()),
         reality: None,
     };
     let name = extract_fragment_name(&url, &format!("HY1-{server}"));
-    Ok(StandaloneNode::new(
+    let mut node = StandaloneNode::new(
         name,
         server,
         port,
@@ -1839,11 +2239,13 @@ fn parse_hysteria1(raw: &str) -> Result<StandaloneNode> {
             down_mbps,
             tls,
         }),
-    ))
+    );
+    apply_dial_opt_params(&q, &mut node.dial_opts);
+    Ok(node)
 }
 
 fn parse_mieru(raw: &str) -> Result<StandaloneNode> {
-    let url = Url::parse(raw).map_err(|e| IrError::InvalidShareLink(e.to_string()))?;
+    let url = parse_url_with_flex_userinfo(raw)?;
     let (server, port) = extract_host_port(&url, 2012)?;
     let username = percent_decode(url.username());
     let password = url.password().map(percent_decode).unwrap_or_default();
@@ -1862,7 +2264,7 @@ fn parse_mieru(raw: &str) -> Result<StandaloneNode> {
         .cloned()
         .filter(|s| !s.is_empty());
     let name = extract_fragment_name(&url, &format!("Mieru-{server}"));
-    Ok(StandaloneNode::new(
+    let mut node = StandaloneNode::new(
         name,
         server,
         port,
@@ -1873,5 +2275,7 @@ fn parse_mieru(raw: &str) -> Result<StandaloneNode> {
             multiplexing,
             port_range,
         }),
-    ))
+    );
+    apply_dial_opt_params(&q, &mut node.dial_opts);
+    Ok(node)
 }

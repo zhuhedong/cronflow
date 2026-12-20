@@ -925,3 +925,864 @@ rules:
         "/Applications/Google Chrome.app/Contents/MacOS/Google Chrome"
     ));
 }
+
+
+#[test]
+fn test_ir01_yaml_indentless_bomb_anchor_chars_and_post_budget() {
+    // 1. YAML 1.2 indentless block sequence nested alias bomb (indent == parent key indent)
+    let indentless_bomb = r#"
+a: &a
+- "seed"
+b: &b
+- *a
+- *a
+proxies: []
+"#;
+    assert!(
+        parse_subscription_full(indentless_bomb, "IndentlessBomb", None).is_err(),
+        "indentless sequence nested alias must be rejected pre-parse"
+    );
+
+    // 2. Anchor names with YAML 1.2 ns-anchor-char punctuation (`.` and `/`)
+    let punct_anchor_bomb = r#"
+a: &.root ["x", "y"]
+b: &/child [*.root, *.root]
+proxies: []
+"#;
+    assert!(
+        parse_subscription_full(punct_anchor_bomb, "PunctAnchorBomb", None).is_err(),
+        "nested anchor with '.' or '/' in name must be tracked and rejected"
+    );
+
+    // 3. Excessive nested flow depth (> 64)
+    let deep_flow = format!("proxies: {}1{}\n", "[".repeat(80), "]".repeat(80));
+    assert!(
+        parse_subscription_full(&deep_flow, "DeepFlow", None).is_err(),
+        "excessive YAML flow nesting depth must be rejected"
+    );
+
+    // 4. Legitimate single-level Clash merge key (`<<: *base`) must continue to work!
+    let valid_merge = r#"
+common: &base
+  type: trojan
+  server: edge.example.com
+  port: 443
+  password: "secret-trojan-password"
+  sni: edge.example.com
+proxies:
+  - name: "Merged-Trojan-01"
+    <<: *base
+  - name: "Merged-Trojan-02"
+    <<: *base
+    port: 8443
+"#;
+    let parsed = parse_subscription_full(valid_merge, "ValidMerge", None)
+        .expect("single-level Clash YAML anchor merge must succeed");
+    assert_eq!(parsed.nodes.len(), 2);
+    assert_eq!(parsed.nodes[0].name, "Merged-Trojan-01");
+    assert_eq!(parsed.nodes[1].port, 8443);
+}
+
+#[test]
+fn test_ir02_uri_base64_plus_and_slash_roundtrip() {
+    // 1. WireGuard share link with literal `+` and `/` in userinfo and query parameters
+    let wg_uri = "wireguard://abc+def/ghi=@203.0.113.10:51820?publickey=PUB+KEY/123=&presharedkey=PSK+KEY/456=&address=10.0.0.2/32#WG-PlusSlash";
+    let wg_node = parse_share_link(wg_uri).expect("parse wireguard URI with + and /");
+    if let ProtocolConfig::WireGuard(ref wg) = wg_node.protocol {
+        assert_eq!(wg.private_key, "abc+def/ghi=");
+        assert_eq!(wg.peer_public_key, "PUB+KEY/123=");
+        assert_eq!(wg.preshared_key.as_deref(), Some("PSK+KEY/456="));
+    } else {
+        panic!("expected WireGuard config");
+    }
+    let wg_exported = to_share_link(&wg_node).expect("export wireguard URI");
+    let wg_reparsed = parse_share_link(&wg_exported).expect("reparse wireguard URI");
+    assert_eq!(wg_node.protocol, wg_reparsed.protocol);
+
+    // 2. Shadowsocks-2022 raw userinfo with `+` and `/` in Base64 PSK
+    let ss2022_uri =
+        "ss://2022-blake3-aes-256-gcm:YWJj+ZGVm/Z2hpamtsbW5vcHFyc3R1dnd4eXo=@198.51.100.20:8388#SS2022-Slash";
+    let ss_node = parse_share_link(ss2022_uri).expect("parse ss2022 with + and / in key");
+    if let ProtocolConfig::Shadowsocks(ref ss) = ss_node.protocol {
+        assert_eq!(ss.password, "YWJj+ZGVm/Z2hpamtsbW5vcHFyc3R1dnd4eXo=");
+    } else {
+        panic!("expected Shadowsocks config");
+    }
+    let ss_exported = to_share_link(&ss_node).expect("export ss2022");
+    let ss_reparsed = parse_share_link(&ss_exported).expect("reparse ss2022");
+    assert_eq!(ss_node.protocol, ss_reparsed.protocol);
+
+    // 3. SIP002 Base64 userinfo whose encoded form contains `/` and `+` (`aes-128-gcm:aa?bb>`)
+    use base64::Engine as _;
+    let raw_userinfo = "aes-128-gcm:aa?bb>";
+    let b64_userinfo = base64::engine::general_purpose::STANDARD.encode(raw_userinfo);
+    assert!(
+        b64_userinfo.contains('/') && b64_userinfo.contains('+'),
+        "test vector must contain '/' and '+' in base64"
+    );
+    let sip002_uri = format!("ss://{}@198.51.100.21:8388#SIP002-Slash", b64_userinfo);
+    let sip_node = parse_share_link(&sip002_uri).expect("parse SIP002 with '/' in base64 userinfo");
+    if let ProtocolConfig::Shadowsocks(ref ss) = sip_node.protocol {
+        assert_eq!(ss.password, "aa?bb>");
+    } else {
+        panic!("expected Shadowsocks");
+    }
+
+    // 4. Deep link extraction preserves `+` inside percent-encoded subscription URL
+    let deep = "clash://install-config?url=https%3A%2F%2Fsub.example.com%2Fapi%3Ftoken%3Da%2Bb%26flag%3D1&name=PlusSub";
+    let url = extract_subscription_deep_link(deep).expect("extract deep link");
+    assert_eq!(url, "https://sub.example.com/api?token=a+b&flag=1");
+}
+
+#[test]
+fn test_ir03_ir05_ir09_vault_passphrase_permissions_and_backup_caps() {
+    let dir = tempdir().unwrap();
+
+    // 1. Passphrase-wrapped vault (.vault.enc) round-trip and wrong-passphrase rejection
+    assert!(
+        SecretVault::open_with_passphrase(dir.path(), "short77").is_err(),
+        "passphrase shorter than 8 chars must be rejected"
+    );
+    let vault1 = SecretVault::open_with_passphrase(dir.path(), "strong-vault-passphrase")
+        .expect("create passphrase-wrapped vault");
+    assert!(dir.path().join(".vault.enc").exists());
+    let ct = vault1
+        .encrypt_json("aad-node-1", &"node-secret-payload".to_string())
+        .expect("encrypt with passphrase vault");
+    assert!(
+        SecretVault::open_with_passphrase(dir.path(), "wrong-vault-passphrase").is_err(),
+        "wrong passphrase must fail authentication"
+    );
+    let vault2 = SecretVault::open_with_passphrase(dir.path(), "strong-vault-passphrase")
+        .expect("reopen passphrase-wrapped vault");
+    let pt: String = vault2
+        .decrypt_json("aad-node-1", &ct)
+        .expect("decrypt after reopen");
+    assert_eq!(pt, "node-secret-payload");
+
+    // 2. FileKeyProvider 0600 permissions & symlink rejection on Unix
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        let key_path = dir.path().join("raw.vault.key");
+        let fkp = FileKeyProvider::new(&key_path);
+        let _k = fkp.load_or_create_key().expect("create file key");
+        let mode = std::fs::metadata(&key_path).unwrap().permissions().mode() & 0o777;
+        assert_eq!(mode, 0o600, "vault key file must be chmod 0600");
+
+        let symlink_path = dir.path().join("symlink.vault.key");
+        std::os::unix::fs::symlink(&key_path, &symlink_path).unwrap();
+        let sym_provider = FileKeyProvider::new(&symlink_path);
+        assert!(
+            sym_provider.load_or_create_key().is_err(),
+            "FileKeyProvider must refuse symlinks"
+        );
+    }
+
+    // 3. EncryptedBackupFile min 8-char password & oversized ciphertext DoS cap
+    let empty_bundle = UnifiedIrBundle::default();
+    assert!(EncryptedBackupFile::seal(&empty_bundle, "1234567").is_err());
+    let mut backup = EncryptedBackupFile::seal(&empty_bundle, "12345678")
+        .expect("8-char backup password should succeed");
+    backup.ciphertext_hex = "aa".repeat(32 * 1024 * 1024 + 8); // > 64 MiB hex string
+    assert!(
+        backup.open("12345678").is_err(),
+        "oversized ciphertext_hex must be rejected before allocation"
+    );
+}
+
+#[test]
+fn test_ir04_debug_redaction_and_log_sanitizer() {
+    let mut vless = parse_share_link(
+        "vless://11111111-2222-3333-4444-555555555555@jp.example.com:443?security=reality&pbk=SUPER_SECRET_PBK&sid=deadbeef#JP",
+    )
+    .unwrap();
+    vless.reverse_hints.reality_private_key = Some("SUPER_SECRET_PRIV_KEY".to_string());
+    vless.dial_opts.mtls_key_pem = Some("SUPER_SECRET_MTLS_KEY".to_string());
+    vless.dial_opts.ech_config = Some("SUPER_SECRET_ECH_CFG".to_string());
+
+    let node_dbg = format!("{:?}", vless);
+    assert!(!node_dbg.contains("11111111-2222-3333-4444-555555555555"));
+    assert!(!node_dbg.contains("SUPER_SECRET_PBK"));
+    assert!(!node_dbg.contains("deadbeef"));
+    assert!(!node_dbg.contains("SUPER_SECRET_PRIV_KEY"));
+    assert!(!node_dbg.contains("SUPER_SECRET_MTLS_KEY"));
+    assert!(!node_dbg.contains("SUPER_SECRET_ECH_CFG"));
+
+    let sub = SubscriptionProfile::new("MySub", "https://sub.example.com/secret_token_999");
+    assert!(!format!("{:?}", sub).contains("secret_token_999"));
+
+    let mut webdav = WebDavConfig::default();
+    webdav.url = "https://user:webdav_pw@dav.example.com/sync?key=secret_q".to_string();
+    webdav.password = "webdav_pw_2".to_string();
+    let webdav_dbg = format!("{:?}", webdav);
+    assert!(!webdav_dbg.contains("webdav_pw"));
+    assert!(!webdav_dbg.contains("secret_q"));
+
+    let kp = RealityKeypair {
+        private_key: "REALITY_PRIV_SECRET_XYZ".to_string(),
+        public_key: "REALITY_PUB_VISIBLE".to_string(),
+    };
+    assert!(!format!("{:?}", kp).contains("REALITY_PRIV_SECRET_XYZ"));
+
+    let ipc_req = IpcRequest::AuthHello {
+        protocol_version: 1,
+        client_version: "0.1.2".to_string(),
+        dev_token: Some("SECRET_DEV_TOKEN_ABC".to_string()),
+    };
+    assert!(!format!("{:?}", ipc_req).contains("SECRET_DEV_TOKEN_ABC"));
+
+    let ipc_sub = IpcRequest::SubscriptionFetch {
+        url: "https://private-sub.example.com/tok_xyz".to_string(),
+        user_agent: "CoreFlow".to_string(),
+        group_name: "S".to_string(),
+        import_mode: SubscriptionImportMode::FullTopology,
+        pipeline: SubStorePipeline::default(),
+    };
+    assert!(!format!("{:?}", ipc_sub).contains("tok_xyz"));
+
+    // Log sanitizer: Rust Debug `Some("...")`, new secret keys, compressed/mapped IPv6, loopback preservation
+    let raw_log = r#"cfg { password: Some("rust_dbg_secret"), mtls_key_pem: "PEM_SECRET_1" } dial [2001:db8::]:443 from ::ffff:198.51.100.99 via 2606:4700::6810:85e5 local [::1]:1080 fe80::1"#;
+    let sanitized = sanitize_log_line(raw_log);
+    assert!(!sanitized.contains("rust_dbg_secret"));
+    assert!(!sanitized.contains("PEM_SECRET_1"));
+    assert!(!sanitized.contains("2001:db8::"));
+    assert!(!sanitized.contains("198.51.100.99"));
+    assert!(!sanitized.contains("2606:4700::6810:85e5"));
+    assert!(sanitized.contains("[::1]:1080"), "IPv6 loopback must not be redacted");
+    assert!(sanitized.contains("fe80::1"), "link-local IPv6 must not be redacted");
+}
+
+#[test]
+fn test_ir06_ir13_ir17_clash_group_materialization_and_substore_safety() {
+    let clash_yaml = r#"
+proxies:
+  - name: "香港 01"
+    type: trojan
+    server: hk1.example.com
+    port: 443
+    password: pw1
+  - name: "新加坡 01"
+    type: trojan
+    server: sg1.example.com
+    port: 443
+    password: pw2
+  - name: "新加坡 01"
+    type: trojan
+    server: sg2.example.com
+    port: 443
+    password: pw3
+  - name: "新加坡 01 #2"
+    type: trojan
+    server: sg3.example.com
+    port: 443
+    password: pw4
+  - name: "TFO-Test-A"
+    type: socks5
+    server: 198.51.100.50
+    port: 1080
+    tfo: false
+  - name: "TFO-Test-B"
+    type: socks5
+    server: 198.51.100.50
+    port: 1080
+    tfo: true
+
+proxy-groups:
+  - name: "HK-Auto"
+    type: url-test
+    include-all: true
+    filter: "^香港"
+  - name: "Static-Only"
+    type: select
+    proxies: ["新加坡 01"]
+    filter: ".*"
+  - name: "Empty-Mars"
+    type: select
+    include-all: true
+    filter: "^火星"
+"#;
+    let pipe = SubStorePipeline {
+        enabled: true,
+        auto_region_flag: true,
+        deduplicate: true,
+        ..Default::default()
+    };
+    let parsed = parse_subscription_full(clash_yaml, "RegionSub", Some(&pipe))
+        .expect("parse clash with Sub-Store auto_region_flag");
+
+    // 1. TFO-Test-A and TFO-Test-B have distinct dial_opts (tfo=false vs tfo=true), so neither is deduped away
+    assert_eq!(
+        parsed.nodes.iter().filter(|n| n.server == "198.51.100.50").count(),
+        2,
+        "deduplication must preserve nodes with distinct NodeDialOptions"
+    );
+
+    // 2. Duplicate disambiguation produces zero duplicate node names even when `#2` already existed
+    let mut unique_names = std::collections::HashSet::new();
+    for n in &parsed.nodes {
+        assert!(
+            unique_names.insert(n.name.clone()),
+            "duplicate node name after Sub-Store pipeline: {}",
+            n.name
+        );
+    }
+
+    // 3. `HK-Auto` (`^香港`) still resolves the renamed `"🇭🇰 香港 01"` node!
+    let hk_node = parsed
+        .nodes
+        .iter()
+        .find(|n| n.server == "hk1.example.com")
+        .unwrap();
+    assert!(hk_node.name.starts_with("🇭🇰 "));
+    let hk_group = parsed
+        .proxy_groups
+        .iter()
+        .find(|g| g.name == "HK-Auto")
+        .expect("HK-Auto must survive");
+    let hk_resolved = hk_group.resolve_matching_nodes(&parsed.nodes);
+    assert_eq!(hk_resolved, vec![hk_node.id]);
+
+    // 4. `Static-Only` (`!include_all_nodes`) only matches its explicit member, NOT global `all_nodes`
+    let static_group = parsed
+        .proxy_groups
+        .iter()
+        .find(|g| g.name == "Static-Only")
+        .unwrap();
+    let static_resolved = static_group.resolve_matching_nodes(&parsed.nodes);
+    assert_eq!(static_resolved.len(), 1);
+
+    // 5. `Empty-Mars` matched zero nodes and had zero sub-groups, so it was pruned
+    assert!(
+        parsed.proxy_groups.iter().all(|g| g.name != "Empty-Mars"),
+        "empty dynamic proxy group must be pruned"
+    );
+
+    // 6. Invalid PCRE lookaround in SubStorePipeline.include_regex is rejected & fails closed
+    let bad_pipe = SubStorePipeline {
+        enabled: true,
+        include_regex: "(?<=hk)01".to_string(),
+        ..Default::default()
+    };
+    assert!(bad_pipe.validate_regexes().is_err());
+    assert!(parse_subscription_full(clash_yaml, "BadPipe", Some(&bad_pipe)).is_err());
+    assert!(
+        apply_substore_pipeline(parsed.nodes.clone(), &bad_pipe).is_empty(),
+        "apply_substore_pipeline must fail closed on invalid include_regex"
+    );
+}
+
+#[test]
+fn test_ir07_ir15_reverse_export_completeness() {
+    // 1. Sing-box Reality split `reality_handshake_dest = "handshake.example.com:8443"` while keeping SNI
+    let mut vless = parse_share_link(
+        "vless://11111111-2222-3333-4444-555555555555@203.0.113.5:443?security=reality&sni=sni.example.com&pbk=pub#RealitySplit",
+    )
+    .unwrap();
+    vless.reverse_hints.reality_handshake_dest = Some("handshake.example.com:8443".to_string());
+    let sb_vless = export_vps_server_config(&vless, ServerExportTarget::SingBoxJson).unwrap();
+    let sb_json: serde_json::Value = serde_json::from_str(&sb_vless.server_config).unwrap();
+    assert_eq!(sb_json["inbounds"][0]["tls"]["server_name"], "sni.example.com");
+    assert_eq!(
+        sb_json["inbounds"][0]["tls"]["reality"]["handshake"]["server"],
+        "handshake.example.com"
+    );
+    assert_eq!(
+        sb_json["inbounds"][0]["tls"]["reality"]["handshake"]["server_port"],
+        8443
+    );
+
+    // 2. Custom TLS cert/key paths dynamically mounted in docker_compose + Xray XHTTP warning on SingBox
+    let mut trojan_xhttp = parse_share_link(
+        "trojan://pw@trojan.example.com:443?security=tls&type=xhttp&path=/xh#TrojanXhttp",
+    )
+    .unwrap();
+    trojan_xhttp.reverse_hints.tls_cert_path = Some("/srv/custom-certs/fullchain.pem".to_string());
+    trojan_xhttp.reverse_hints.tls_key_path = Some("/srv/custom-certs/privkey.pem".to_string());
+    let sb_trojan = export_vps_server_config(&trojan_xhttp, ServerExportTarget::SingBoxJson).unwrap();
+    assert!(
+        sb_trojan
+            .docker_compose
+            .contains("/srv/custom-certs:/srv/custom-certs:ro"),
+        "custom TLS directory must be volume-mounted in docker-compose.yml"
+    );
+    assert!(
+        sb_trojan.warnings.iter().any(|w| w.contains("XHTTP") || w.contains("xhttp")),
+        "sing-box reverse export must warn when degrading XHTTP transport"
+    );
+
+    // 3. SOCKS5 over TLS exported in XrayJson + explicit warning in SingBoxJson
+    let mut socks_tls = parse_share_link("socks5://u:p@socks.example.com:1080#SocksTLS").unwrap();
+    if let ProtocolConfig::Socks5(ref mut cfg) = socks_tls.protocol {
+        cfg.tls = Some(TlsSettings {
+            enabled: true,
+            server_name: Some("socks.example.com".to_string()),
+            ..Default::default()
+        });
+    }
+    let xray_socks = export_vps_server_config(&socks_tls, ServerExportTarget::XrayJson).unwrap();
+    let xray_socks_json: serde_json::Value = serde_json::from_str(&xray_socks.server_config).unwrap();
+    assert_eq!(xray_socks_json["inbounds"][0]["streamSettings"]["security"], "tls");
+    let sb_socks = export_vps_server_config(&socks_tls, ServerExportTarget::SingBoxJson).unwrap();
+    assert!(!sb_socks.warnings.is_empty());
+
+    // 4. WireGuard reverse export to XrayJson
+    let wg = parse_share_link(
+        "wireguard://cHJpdktleTEyMzQ1Njc4OTAxMjM0NTY3ODkwMTI=@203.0.113.8:51820?publickey=cHViS2V5MTIzNDU2Nzg5MDEyMzQ1Njc4OTAxMjM=&address=10.0.0.2/32#WG-Xray",
+    )
+    .unwrap();
+    let xray_wg = export_vps_server_config(&wg, ServerExportTarget::XrayJson).unwrap();
+    let xray_wg_json: serde_json::Value = serde_json::from_str(&xray_wg.server_config).unwrap();
+    assert_eq!(xray_wg_json["inbounds"][0]["protocol"], "wireguard");
+
+    // 5. Hysteria2 bandwidth caps & TUIC zero_rtt_handshake
+    let mut hy2 = parse_share_link("hysteria2://pw@hy2.example.com:443#HY2-BW").unwrap();
+    if let ProtocolConfig::Hysteria2(ref mut cfg) = hy2.protocol {
+        cfg.up_mbps = Some(120);
+        cfg.down_mbps = Some(600);
+    }
+    let hy2_yaml = export_vps_server_config(&hy2, ServerExportTarget::Hysteria2Yaml).unwrap();
+    assert!(hy2_yaml.server_config.contains("120 mbps"));
+    assert!(hy2_yaml.server_config.contains("600 mbps"));
+    let hy2_sb = export_vps_server_config(&hy2, ServerExportTarget::SingBoxJson).unwrap();
+    assert!(hy2_sb.server_config.contains("\"up_mbps\": 120"));
+    assert!(hy2_sb.server_config.contains("\"down_mbps\": 600"));
+
+    let mut tuic = parse_share_link(
+        "tuic://11111111-2222-3333-4444-555555555555:pw@tuic.example.com:443#TUIC-0RTT",
+    )
+    .unwrap();
+    if let ProtocolConfig::TuicV5(ref mut cfg) = tuic.protocol {
+        cfg.zero_rtt = true;
+    }
+    let tuic_sb = export_vps_server_config(&tuic, ServerExportTarget::SingBoxJson).unwrap();
+    assert!(tuic_sb.server_config.contains("\"zero_rtt_handshake\": true"));
+}
+
+#[test]
+fn test_ir08_ir12_storage_cascades_chain_transport_and_wal_concurrency() {
+    let dir = tempdir().unwrap();
+    let db_path = dir.path().join("cascade.db");
+    let vault = SecretVault::from_provider(&InMemoryKeyProvider::random()).unwrap();
+    let store = CoreFlowStore::open_with_vault(&db_path, vault).unwrap();
+
+    let http_relay = parse_share_link("http://u:p@relay.example.com:8080#HttpRelay").unwrap();
+    let hy2_exit = parse_share_link("hysteria2://pw@hy2.example.com:443#Hy2Exit").unwrap();
+    let trojan_relay = parse_share_link("trojan://pw@tr.example.com:443#TrojanRelay").unwrap();
+    let vless_exit = parse_share_link(
+        "vless://11111111-2222-3333-4444-555555555555@vl.example.com:443#VlessExit",
+    )
+    .unwrap();
+    let standalone_extra = parse_share_link("socks5://u:p@extra.example.com:1080#Extra").unwrap();
+
+    store
+        .upsert_nodes_batch(&[
+            http_relay.clone(),
+            hy2_exit.clone(),
+            trojan_relay.clone(),
+            vless_exit.clone(),
+            standalone_extra.clone(),
+        ])
+        .unwrap();
+
+    // 1. Reject TCP-only HTTP proxy relay dialing QUIC Hysteria2 exit
+    let bad_chain = ProxyChain::new("Bad-HTTP-Over-QUIC", vec![http_relay.id, hy2_exit.id]);
+    assert!(
+        store.upsert_chain(&bad_chain).is_err(),
+        "UDP/QUIC hop behind TCP-only HTTP proxy must be rejected"
+    );
+
+    // 2. Valid multi-hop chain + group + app_rules + traffic_rules -> test cascade cleanups
+    let good_chain = ProxyChain::new("Good-Chain", vec![trojan_relay.id, vless_exit.id]);
+    store.upsert_chain(&good_chain).unwrap();
+
+    let mut group = ProxyGroup::new(
+        "Cascade-Group",
+        ProxyGroupKind::Select,
+        vec![trojan_relay.id, standalone_extra.id],
+    );
+    group.selected = Some(OutboundTarget::Chain(good_chain.id));
+    store.upsert_proxy_group(&group).unwrap();
+
+    let app_node_rule = AppRule::new(
+        "NodePolicy",
+        AppMatcher::ProcessName("curl".to_string()),
+        OutboundTarget::Node(standalone_extra.id),
+    );
+    let app_chain_rule = AppRule::new(
+        "ChainPolicy",
+        AppMatcher::ProcessName("git".to_string()),
+        OutboundTarget::Chain(good_chain.id),
+    );
+    let app_group_rule = AppRule::new(
+        "GroupPolicy",
+        AppMatcher::ProcessName("brew".to_string()),
+        OutboundTarget::Group(group.id),
+    );
+    store.upsert_app_rule(&app_node_rule).unwrap();
+    store.upsert_app_rule(&app_chain_rule).unwrap();
+    store.upsert_app_rule(&app_group_rule).unwrap();
+
+    let tr_chain = TrafficRule::new(
+        TrafficRuleKind::DomainSuffix,
+        "chain.internal",
+        OutboundTarget::Chain(good_chain.id),
+    );
+    let tr_group = TrafficRule::new(
+        TrafficRuleKind::DomainSuffix,
+        "group.internal",
+        OutboundTarget::Group(group.id),
+    );
+    store.upsert_traffic_rules_batch(&[tr_chain.clone(), tr_group.clone()]).unwrap();
+
+    let mut rt_cfg = store.load_runtime_config().unwrap();
+    rt_cfg.webdav.url = "https://dav.example.com/private-backup-folder".to_string();
+    rt_cfg.default_outbound = OutboundTarget::Group(group.id);
+    store.save_runtime_config(&rt_cfg).unwrap();
+
+    // Verify WebDAV URL without `@` or `?` is still encrypted at rest in SQLite
+    let raw_conn = Connection::open(&db_path).unwrap();
+    let raw_rt_json: String = raw_conn
+        .query_row(
+            "SELECT value_json FROM runtime_settings WHERE key = 'runtime_config'",
+            [],
+            |r| r.get(0),
+        )
+        .unwrap();
+    assert!(!raw_rt_json.contains("private-backup-folder"));
+    assert_eq!(
+        store.load_runtime_config().unwrap().webdav.url,
+        "https://dav.example.com/private-backup-folder"
+    );
+
+    // Batch delete `[trojan_relay.id, standalone_extra.id]`:
+    // `trojan_relay.id` is protected by `good_chain`, while `standalone_extra.id` is deleted & cascaded!
+    let skipped = store
+        .delete_nodes_batch(&[trojan_relay.id, standalone_extra.id])
+        .unwrap();
+    assert_eq!(skipped, vec![trojan_relay.id]);
+    let g_after_node_del = store
+        .list_proxy_groups()
+        .unwrap()
+        .into_iter()
+        .find(|g| g.id == group.id)
+        .unwrap();
+    assert_eq!(g_after_node_del.members, vec![trojan_relay.id]);
+    let app_rules_after_node = store.list_app_rules().unwrap();
+    assert_eq!(
+        app_rules_after_node
+            .iter()
+            .find(|r| r.id == app_node_rule.id)
+            .unwrap()
+            .target,
+        OutboundTarget::DefaultOutbound,
+        "deleted node target in AppRule must reset to DefaultOutbound"
+    );
+
+    // Delete `good_chain` -> cascades out of `group.selected`, `AppRule`, and `TrafficRule`
+    store.delete_chain(good_chain.id).unwrap();
+    let g_after_chain_del = store
+        .list_proxy_groups()
+        .unwrap()
+        .into_iter()
+        .find(|g| g.id == group.id)
+        .unwrap();
+    assert!(g_after_chain_del.selected.is_none());
+    assert_eq!(
+        store
+            .list_app_rules()
+            .unwrap()
+            .into_iter()
+            .find(|r| r.id == app_chain_rule.id)
+            .unwrap()
+            .target,
+        OutboundTarget::DefaultOutbound
+    );
+    assert_eq!(store.list_traffic_rules().unwrap().len(), 1);
+
+    // Delete `group` -> cascades out of `AppRule`, `TrafficRule`, and `runtime.default_outbound`
+    store.delete_proxy_group(group.id).unwrap();
+    assert!(store.list_traffic_rules().unwrap().is_empty());
+    assert_eq!(
+        store.load_runtime_config().unwrap().default_outbound,
+        OutboundTarget::Direct
+    );
+
+    // 3. `delete_subscription_with_children(sub_id, true)` cleans up child nodes, secrets, and groups
+    let sub = SubscriptionProfile::new("ChildCleanupSub", "https://sub.example.com/v1?tok=123");
+    store.upsert_subscription(&sub).unwrap();
+    let mut sub_node = parse_share_link("trojan://subpw@subnode.example.com:443#SubNode").unwrap();
+    sub_node.source_sub_id = Some(sub.id);
+    store.upsert_node(&sub_node).unwrap();
+    let mut sub_grp = ProxyGroup::new("SubGroup", ProxyGroupKind::Select, vec![sub_node.id]);
+    sub_grp.source_sub_id = Some(sub.id);
+    store.upsert_proxy_group(&sub_grp).unwrap();
+
+    let skipped_sub_nodes = store
+        .delete_subscription_with_children(sub.id, true)
+        .unwrap();
+    assert!(skipped_sub_nodes.is_empty());
+    assert!(store.list_nodes().unwrap().iter().all(|n| n.id != sub_node.id));
+    assert!(store.list_proxy_groups().unwrap().is_empty());
+    assert!(store.list_subscriptions().unwrap().is_empty());
+
+    // 4. `upsert_core_binary` resets `is_active` on sibling records of the same engine kind
+    let bin1 = CoreBinary {
+        id: uuid::Uuid::now_v7(),
+        kind: CoreKind::SingBox,
+        version: "1.10.0".to_string(),
+        arch: CoreBinary::current_arch().to_string(),
+        sha256: "aaa".to_string(),
+        binary_path: "/tmp/sb-1.10".to_string(),
+        is_active: true,
+        installed_at: chrono::Utc::now(),
+    };
+    let bin2 = CoreBinary {
+        id: uuid::Uuid::now_v7(),
+        kind: CoreKind::SingBox,
+        version: "1.11.0".to_string(),
+        arch: CoreBinary::current_arch().to_string(),
+        sha256: "bbb".to_string(),
+        binary_path: "/tmp/sb-1.11".to_string(),
+        is_active: true,
+        installed_at: chrono::Utc::now(),
+    };
+    store.upsert_core_binary(&bin1).unwrap();
+    store.upsert_core_binary(&bin2).unwrap();
+    let active_bins: Vec<_> = store
+        .list_core_binaries()
+        .unwrap()
+        .into_iter()
+        .filter(|b| b.kind == CoreKind::SingBox && b.is_active)
+        .collect();
+    assert_eq!(active_bins.len(), 1);
+    assert_eq!(active_bins[0].version, "1.11.0");
+
+    // 5. `latency_history` pruning caps total rows at MAX_LATENCY_HISTORY_ROWS (5,000)
+    let now = chrono::Utc::now();
+    let batch: Vec<(&StandaloneNode, chrono::DateTime<chrono::Utc>)> =
+        (0..5_050).map(|_| (&trojan_relay, now)).collect();
+    store.record_probe_results_batch(&batch).unwrap();
+    let hist_count: i64 = raw_conn
+        .query_row("SELECT COUNT(*) FROM latency_history", [], |r| r.get(0))
+        .unwrap();
+    assert_eq!(hist_count, 5_000);
+}
+
+#[test]
+fn test_ir10_ir11_ir14_ir16_protocols_dial_opts_rules_and_ipc_contracts() {
+    // 1. URI round-trips: NodeDialOptions, TUIC disable_sni & fp, SSH passphrase, HY2 hop-interval,
+    //    VMess pinSHA256, Hysteria1 alpn/fp/pinSHA256, Trojan security=none & reality, Snell version bounds
+    let mut tuic = parse_share_link(
+        "tuic://11111111-2222-3333-4444-555555555555:pw@tuic.example.com:443?disable_sni=1&fp=safari&tfo=1&uot=1&mux=1&mux_protocol=h2mux&mux_max_streams=8#TUIC-Full",
+    )
+    .unwrap();
+    tuic.dial_opts.mtls_cert_pem = Some("CERT_PEM".to_string());
+    tuic.dial_opts.mtls_key_pem = Some("KEY_PEM".to_string());
+    tuic.dial_opts.ech_enabled = true;
+    tuic.dial_opts.ech_config = Some("ECH_B64".to_string());
+    if let ProtocolConfig::TuicV5(ref cfg) = tuic.protocol {
+        assert!(cfg.disable_sni);
+        assert_eq!(cfg.tls.fingerprint.as_deref(), Some("safari"));
+    }
+    let tuic_re = parse_share_link(&to_share_link(&tuic).unwrap()).unwrap();
+    assert_eq!(tuic.protocol, tuic_re.protocol);
+    assert_eq!(tuic.dial_opts, tuic_re.dial_opts);
+
+    let ssh_uri = "ssh://root@203.0.113.77:2222?private_key=SSH_KEY_PEM&private_key_passphrase=KEY_PASS_99#SSH-Passphrase";
+    let ssh_node = parse_share_link(ssh_uri).unwrap();
+    let (scrubbed_ssh, ssh_secrets) = ssh_node.split_for_storage();
+    if let ProtocolConfig::Ssh(ref cfg) = scrubbed_ssh.protocol {
+        assert!(
+            cfg.private_key_passphrase.is_none(),
+            "SSH passphrase must be scrubbed from public JSON"
+        );
+    }
+    let mut rehydrated_ssh = scrubbed_ssh;
+    rehydrated_ssh.rehydrate_secrets(ssh_secrets);
+    assert_eq!(ssh_node.protocol, rehydrated_ssh.protocol);
+    let ssh_re = parse_share_link(&to_share_link(&ssh_node).unwrap()).unwrap();
+    assert_eq!(ssh_node.protocol, ssh_re.protocol);
+
+    let hy2_hop = parse_share_link(
+        "hysteria2://pw@hy2.example.com:443?mport=20000-20500&hop-interval=45#HY2-Hop",
+    )
+    .unwrap();
+    if let ProtocolConfig::Hysteria2(ref cfg) = hy2_hop.protocol {
+        assert_eq!(cfg.port_hopping.as_ref().unwrap().hop_interval_secs, 45);
+    }
+    assert_eq!(
+        hy2_hop.protocol,
+        parse_share_link(&to_share_link(&hy2_hop).unwrap()).unwrap().protocol
+    );
+
+    let trojan_plain =
+        parse_share_link("trojan://pw@plain.example.com:80?security=none#TrojanPlain").unwrap();
+    if let ProtocolConfig::Trojan(ref cfg) = trojan_plain.protocol {
+        assert!(!cfg.tls.enabled);
+    }
+    assert_eq!(
+        trojan_plain.protocol,
+        parse_share_link(&to_share_link(&trojan_plain).unwrap())
+            .unwrap()
+            .protocol
+    );
+
+    assert!(parse_share_link("snell://psk@1.2.3.4:443?version=4#SnellV4").is_ok());
+    assert!(parse_share_link("snell://psk@1.2.3.4:443?version=2#SnellV2").is_err());
+    assert!(parse_share_link("snell://psk@1.2.3.4:443?version=6#SnellV6").is_err());
+
+    // 2. Clash/Mihomo completeness: `.mrs?token=1`, inline/file rule-providers, PROCESS-NAME/PATH,
+    //    DOMAIN-WILDCARD, IP-SUFFIX, `,src` source_match, `PASS` rule skip, malformed AND skip, load-balance strategy
+    let mihomo_yaml = r#"
+proxies:
+  - name: "Mieru-UDP"
+    type: mieru
+    server: mieru.example.com
+    port: 20000
+    port-range: "20000-20050"
+    transport: UDP
+    username: u1
+    password: p1
+    tfo: true
+
+proxy-groups:
+  - name: "LB-Group"
+    type: load-balance
+    strategy: consistent-hashing
+    proxies: ["Mieru-UDP"]
+
+rule-providers:
+  remote_mrs:
+    type: http
+    behavior: domain
+    url: "https://rules.example.com/geosite-cn.mrs?token=abc123"
+  inline_rules:
+    type: inline
+    behavior: classical
+    payload:
+      - "DOMAIN-SUFFIX,internal.corp"
+  local_file:
+    type: file
+    behavior: ipcidr
+    path: "./rules/private.yaml"
+
+rules:
+  - DOMAIN-WILDCARD,*.dev.example.*,LB-Group
+  - IP-SUFFIX,8.8.8.8/24,LB-Group,no-resolve
+  - PROCESS-NAME,curl,DIRECT
+  - PROCESS-PATH,/usr/bin/ssh,DIRECT
+  - GEOIP,CN,DIRECT,src,no-resolve
+  - DST-PORT,22,PASS
+  - AND,((NETWORK,tcp),(DST-PORT,443),BROKEN_UNCLOSED,LB-Group
+  - MATCH,LB-Group
+"#;
+    let parsed = parse_subscription_full(mihomo_yaml, "MihomoFull", None).unwrap();
+    assert_eq!(parsed.nodes.len(), 1);
+    assert!(parsed.nodes[0].dial_opts.tfo);
+    if let ProtocolConfig::Mieru(ref m) = parsed.nodes[0].protocol {
+        assert_eq!(m.port_range.as_deref(), Some("20000-20050"));
+    }
+    assert_eq!(
+        parsed.proxy_groups[0].load_balance_strategy.as_deref(),
+        Some("consistent-hashing")
+    );
+
+    let mrs_rp = parsed
+        .rule_providers
+        .iter()
+        .find(|p| p.name == "remote_mrs")
+        .unwrap();
+    assert_eq!(
+        mrs_rp.format, "mrs",
+        ".mrs URL with query string must infer mrs format"
+    );
+
+    let inline_rp = parsed
+        .rule_providers
+        .iter()
+        .find(|p| p.name == "inline_rules")
+        .unwrap();
+    assert_eq!(inline_rp.format, "inline");
+    assert_eq!(inline_rp.inline_payload, vec!["DOMAIN-SUFFIX,internal.corp"]);
+
+    let file_rp = parsed
+        .rule_providers
+        .iter()
+        .find(|p| p.name == "local_file")
+        .unwrap();
+    assert_eq!(file_rp.file_path.as_deref(), Some("./rules/private.yaml"));
+    let stem = RuleProvider::new_inline("../evil/../../name", "domain", vec![]).sanitized_stem();
+    assert!(!stem.contains('/') && !stem.contains("..") && stem.starts_with("evil") && stem.ends_with("name"));
+
+    assert_eq!(
+        parsed.traffic_rules.len(),
+        5,
+        "PASS and malformed AND must be skipped while MATCH maps to default_target"
+    );
+    assert_eq!(
+        parsed.default_target,
+        Some(OutboundTarget::Group(parsed.proxy_groups[0].id))
+    );
+    assert_eq!(parsed.traffic_rules[0].kind, TrafficRuleKind::DomainWildcard);
+    assert_eq!(parsed.traffic_rules[1].kind, TrafficRuleKind::IpSuffix);
+    assert_eq!(parsed.traffic_rules[2].kind, TrafficRuleKind::ProcessName);
+    assert_eq!(parsed.traffic_rules[3].kind, TrafficRuleKind::ProcessPath);
+    assert_eq!(parsed.traffic_rules[4].kind, TrafficRuleKind::GeoIp);
+    assert!(parsed.traffic_rules[4].source_match);
+    assert!(parsed.traffic_rules[4].no_resolve);
+
+    // 3. Wave 2 / Wave 3 IPC contracts & backwards compatibility
+    assert_eq!(MAX_IPC_FRAME_BYTES, 32 * 1024 * 1024);
+
+    let select_req = IpcRequest::SelectProxyGroup {
+        group_id: uuid::Uuid::now_v7(),
+        target: OutboundTarget::Direct,
+        bundle: None,
+    };
+    let select_json = serde_json::to_string(&select_req).unwrap();
+    assert!(
+        !select_json.contains("\"bundle\""),
+        "None bundle must be omitted on wire for fast lightweight switching"
+    );
+    let select_back: IpcRequest = serde_json::from_str(&select_json).unwrap();
+    assert!(matches!(
+        select_back,
+        IpcRequest::SelectProxyGroup { bundle: None, .. }
+    ));
+
+    // Legacy SubscribeTelemetry `{enable_logs: true}` defaults `enable_traffic` and `enable_connections` to `true`
+    let legacy_sub: IpcRequest = serde_json::from_str(
+        r#"{"method":"subscribe_telemetry","params":{"enable_logs":true}}"#,
+    )
+    .unwrap();
+    assert!(matches!(
+        legacy_sub,
+        IpcRequest::SubscribeTelemetry {
+            enable_logs: true,
+            enable_connections: true,
+            enable_traffic: true,
+        }
+    ));
+
+    let shutdown_json = serde_json::to_string(&IpcRequest::DaemonShutdown).unwrap();
+    assert!(matches!(
+        serde_json::from_str::<IpcRequest>(&shutdown_json).unwrap(),
+        IpcRequest::DaemonShutdown
+    ));
+
+    let toggle_json =
+        serde_json::to_string(&IpcRequest::MitmCaptureToggle { enabled: true }).unwrap();
+    assert!(matches!(
+        serde_json::from_str::<IpcRequest>(&toggle_json).unwrap(),
+        IpcRequest::MitmCaptureToggle { enabled: true }
+    ));
+
+    let legacy_ca: MitmCaInfo = serde_json::from_str(
+        r#"{"cert_path":"/tmp/ca.pem","fingerprint_sha256":"AA","trust_command":"trust"}"#,
+    )
+    .unwrap();
+    assert_eq!(legacy_ca.untrust_command, "");
+    assert!(!legacy_ca.system_trusted);
+    assert!(!legacy_ca.capture_enabled);
+}

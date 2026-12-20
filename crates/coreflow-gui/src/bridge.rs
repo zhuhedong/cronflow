@@ -1,19 +1,21 @@
 use std::collections::HashMap;
 use std::fs;
 use std::io::Write;
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
+use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::Duration;
 
 use chrono::Utc;
 use coreflow_ir::{
-    AppUpdateStatus, AuditSnapshot, CompiledConfigPreview, CoreBinary, CoreFlowStore, CoreKind,
-    EncryptedBackupFile, FetchedSubscription, IPC_PROTOCOL_VERSION, InstalledAppInfo,
-    IpIntelReport, IpcEvent, IpcFrame, IpcRequest, IpcResponseData, IpcResult, MAX_IPC_FRAME_BYTES,
-    MitmCaInfo, NetworkGuardStatus, NodeId, OutboundTarget, ProbeResult, RuleProvider,
-    ServiceCapabilities, ServiceStatus, SubId, SubStorePipeline, SubscriptionImportMode,
-    UnifiedIrBundle, WebDavConfig, WebDavSyncDirection, WebDavSyncResult, apply_substore_pipeline,
-    normalize_ruleset_format, parse_subscription_full, parse_subscription_payload,
-    sanitize_ruleset_stem,
+    AppUpdateStatus, AuditSnapshot, ChainId, CompiledConfigPreview, CoreBinary, CoreFlowStore,
+    CoreKind, EncryptedBackupFile, FetchedSubscription, GroupId, IPC_PROTOCOL_VERSION,
+    InstalledAppInfo, IpIntelReport, IpcEvent, IpcFrame, IpcRequest, IpcResponseData, IpcResult,
+    MAX_IPC_FRAME_BYTES, MitmCaInfo, NetworkGuardStatus, NodeId, OutboundTarget, ProbeResult,
+    RuleProvider, RunningProcessInfo, ServiceCapabilities, ServiceStatus, SubId, SubStorePipeline,
+    SubscriptionImportMode, UnifiedIrBundle, WebDavConfig, WebDavSyncDirection, WebDavSyncResult,
+    apply_substore_pipeline, normalize_ruleset_format, parse_subscription_full,
+    parse_subscription_payload, sanitize_ruleset_stem,
 };
 #[cfg(unix)]
 use coreflow_ir::DEFAULT_MACOS_SOCKET_PATH;
@@ -32,8 +34,17 @@ use zeroize::Zeroizing;
 pub enum GuiCommand {
     BootstrapScan,
     ScanInstalledApps,
+    ScanRunningProcesses,
+    SetLaunchAtLogin(bool),
+    ReloadCustomThemes,
+    ExportTextFile {
+        path: PathBuf,
+        content: String,
+        private_mode: bool,
+        success_prefix: String,
+    },
     ExportLocalBackup {
-        bundle: UnifiedIrBundle,
+        bundle: Box<UnifiedIrBundle>,
         password: Zeroizing<String>,
     },
     RestoreLocalBackup {
@@ -41,7 +52,7 @@ pub enum GuiCommand {
         custom_path: String,
     },
     WebDavUploadBundle {
-        bundle: UnifiedIrBundle,
+        bundle: Box<UnifiedIrBundle>,
         config: WebDavConfig,
         backup_password: Zeroizing<String>,
     },
@@ -49,20 +60,28 @@ pub enum GuiCommand {
         payload_json: String,
         backup_password: Zeroizing<String>,
     },
-    StartProxy(UnifiedIrBundle),
-    ReloadProxy(UnifiedIrBundle),
+    StartProxy(Box<UnifiedIrBundle>),
+    ReloadProxy(Box<UnifiedIrBundle>),
+    ReloadProxyImmediate(Box<UnifiedIrBundle>),
     SelectProxyGroup {
-        group_id: coreflow_ir::GroupId,
+        group_id: GroupId,
         target: OutboundTarget,
-        bundle: UnifiedIrBundle,
+        bundle: Option<Box<UnifiedIrBundle>>,
+        fallback_bundle: Box<UnifiedIrBundle>,
     },
     StopProxy,
-    StopProxyAndWait(flume::Sender<()>),
+    ShutdownForQuit {
+        stop_proxy: bool,
+        shutdown_user_daemon: bool,
+        ack: flume::Sender<()>,
+    },
     RefreshStatus,
     ProbeTcping(Vec<(NodeId, String, u16)>),
     ProbeUrlTest {
-        bundle: UnifiedIrBundle,
+        bundle: Option<Box<UnifiedIrBundle>>,
         node_ids: Vec<NodeId>,
+        chain_ids: Vec<ChainId>,
+        test_url: String,
     },
     ListCores,
     DownloadCore {
@@ -81,7 +100,7 @@ pub enum GuiCommand {
         user_agent: String,
         group_name: String,
         import_mode: SubscriptionImportMode,
-        pipeline: SubStorePipeline,
+        pipeline: Box<SubStorePipeline>,
     },
     WebDavSync {
         direction: WebDavSyncDirection,
@@ -89,12 +108,15 @@ pub enum GuiCommand {
         payload_json: Option<String>,
     },
     PreviewCompiledConfig {
-        bundle: UnifiedIrBundle,
+        bundle: Box<UnifiedIrBundle>,
         target_core: CoreKind,
     },
     RequestAuditSnapshot,
     MitmStatusOrGenerateCa {
         regenerate: bool,
+    },
+    MitmCaptureToggle {
+        enabled: bool,
     },
     RefreshRuleProviders {
         providers: Vec<RuleProvider>,
@@ -107,6 +129,11 @@ pub enum GuiCommand {
     SetupPrivilegedDaemon {
         install: bool,
     },
+    SubscribeTelemetry {
+        enable_logs: bool,
+        enable_connections: bool,
+        enable_traffic: bool,
+    },
 }
 
 #[derive(Debug, Clone)]
@@ -117,6 +144,12 @@ pub enum BridgeMessage {
         audit_env: AuditSnapshot,
     },
     InstalledAppsScanned(Vec<InstalledAppInfo>),
+    RunningProcessesScanned(Vec<RunningProcessInfo>),
+    LaunchAtLoginUpdated {
+        enabled: bool,
+        result: Result<String, String>,
+    },
+    CustomThemesLoaded(Vec<(String, Vec<String>)>),
     BundleRestored {
         bundle: Box<UnifiedIrBundle>,
         notice: String,
@@ -135,6 +168,10 @@ pub enum BridgeMessage {
         group_name: String,
         url: String,
         fetched: FetchedSubscription,
+    },
+    SubscriptionFetchFailed {
+        sub_id: Option<SubId>,
+        message: String,
     },
     WebDavSynced {
         direction: WebDavSyncDirection,
@@ -157,12 +194,15 @@ pub enum BridgeMessage {
 pub struct IpcBridgeHandle {
     cmd_tx: flume::Sender<GuiCommand>,
     pub msg_rx: flume::Receiver<BridgeMessage>,
+    user_daemon_autostarted: Arc<AtomicBool>,
 }
 
 impl IpcBridgeHandle {
     pub fn spawn() -> Self {
         let (cmd_tx, cmd_rx) = flume::unbounded::<GuiCommand>();
         let (msg_tx, msg_rx) = flume::unbounded::<BridgeMessage>();
+        let user_daemon_autostarted = Arc::new(AtomicBool::new(false));
+        let autostarted_flag = user_daemon_autostarted.clone();
 
         std::thread::Builder::new()
             .name("coreflow-ipc-bridge".to_string())
@@ -172,15 +212,23 @@ impl IpcBridgeHandle {
                     .enable_all()
                     .build()
                     .expect("failed to build tokio bridge runtime");
-                rt.block_on(bridge_loop(cmd_rx, msg_tx));
+                rt.block_on(bridge_loop(cmd_rx, msg_tx, autostarted_flag));
             })
             .expect("failed to spawn coreflow-ipc-bridge thread");
 
-        Self { cmd_tx, msg_rx }
+        Self {
+            cmd_tx,
+            msg_rx,
+            user_daemon_autostarted,
+        }
     }
 
     pub fn send(&self, cmd: GuiCommand) {
         let _ = self.cmd_tx.send(cmd);
+    }
+
+    pub fn was_user_daemon_autostarted(&self) -> bool {
+        self.user_daemon_autostarted.load(Ordering::Relaxed)
     }
 }
 
@@ -197,6 +245,7 @@ pub fn discover_local_cores_offline() -> Vec<CoreBinary> {
     }
     dirs.extend([
         PathBuf::from("/Applications/CoreFlow.app/Contents/Resources/cores"),
+        PathBuf::from("/opt/coreflow/cores"),
         CoreFlowStore::default_data_dir().join("cores"),
         CoreFlowStore::default_data_dir().join("service/cores"),
         PathBuf::from("/Library/Application Support/CoreFlow/cores"),
@@ -229,9 +278,44 @@ pub fn discover_local_cores_offline() -> Vec<CoreBinary> {
     out
 }
 
+/// Discovers cached local rule-set files inside `CoreFlowStore::default_data_dir()/rulesets`
+/// keyed by both sanitized stem and matching `RuleProvider.name` for offline compilation previews.
+pub fn discover_offline_ruleset_paths(providers: &[RuleProvider]) -> HashMap<String, String> {
+    let mut map = HashMap::new();
+    let dir = CoreFlowStore::default_data_dir().join("rulesets");
+    let Ok(entries) = fs::read_dir(&dir) else {
+        return map;
+    };
+    let mut by_stem: HashMap<String, String> = HashMap::new();
+    for entry in entries.flatten() {
+        let path = entry.path();
+        if !path.is_file() {
+            continue;
+        }
+        if let Some(stem) = path.file_stem().and_then(|s| s.to_str()) {
+            let clean = sanitize_ruleset_stem(stem);
+            let path_str = path.to_string_lossy().into_owned();
+            by_stem.insert(stem.to_string(), path_str.clone());
+            by_stem.insert(clean.clone(), path_str.clone());
+            map.insert(stem.to_string(), path_str.clone());
+            map.insert(clean, path_str);
+        }
+    }
+    for p in providers {
+        let stem = p.sanitized_stem();
+        if let Some(found) = by_stem.get(&stem) {
+            map.insert(p.name.trim().to_string(), found.clone());
+        }
+    }
+    map
+}
+
 #[cfg(unix)]
 fn candidate_socket_paths() -> Vec<PathBuf> {
-    let mut paths = vec![PathBuf::from(DEFAULT_MACOS_SOCKET_PATH)];
+    let mut paths = vec![
+        PathBuf::from(DEFAULT_MACOS_SOCKET_PATH),
+        PathBuf::from("/run/coreflow/service.sock"),
+    ];
     if let Some(data_dir) = dirs::data_dir() {
         paths.push(data_dir.join("CoreFlow/service/run/service.sock"));
     }
@@ -252,15 +336,39 @@ async fn connect_daemon() -> Option<(UnixStream, Option<String>)> {
 
 #[cfg(windows)]
 fn read_windows_ipc_token() -> Option<String> {
-    let token_path = dirs::data_dir()?
-        .join("CoreFlow")
-        .join("service")
-        .join("run")
-        .join("ipc.token");
-    fs::read_to_string(token_path)
-        .ok()
-        .map(|s| s.trim().to_string())
-        .filter(|s| !s.is_empty())
+    let mut candidates = Vec::new();
+    if let Some(program_data) = std::env::var_os("ProgramData") {
+        let pd = PathBuf::from(program_data).join("CoreFlow");
+        candidates.push(pd.join("run").join("ipc.token"));
+        candidates.push(pd.join("service").join("run").join("ipc.token"));
+    }
+    if let Some(data_dir) = dirs::data_dir() {
+        candidates.push(
+            data_dir
+                .join("CoreFlow")
+                .join("service")
+                .join("run")
+                .join("ipc.token"),
+        );
+    }
+
+    let mut existing: Vec<(std::time::SystemTime, String)> = candidates
+        .into_iter()
+        .filter_map(|p| {
+            let mtime = fs::metadata(&p)
+                .and_then(|m| m.modified())
+                .unwrap_or(std::time::UNIX_EPOCH);
+            let tok = fs::read_to_string(&p)
+                .ok()
+                .map(|s| s.trim().to_string())
+                .filter(|s| !s.is_empty())?;
+            Some((mtime, tok))
+        })
+        .collect();
+
+    // Prefer the most recently refreshed token so switching between user sidecar and LocalSystem service works seamlessly.
+    existing.sort_by(|a, b| b.0.cmp(&a.0));
+    existing.into_iter().next().map(|(_, tok)| tok)
 }
 
 #[cfg(windows)]
@@ -284,6 +392,7 @@ async fn connect_daemon() -> Option<(tokio::net::windows::named_pipe::NamedPipeC
 async fn bridge_loop(
     cmd_rx: flume::Receiver<GuiCommand>,
     msg_tx: flume::Sender<BridgeMessage>,
+    user_daemon_autostarted: Arc<AtomicBool>,
 ) {
     let mut backoff_secs = 1u64;
     let mut autostart_attempted = false;
@@ -303,17 +412,30 @@ async fn bridge_loop(
                 .await
                 .unwrap_or(false);
                 if started {
+                    user_daemon_autostarted.store(true, Ordering::Relaxed);
                     tokio::time::sleep(Duration::from_millis(450)).await;
                     if let Some((stream, dev_token)) = connect_daemon().await {
                         backoff_secs = 1;
                         was_disconnected = false;
-                        if let Err(err) =
-                            run_connected_session(stream, dev_token, &cmd_rx, &msg_tx).await
+                        match run_connected_session(
+                            stream,
+                            dev_token,
+                            &cmd_rx,
+                            &msg_tx,
+                            &user_daemon_autostarted,
+                        )
+                        .await
                         {
-                            let _ = msg_tx.send(BridgeMessage::Disconnected(format!(
-                                "与守护服务连接断开：{err}"
-                            )));
-                            was_disconnected = true;
+                            Ok(SessionExit::Shutdown) => break,
+                            Ok(SessionExit::Reconnect) => {
+                                autostart_attempted = false;
+                            }
+                            Err(err) => {
+                                let _ = msg_tx.send(BridgeMessage::Disconnected(format!(
+                                    "与守护服务连接断开：{err}"
+                                )));
+                                was_disconnected = true;
+                            }
                         }
                         continue;
                     }
@@ -352,9 +474,20 @@ async fn bridge_loop(
 
         backoff_secs = 1;
         was_disconnected = false;
-        match run_connected_session(stream, dev_token, &cmd_rx, &msg_tx).await {
+        match run_connected_session(
+            stream,
+            dev_token,
+            &cmd_rx,
+            &msg_tx,
+            &user_daemon_autostarted,
+        )
+        .await
+        {
             Ok(SessionExit::Shutdown) => break,
-            Ok(SessionExit::Reconnect) => {}
+            Ok(SessionExit::Reconnect) => {
+                // Allow auto-starting user-mode daemon right after uninstalling privileged daemon!
+                autostart_attempted = false;
+            }
             Err(err) => {
                 let _ = msg_tx.send(BridgeMessage::Disconnected(format!(
                     "与守护服务连接断开：{err}"
@@ -371,8 +504,8 @@ enum SessionExit {
     Shutdown,
 }
 
-/// Handles commands that are purely local/GUI-side (startup scans, local Argon2id backup crypto)
-/// regardless of whether the daemon IPC socket is connected or offline.
+/// Handles commands that are purely local/GUI-side (startup scans, local Argon2id backup crypto,
+/// autostart file/registry updates, custom theme reads, and private file exports) off the UI thread.
 fn try_spawn_local_worker(
     cmd: GuiCommand,
     msg_tx: &flume::Sender<BridgeMessage>,
@@ -414,6 +547,71 @@ fn try_spawn_local_worker(
                     .await
                     .unwrap_or_default();
                 let _ = tx.send(BridgeMessage::InstalledAppsScanned(apps));
+            });
+            None
+        }
+        GuiCommand::SetLaunchAtLogin(enabled) => {
+            let tx = msg_tx.clone();
+            tokio::spawn(async move {
+                let result = tokio::task::spawn_blocking(move || {
+                    crate::macos_integration::set_launch_at_login(enabled)
+                        .map(|p| p.display().to_string())
+                })
+                .await
+                .unwrap_or_else(|e| Err(format!("开机自启配置任务异常：{e}")));
+                let _ = tx.send(BridgeMessage::LaunchAtLoginUpdated { enabled, result });
+            });
+            None
+        }
+        GuiCommand::ReloadCustomThemes => {
+            let tx = msg_tx.clone();
+            tokio::spawn(async move {
+                let files =
+                    tokio::task::spawn_blocking(crate::theme_hub::read_custom_theme_files_from_disk)
+                        .await
+                        .unwrap_or_default();
+                let _ = tx.send(BridgeMessage::CustomThemesLoaded(files));
+            });
+            None
+        }
+        GuiCommand::ExportTextFile {
+            path,
+            content,
+            private_mode,
+            success_prefix,
+        } => {
+            let tx = msg_tx.clone();
+            tokio::spawn(async move {
+                let res = tokio::task::spawn_blocking(move || -> Result<String, String> {
+                    if private_mode {
+                        write_private_file(&path, content.as_bytes())
+                            .map_err(|e| format!("写入文件失败（{}）：{e}", path.display()))?;
+                    } else {
+                        if let Some(parent) = path.parent() {
+                            fs::create_dir_all(parent)
+                                .map_err(|e| format!("创建导出目录失败：{e}"))?;
+                        }
+                        fs::write(&path, content.as_bytes())
+                            .map_err(|e| format!("写入导出文件失败（{}）：{e}", path.display()))?;
+                    }
+                    Ok(format!("{success_prefix}：{}", path.display()))
+                })
+                .await
+                .unwrap_or_else(|e| Err(format!("文件导出任务异常：{e}")));
+                match res {
+                    Ok(message) => {
+                        let _ = tx.send(BridgeMessage::Notice {
+                            message,
+                            is_error: false,
+                        });
+                    }
+                    Err(message) => {
+                        let _ = tx.send(BridgeMessage::Notice {
+                            message,
+                            is_error: true,
+                        });
+                    }
+                }
             });
             None
         }
@@ -538,7 +736,7 @@ fn try_spawn_local_worker(
     }
 }
 
-pub fn write_private_file(path: &std::path::Path, bytes: &[u8]) -> std::io::Result<()> {
+pub fn write_private_file(path: &Path, bytes: &[u8]) -> std::io::Result<()> {
     if let Some(parent) = path.parent() {
         fs::create_dir_all(parent)?;
     }
@@ -565,8 +763,14 @@ async fn handle_offline_command(cmd: GuiCommand, msg_tx: &flume::Sender<BridgeMe
     };
 
     match cmd {
-        GuiCommand::StopProxyAndWait(ack) => {
+        GuiCommand::ShutdownForQuit { ack, .. } => {
             let _ = ack.send(());
+        }
+        GuiCommand::ScanRunningProcesses => {
+            let procs = tokio::task::spawn_blocking(coreflow_divert::macos::list_running_processes)
+                .await
+                .unwrap_or_default();
+            let _ = msg_tx.send(BridgeMessage::RunningProcessesScanned(procs));
         }
         GuiCommand::ListCores => {
             let cores = tokio::task::spawn_blocking(discover_local_cores_offline)
@@ -680,11 +884,12 @@ async fn handle_offline_command(cmd: GuiCommand, msg_tx: &flume::Sender<BridgeMe
             target_core,
         } => {
             let res = tokio::task::spawn_blocking(move || {
-                coreflow_adapter::compile_bundle(
-                    &bundle,
-                    target_core,
-                    &coreflow_adapter::CompileOptions::default(),
-                )
+                let local_ruleset_paths = discover_offline_ruleset_paths(&bundle.rule_providers);
+                let opts = coreflow_adapter::CompileOptions {
+                    local_ruleset_paths,
+                    ..coreflow_adapter::CompileOptions::default()
+                };
+                coreflow_adapter::compile_bundle(&bundle, target_core, &opts)
             })
             .await;
             match res {
@@ -728,7 +933,16 @@ async fn handle_offline_command(cmd: GuiCommand, msg_tx: &flume::Sender<BridgeMe
                 is_error: true,
             });
         }
-        GuiCommand::StartProxy(_) | GuiCommand::ReloadProxy(_) | GuiCommand::StopProxy => {
+        GuiCommand::MitmCaptureToggle { .. } => {
+            let _ = msg_tx.send(BridgeMessage::Notice {
+                message: "HTTP/HTTPS 调试抓包需要守护服务与代理运行中".to_string(),
+                is_error: true,
+            });
+        }
+        GuiCommand::StartProxy(_)
+        | GuiCommand::ReloadProxy(_)
+        | GuiCommand::ReloadProxyImmediate(_)
+        | GuiCommand::StopProxy => {
             let _ = msg_tx.send(BridgeMessage::Notice {
                 message: "守护服务 coreflow-service 未启动，请先运行 coreflow-service 后再启停代理。"
                     .to_string(),
@@ -764,7 +978,12 @@ async fn handle_offline_command(cmd: GuiCommand, msg_tx: &flume::Sender<BridgeMe
             }
         }
         GuiCommand::IpIntelCheck { mixed_port } => {
-            match coreflow_adapter::probe_ip_intel(mixed_port).await {
+            let probe_res = if mixed_port == 0 {
+                coreflow_adapter::probe_ip_intel_direct().await
+            } else {
+                coreflow_adapter::probe_ip_intel(mixed_port).await
+            };
+            match probe_res {
                 Ok(raw) => {
                     let services = raw
                         .services
@@ -870,17 +1089,17 @@ async fn handle_offline_command(cmd: GuiCommand, msg_tx: &flume::Sender<BridgeMe
                         });
                     }
                     Err(err) => {
-                        let _ = msg_tx.send(BridgeMessage::Notice {
+                        let _ = msg_tx.send(BridgeMessage::SubscriptionFetchFailed {
+                            sub_id,
                             message: format!("解析订阅内容失败：{err}"),
-                            is_error: true,
                         });
                     }
                 }
             }
             Err(err) => {
-                let _ = msg_tx.send(BridgeMessage::Notice {
+                let _ = msg_tx.send(BridgeMessage::SubscriptionFetchFailed {
+                    sub_id,
                     message: format!("拉取远程订阅失败：{err}"),
-                    is_error: true,
                 });
             }
         },
@@ -950,7 +1169,7 @@ async fn handle_offline_command(cmd: GuiCommand, msg_tx: &flume::Sender<BridgeMe
             }
         },
         GuiCommand::MitmStatusOrGenerateCa { regenerate } => {
-            // `ensure_or_generate_mitm_ca` already appends `mitm/`, so pass data root directly (no double `mitm/mitm/`).
+            // `ensure_or_generate_mitm_ca` appends `mitm/`, resolving to `<data_dir>/CoreFlow/mitm`.
             let dir = CoreFlowStore::default_data_dir();
             let ca_res = tokio::task::spawn_blocking(move || {
                 coreflow_adapter::ensure_or_generate_mitm_ca(&dir, regenerate)
@@ -962,6 +1181,9 @@ async fn handle_offline_command(cmd: GuiCommand, msg_tx: &flume::Sender<BridgeMe
                         cert_pem_path: mat.cert_pem_path.to_string_lossy().into_owned(),
                         cert_fingerprint: mat.cert_fingerprint_sha256,
                         trust_command: mat.trust_command,
+                        untrust_command: mat.untrust_command,
+                        system_trusted: mat.system_trusted,
+                        capture_enabled: false,
                         captured_requests: Vec::new(),
                     }));
                 }
@@ -1055,6 +1277,7 @@ async fn run_connected_session<S>(
     dev_token: Option<String>,
     cmd_rx: &flume::Receiver<GuiCommand>,
     msg_tx: &flume::Sender<BridgeMessage>,
+    user_daemon_autostarted: &Arc<AtomicBool>,
 ) -> anyhow::Result<SessionExit>
 where
     S: AsyncRead + AsyncWrite + Unpin + Send + 'static,
@@ -1084,6 +1307,7 @@ where
     let mut pending_webdav: HashMap<Uuid, WebDavSyncDirection> = HashMap::new();
     let mut pending_stop_acks: HashMap<Uuid, flume::Sender<()>> = HashMap::new();
     let mut pending_recover_ids: std::collections::HashSet<Uuid> = std::collections::HashSet::new();
+    let mut session_is_privileged = false;
 
     // Send handshake + initial queries
     send_req(
@@ -1107,12 +1331,27 @@ where
 
     let cmd_rx_async = cmd_rx.clone();
     let mut exit_reason = SessionExit::Reconnect;
+    let mut pending_reload: Option<UnifiedIrBundle> = None;
+    let reload_debounce = tokio::time::sleep(Duration::from_secs(3600));
+    tokio::pin!(reload_debounce);
 
     loop {
         tokio::select! {
             _ = reconnect_rx.recv() => {
                 exit_reason = SessionExit::Reconnect;
                 break;
+            }
+            _ = &mut reload_debounce, if pending_reload.is_some() => {
+                if let Some(bundle) = pending_reload.take() {
+                    send_req(
+                        &out_tx,
+                        IpcRequest::ProxyReload {
+                            bundle,
+                            core_binary_path: None,
+                        },
+                    )
+                    .await;
+                }
             }
             cmd = cmd_rx_async.recv_async() => {
                 let Ok(cmd) = cmd else {
@@ -1130,8 +1369,6 @@ where
                     } => {
                         let out_tx_c = out_tx.clone();
                         let msg_tx_c = msg_tx.clone();
-                        let (req_done_tx, req_done_rx) = tokio::sync::oneshot::channel();
-                        // Seal off-thread, then transmit over IPC
                         tokio::spawn(async move {
                             let res = tokio::task::spawn_blocking(move || -> Result<String, String> {
                                 let sealed = EncryptedBackupFile::seal(&bundle, &backup_password)
@@ -1152,42 +1389,85 @@ where
                                         },
                                     )
                                     .await;
-                                    let _ = req_done_tx.send(());
                                 }
                                 Err(err) => {
                                     let _ = msg_tx_c.send(BridgeMessage::WebDavFailed(err));
                                 }
                             }
                         });
-                        drop(req_done_rx);
                     }
                     GuiCommand::StartProxy(bundle) => {
-                        send_req(&out_tx, IpcRequest::ProxyStart { bundle, core_binary_path: None }).await;
+                        pending_reload = None;
+                        send_req(
+                            &out_tx,
+                            IpcRequest::ProxyStart {
+                                bundle: *bundle,
+                                core_binary_path: None,
+                            },
+                        )
+                        .await;
                     }
                     GuiCommand::ReloadProxy(bundle) => {
-                        send_req(&out_tx, IpcRequest::ProxyReload { bundle, core_binary_path: None }).await;
+                        pending_reload = Some(*bundle);
+                        reload_debounce
+                            .as_mut()
+                            .reset(tokio::time::Instant::now() + Duration::from_millis(350));
+                    }
+                    GuiCommand::ReloadProxyImmediate(bundle) => {
+                        pending_reload = None;
+                        send_req(
+                            &out_tx,
+                            IpcRequest::ProxyReload {
+                                bundle: *bundle,
+                                core_binary_path: None,
+                            },
+                        )
+                        .await;
                     }
                     GuiCommand::SelectProxyGroup {
                         group_id,
                         target,
                         bundle,
+                        fallback_bundle,
                     } => {
+                        // Clear any armed 350ms reload debounce so older state never overwrites this selection!
+                        let effective_bundle = if pending_reload.take().is_some() {
+                            Some(*fallback_bundle)
+                        } else {
+                            bundle.map(|b| *b)
+                        };
                         send_req(
                             &out_tx,
                             IpcRequest::SelectProxyGroup {
                                 group_id,
                                 target,
-                                bundle,
+                                bundle: effective_bundle,
                             },
                         )
                         .await;
                     }
                     GuiCommand::StopProxy => {
+                        pending_reload = None;
                         send_req(&out_tx, IpcRequest::ProxyStop).await;
                     }
-                    GuiCommand::StopProxyAndWait(ack) => {
-                        let req_id = send_req(&out_tx, IpcRequest::ProxyStop).await;
-                        pending_stop_acks.insert(req_id, ack);
+                    GuiCommand::ShutdownForQuit {
+                        stop_proxy,
+                        shutdown_user_daemon,
+                        ack,
+                    } => {
+                        pending_reload = None;
+                        if shutdown_user_daemon && !session_is_privileged {
+                            let req_id = send_req(&out_tx, IpcRequest::DaemonShutdown).await;
+                            pending_stop_acks.insert(req_id, ack);
+                        } else if stop_proxy {
+                            let req_id = send_req(&out_tx, IpcRequest::ProxyStop).await;
+                            pending_stop_acks.insert(req_id, ack);
+                        } else {
+                            let _ = ack.send(());
+                        }
+                    }
+                    GuiCommand::ScanRunningProcesses => {
+                        send_req(&out_tx, IpcRequest::SystemListProcesses).await;
                     }
                     GuiCommand::RefreshStatus => {
                         send_req(&out_tx, IpcRequest::ProxyStatus).await;
@@ -1198,14 +1478,19 @@ where
                         let node_ids = targets.iter().map(|(id, _, _)| *id).collect();
                         send_req(&out_tx, IpcRequest::ProbeTcping { node_ids, targets }).await;
                     }
-                    GuiCommand::ProbeUrlTest { bundle, node_ids } => {
+                    GuiCommand::ProbeUrlTest {
+                        bundle,
+                        node_ids,
+                        chain_ids,
+                        test_url,
+                    } => {
                         send_req(
                             &out_tx,
                             IpcRequest::ProbeUrlTest {
-                                bundle,
+                                bundle: bundle.map(|b| *b),
                                 node_ids,
-                                chain_ids: Vec::new(),
-                                test_url: "https://www.gstatic.com/generate_204".to_string(),
+                                chain_ids,
+                                test_url,
                             },
                         )
                         .await;
@@ -1238,7 +1523,14 @@ where
                         pending_recover_ids.insert(req_id);
                     }
                     GuiCommand::IpIntelCheck { mixed_port } => {
-                        send_req(&out_tx, IpcRequest::IpIntelCheck { mixed_port }).await;
+                        if mixed_port == 0 {
+                            let tx_c = msg_tx.clone();
+                            tokio::spawn(async move {
+                                handle_offline_command(GuiCommand::IpIntelCheck { mixed_port: 0 }, &tx_c).await;
+                            });
+                        } else {
+                            send_req(&out_tx, IpcRequest::IpIntelCheck { mixed_port }).await;
+                        }
                     }
                     GuiCommand::SubscriptionFetch {
                         sub_id,
@@ -1255,7 +1547,7 @@ where
                                 user_agent,
                                 group_name: group_name.clone(),
                                 import_mode,
-                                pipeline,
+                                pipeline: *pipeline,
                             },
                         )
                         .await;
@@ -1284,7 +1576,7 @@ where
                         send_req(
                             &out_tx,
                             IpcRequest::PreviewCompiledConfig {
-                                bundle,
+                                bundle: *bundle,
                                 target_core,
                             },
                         )
@@ -1295,6 +1587,9 @@ where
                     }
                     GuiCommand::MitmStatusOrGenerateCa { regenerate } => {
                         send_req(&out_tx, IpcRequest::MitmStatusOrGenerateCa { regenerate }).await;
+                    }
+                    GuiCommand::MitmCaptureToggle { enabled } => {
+                        send_req(&out_tx, IpcRequest::MitmCaptureToggle { enabled }).await;
                     }
                     GuiCommand::RefreshRuleProviders {
                         providers,
@@ -1323,16 +1618,22 @@ where
                         .await;
                     }
                     GuiCommand::SetupPrivilegedDaemon { install } => {
-                        // Spawn off-loop so the interactive OS auth dialog never head-of-line blocks IPC!
+                        pending_reload = None;
                         let out_tx_c = out_tx.clone();
                         let msg_tx_c = msg_tx.clone();
                         let reconn_c = reconnect_tx.clone();
+                        let was_unprivileged = !session_is_privileged;
+                        let autostarted_c = user_daemon_autostarted.clone();
                         tokio::spawn(async move {
-                            // Stop any running user-mode proxy cleanly before switching to root LaunchDaemon.
-                            if install {
-                                let _ = send_req(&out_tx_c, IpcRequest::ProxyStop).await;
-                                tokio::time::sleep(Duration::from_millis(400)).await;
+                            // Cleanly stop any active proxy BEFORE both install and uninstall!
+                            let _ = send_req(&out_tx_c, IpcRequest::ProxyStop).await;
+                            if install && was_unprivileged {
+                                // Shut down the user-mode sidecar so it does not stay orphaned after root daemon starts.
+                                let _ = send_req(&out_tx_c, IpcRequest::DaemonShutdown).await;
+                                autostarted_c.store(false, Ordering::Relaxed);
                             }
+                            tokio::time::sleep(Duration::from_millis(400)).await;
+
                             let res = tokio::task::spawn_blocking(move || {
                                 crate::macos_integration::run_privileged_daemon_setup(install)
                             })
@@ -1342,7 +1643,6 @@ where
                                 Ok(msg) => {
                                     #[cfg(unix)]
                                     if install {
-                                        // Wait up to 4s for the root socket `/var/run/coreflow/service.sock` to appear
                                         let root_sock = PathBuf::from(DEFAULT_MACOS_SOCKET_PATH);
                                         for _ in 0..20 {
                                             if root_sock.exists() {
@@ -1366,8 +1666,26 @@ where
                             }
                         });
                     }
+                    GuiCommand::SubscribeTelemetry {
+                        enable_logs,
+                        enable_connections,
+                        enable_traffic,
+                    } => {
+                        send_req(
+                            &out_tx,
+                            IpcRequest::SubscribeTelemetry {
+                                enable_logs,
+                                enable_connections,
+                                enable_traffic,
+                            },
+                        )
+                        .await;
+                    }
                     GuiCommand::BootstrapScan
                     | GuiCommand::ScanInstalledApps
+                    | GuiCommand::SetLaunchAtLogin(_)
+                    | GuiCommand::ReloadCustomThemes
+                    | GuiCommand::ExportTextFile { .. }
                     | GuiCommand::ExportLocalBackup { .. }
                     | GuiCommand::RestoreLocalBackup { .. }
                     | GuiCommand::WebDavDecryptDownloaded { .. } => {}
@@ -1387,6 +1705,12 @@ where
                         let was_recover = pending_recover_ids.remove(&request_id);
                         match result {
                             IpcResult::Ok { data } => {
+                                if let IpcResponseData::Hello(ref caps) = data {
+                                    session_is_privileged = caps.is_privileged;
+                                    if caps.is_privileged {
+                                        user_daemon_autostarted.store(false, Ordering::Relaxed);
+                                    }
+                                }
                                 dispatch_response(
                                     request_id,
                                     data,
@@ -1402,9 +1726,14 @@ where
                                 }
                             }
                             IpcResult::Err { code, message } => {
-                                pending_subs.remove(&request_id);
+                                let failed_sub = pending_subs.remove(&request_id);
                                 let was_webdav = pending_webdav.remove(&request_id).is_some();
-                                if code == "IP_INTEL_FAILED" {
+                                if let Some((sub_id, _, _)) = failed_sub {
+                                    let _ = msg_tx.send(BridgeMessage::SubscriptionFetchFailed {
+                                        sub_id,
+                                        message,
+                                    });
+                                } else if code == "IP_INTEL_FAILED" {
                                     let _ = msg_tx.send(BridgeMessage::IpIntelFailed(message));
                                 } else if was_webdav || code.starts_with("WEBDAV_") {
                                     let _ = msg_tx.send(BridgeMessage::WebDavFailed(message));
@@ -1463,6 +1792,12 @@ fn dispatch_response(
         }
         IpcResponseData::InstalledCore(bin) => {
             let _ = msg_tx.send(BridgeMessage::CoreInstalled(bin));
+        }
+        IpcResponseData::Apps(apps) => {
+            let _ = msg_tx.send(BridgeMessage::InstalledAppsScanned(apps));
+        }
+        IpcResponseData::Processes(procs) => {
+            let _ = msg_tx.send(BridgeMessage::RunningProcessesScanned(procs));
         }
         IpcResponseData::ProbeResults(res) => {
             let _ = msg_tx.send(BridgeMessage::ProbeResults(res));

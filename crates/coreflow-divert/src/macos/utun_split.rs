@@ -1,4 +1,4 @@
-use std::collections::HashSet;
+use std::collections::{HashMap, HashSet};
 use std::net::{IpAddr, Ipv4Addr, Ipv6Addr, SocketAddr, ToSocketAddrs};
 #[cfg(target_os = "macos")]
 use std::process::Command;
@@ -12,22 +12,29 @@ use parking_lot::{Mutex, RwLock};
 use tokio::sync::{Mutex as AsyncMutex, mpsc};
 
 use crate::macos::process::lookup_process_by_local_port;
-use crate::stack::{DivertTelemetry, NetstackConfig, ProcessResolverFn, SmoltcpNetstack};
+use crate::macos::system_proxy::PreApplyServiceHook;
+#[cfg(target_os = "macos")]
+use crate::macos::system_proxy::MacSystemProxyBackend;
+use crate::stack::{
+    DivertTelemetry, NetstackConfig, NetstackControl, ProcessResolverFn, SmoltcpNetstack,
+    is_routable_public_vps_ip,
+};
+pub use crate::traits::InstalledRoute;
 use crate::{
     DivertError, InterceptionPlan, InterceptorCapabilities, NetworkChangeEvent, ProcessFlowRouter,
     Result, TrafficInterceptor,
 };
 
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub struct InstalledRoute {
-    pub dest_cidr: String,
-    pub is_ipv6: bool,
-    pub via_interface: Option<String>,
-    pub via_gateway: Option<String>,
-}
+/// Virtual peer IP inside `198.18.0.0/15` (distinct from the host's own local `utun` interface IP
+/// `198.18.0.1`, which XNU delivers via `lo0` instead of emitting into the `utun` file descriptor!).
+/// Pointing macOS Network Service DNS at `198.18.0.2` forces `mDNSResponder` queries into `utun`
+/// even when the user's LAN router DHCP DNS is an RFC1918 address (`192.168.1.1`).
+#[cfg(target_os = "macos")]
+const UTUN_DNS_SENTINEL_IP: &str = "198.18.0.2";
 
 /// Plan A (macOS default): Dual-stack IPv4 + IPv6 `utun` + `smoltcp` userspace TCP/UDP data plane
 /// + Darwin PCB process attribution + `IP_BOUND_IF` anti-loop direct routing.
+#[cfg_attr(not(target_os = "macos"), allow(dead_code))]
 pub struct MacUtunSplitBackend {
     lifecycle_lock: AsyncMutex<()>,
     router: Arc<ProcessFlowRouter>,
@@ -39,6 +46,11 @@ pub struct MacUtunSplitBackend {
     primary_gateway_v6: Mutex<Option<String>>,
     installed_routes: Arc<Mutex<Vec<InstalledRoute>>>,
     vps_targets: Mutex<Vec<String>>,
+    netstack_control: Mutex<Option<NetstackControl>>,
+    /// Saved original per-service DNS servers (`empty == DHCP Empty`) before pointing at `198.18.0.2`.
+    hijacked_dns_services: Arc<Mutex<HashMap<String, Vec<String>>>>,
+    pre_apply_hook: Mutex<Option<PreApplyServiceHook>>,
+    newly_attached: Mutex<Vec<String>>,
     worker_tasks: Mutex<Vec<tokio::task::JoinHandle<()>>>,
     stopping: Arc<AtomicBool>,
 }
@@ -64,13 +76,29 @@ impl MacUtunSplitBackend {
             primary_gateway_v6: Mutex::new(None),
             installed_routes: Arc::new(Mutex::new(Vec::new())),
             vps_targets: Mutex::new(Vec::new()),
+            netstack_control: Mutex::new(None),
+            hijacked_dns_services: Arc::new(Mutex::new(HashMap::new())),
+            pre_apply_hook: Mutex::new(None),
+            newly_attached: Mutex::new(Vec::new()),
             worker_tasks: Mutex::new(Vec::new()),
             stopping: Arc::new(AtomicBool::new(false)),
         }
     }
 
+    pub fn set_pre_apply_hook(&self, hook: PreApplyServiceHook) {
+        *self.pre_apply_hook.lock() = Some(hook);
+    }
+
     pub fn active_utun_name(&self) -> Option<String> {
         self.active_utun.lock().clone()
+    }
+
+    pub fn installed_routes_snapshot(&self) -> Vec<InstalledRoute> {
+        self.installed_routes.lock().clone()
+    }
+
+    pub fn netstack_control(&self) -> Option<NetstackControl> {
+        self.netstack_control.lock().clone()
     }
 
     pub fn router(&self) -> Arc<ProcessFlowRouter> {
@@ -109,12 +137,12 @@ impl MacUtunSplitBackend {
             }
             let (v4_list, v6_list) = resolve_host_ips(trimmed);
             for ip in v4_list {
-                if v4_set.insert(ip) {
+                if is_routable_public_vps_ip(IpAddr::V4(ip)) && v4_set.insert(ip) {
                     v4_ordered.push(ip);
                 }
             }
             for ip in v6_list {
-                if v6_set.insert(ip) {
+                if is_routable_public_vps_ip(IpAddr::V6(ip)) && v6_set.insert(ip) {
                     v6_ordered.push(ip);
                 }
             }
@@ -123,6 +151,7 @@ impl MacUtunSplitBackend {
     }
 
     /// Deterministic route table builder taking already-resolved VPS IPv4/IPv6 addresses.
+    /// Strictly filters out loopback, unspecified, multicast, link-local, RFC1918, ULA, and TUN/Fake-IP ranges.
     pub fn compute_dual_stack_routes_with_resolved(
         utun_name: &str,
         plan: &InterceptionPlan,
@@ -153,11 +182,11 @@ impl MacUtunSplitBackend {
             });
         }
 
-        // 2. Deduplicated VPS server bypass routes
+        // 2. Deduplicated public unicast VPS server bypass routes
         if let Some(gw) = &plan.primary_gateway {
             let mut seen = HashSet::new();
             for &v4 in resolved_vps_v4 {
-                if seen.insert(v4) {
+                if is_routable_public_vps_ip(IpAddr::V4(v4)) && seen.insert(v4) {
                     routes.push(InstalledRoute {
                         dest_cidr: format!("{v4}/32"),
                         is_ipv6: false,
@@ -173,7 +202,7 @@ impl MacUtunSplitBackend {
         if let Some(gw6) = &plan.primary_gateway_v6 {
             let mut seen = HashSet::new();
             for &v6 in resolved_vps_v6 {
-                if seen.insert(v6) {
+                if is_routable_public_vps_ip(IpAddr::V6(v6)) && seen.insert(v6) {
                     routes.push(InstalledRoute {
                         dest_cidr: format!("{v6}/128"),
                         is_ipv6: true,
@@ -223,16 +252,21 @@ impl MacUtunSplitBackend {
     fn install_macos_split_routes_sync(
         planned: Vec<InstalledRoute>,
         utun_name: &str,
+        critical_v4_cidrs: &HashSet<String>,
     ) -> Result<Vec<InstalledRoute>> {
         #[cfg(target_os = "macos")]
         {
             let mut applied = Vec::with_capacity(planned.len());
             for r in planned {
-                let is_critical = (!r.is_ipv6 && r.dest_cidr.ends_with("/32"))
-                    || (r.via_interface.as_deref() == Some(utun_name)
-                        && (r.dest_cidr == "0.0.0.0/1" || r.dest_cidr == "128.0.0.0/1"));
+                // Only `utun` global split routes (`0.0.0.0/1`, `128.0.0.0/1`) and explicitly marked
+                // primary outbound `/32` routes are fatal; secondary subscription nodes warn cleanly.
+                let is_critical = (r.via_interface.as_deref() == Some(utun_name)
+                    && (r.dest_cidr == "0.0.0.0/1" || r.dest_cidr == "128.0.0.0/1"))
+                    || (!r.is_ipv6 && critical_v4_cidrs.contains(&r.dest_cidr));
                 let ok = match (&r.via_interface, &r.via_gateway) {
-                    (Some(iface), _) => add_or_replace_interface_route(&r.dest_cidr, iface, r.is_ipv6),
+                    (Some(iface), _) => {
+                        add_or_replace_interface_route(&r.dest_cidr, iface, r.is_ipv6)
+                    }
                     (None, Some(gw)) => add_or_replace_gateway_route(&r.dest_cidr, gw, r.is_ipv6),
                     _ => false,
                 };
@@ -245,27 +279,37 @@ impl MacUtunSplitBackend {
                         "安装关键 macOS utun 路由失败 ({failed_cidr})，已自动回滚已写入路由"
                     )));
                 } else {
-                    tracing::warn!("安装非关键路由失败 ({}): 继续", r.dest_cidr);
+                    tracing::warn!("安装次要绕过路由失败 ({}): 继续", r.dest_cidr);
                 }
             }
             Ok(applied)
         }
         #[cfg(not(target_os = "macos"))]
         {
-            let _ = (planned, utun_name);
+            let _ = (planned, utun_name, critical_v4_cidrs);
             Ok(Vec::new())
         }
     }
 
     async fn stop_unlocked(&self) -> Result<()> {
         self.stopping.store(true, Ordering::SeqCst);
+        *self.netstack_control.lock() = None;
+        self.newly_attached.lock().clear();
         let tasks = std::mem::take(&mut *self.worker_tasks.lock());
         for handle in tasks {
             handle.abort();
             let _ = handle.await;
         }
         let routes = std::mem::take(&mut *self.installed_routes.lock());
-        let _ = tokio::task::spawn_blocking(move || teardown_routes_list(routes)).await;
+        let saved_dns = std::mem::take(&mut *self.hijacked_dns_services.lock());
+        let _ = tokio::task::spawn_blocking(move || {
+            teardown_routes_list(routes);
+            #[cfg(target_os = "macos")]
+            restore_utun_service_dns(saved_dns);
+            #[cfg(not(target_os = "macos"))]
+            let _ = saved_dns;
+        })
+        .await;
         self.telemetry.clear();
         *self.active_utun.lock() = None;
         Ok(())
@@ -279,7 +323,15 @@ fn teardown_routes_list(routes: Vec<InstalledRoute>) {
             let family = if r.is_ipv6 { "-inet6" } else { "-inet" };
             if let Some(iface) = r.via_interface {
                 let _ = Command::new("/sbin/route")
-                    .args(["-n", "delete", family, "-net", &r.dest_cidr, "-interface", &iface])
+                    .args([
+                        "-n",
+                        "delete",
+                        family,
+                        "-net",
+                        &r.dest_cidr,
+                        "-interface",
+                        &iface,
+                    ])
                     .status();
             } else if let Some(gw) = r.via_gateway {
                 let _ = Command::new("/sbin/route")
@@ -290,6 +342,64 @@ fn teardown_routes_list(routes: Vec<InstalledRoute>) {
     }
     #[cfg(not(target_os = "macos"))]
     let _ = routes;
+}
+
+#[cfg(target_os = "macos")]
+fn read_service_dns_servers(service: &str) -> Vec<String> {
+    let Ok(out) = Command::new("/usr/sbin/networksetup")
+        .args(["-getdnsservers", service])
+        .output()
+    else {
+        return Vec::new();
+    };
+    if !out.status.success() {
+        return Vec::new();
+    }
+    String::from_utf8_lossy(&out.stdout)
+        .lines()
+        .map(str::trim)
+        .filter(|l| l.parse::<IpAddr>().is_ok())
+        .map(ToOwned::to_owned)
+        .collect()
+}
+
+#[cfg(target_os = "macos")]
+fn apply_utun_service_dns(services: &[String]) -> HashMap<String, Vec<String>> {
+    let mut saved = HashMap::new();
+    for svc in services {
+        let cur = read_service_dns_servers(svc);
+        if cur.len() == 1 && cur[0] == UTUN_DNS_SENTINEL_IP {
+            continue;
+        }
+        let ok = Command::new("/usr/sbin/networksetup")
+            .args(["-setdnsservers", svc, UTUN_DNS_SENTINEL_IP])
+            .status()
+            .is_ok_and(|s| s.success());
+        if ok {
+            saved.insert(svc.clone(), cur);
+        }
+    }
+    saved
+}
+
+#[cfg(target_os = "macos")]
+fn restore_utun_service_dns(saved: HashMap<String, Vec<String>>) {
+    for (svc, orig) in saved {
+        let cur = read_service_dns_servers(&svc);
+        if cur.len() != 1 || cur[0] != UTUN_DNS_SENTINEL_IP {
+            // Another component (or user) already changed DNS away from our sentinel; leave intact.
+            continue;
+        }
+        if orig.is_empty() {
+            let _ = Command::new("/usr/sbin/networksetup")
+                .args(["-setdnsservers", &svc, "Empty"])
+                .status();
+        } else {
+            let mut args: Vec<&str> = vec!["-setdnsservers", &svc];
+            args.extend(orig.iter().map(String::as_str));
+            let _ = Command::new("/usr/sbin/networksetup").args(&args).status();
+        }
+    }
 }
 
 #[cfg(target_os = "macos")]
@@ -331,6 +441,19 @@ impl TrafficInterceptor for MacUtunSplitBackend {
             ));
         }
 
+        let Some(phys_iface) = plan
+            .primary_interface
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(ToOwned::to_owned)
+        else {
+            return Err(DivertError::NetworkConfig(
+                "未检测到活跃的 macOS 物理出口网卡，拒绝启用 utun 以防路由死循环".to_string(),
+            ));
+        };
+        plan.primary_interface = Some(phys_iface);
+
         self.stop_unlocked().await?;
         self.stopping.store(false, Ordering::SeqCst);
 
@@ -347,8 +470,11 @@ impl TrafficInterceptor for MacUtunSplitBackend {
         *self.primary_gateway.lock() = plan.primary_gateway.clone();
         *self.primary_gateway_v6.lock() = plan.primary_gateway_v6.clone();
 
-        // Resolve VPS hostnames concurrently with timeout before installing routes.
+        // Resolve VPS hostnames concurrently with bounded timeout before installing routes.
         let (resolved_v4, resolved_v6) = resolve_host_ips_batch(&plan.vps_server_ips).await;
+        let (primary_v4, _) = resolve_host_ips_batch(&plan.primary_vps_ips).await;
+        let critical_v4_cidrs: HashSet<String> =
+            primary_v4.into_iter().map(|ip| format!("{ip}/32")).collect();
 
         let dev = Arc::new(
             tun_rs::DeviceBuilder::new()
@@ -356,13 +482,16 @@ impl TrafficInterceptor for MacUtunSplitBackend {
                 .ipv6(Ipv6Addr::new(0xfc00, 0, 0, 0, 0, 0, 0, 1), 18)
                 .mtu(1500)
                 .build_async()
-                .map_err(|e| DivertError::NetworkConfig(format!("创建 macOS utun 设备失败: {e}")))?,
+                .map_err(|e| {
+                    DivertError::NetworkConfig(format!("创建 macOS utun 设备失败: {e}"))
+                })?,
         );
 
-        let utun_name = dev
-            .name()
-            .unwrap_or_else(|_| "utun_coreflow".to_string());
+        let utun_name = dev.name().unwrap_or_else(|_| "utun_coreflow".to_string());
         *self.shared_outbound_iface.write() = plan.primary_interface.clone();
+
+        let dns_hijack_addr: Option<SocketAddr> = plan.dns_hijack_addr.parse().ok();
+        let should_apply_host_dns = dns_hijack_addr.is_some() && self.router.has_active_proxy_targets();
 
         let planned = Self::compute_dual_stack_routes_with_resolved(
             &utun_name,
@@ -371,28 +500,45 @@ impl TrafficInterceptor for MacUtunSplitBackend {
             &resolved_v6,
         );
         let utun_for_install = utun_name.clone();
-        let applied = tokio::task::spawn_blocking(move || {
-            Self::install_macos_split_routes_sync(planned, &utun_for_install)
+        let (applied, saved_dns) = tokio::task::spawn_blocking(move || -> Result<_> {
+            let routes = Self::install_macos_split_routes_sync(
+                planned,
+                &utun_for_install,
+                &critical_v4_cidrs,
+            )?;
+            #[cfg(target_os = "macos")]
+            let dns_map = if should_apply_host_dns {
+                let svcs = MacSystemProxyBackend::list_active_network_services();
+                apply_utun_service_dns(&svcs)
+            } else {
+                HashMap::new()
+            };
+            #[cfg(not(target_os = "macos"))]
+            let dns_map: HashMap<String, Vec<String>> = {
+                let _ = should_apply_host_dns;
+                HashMap::new()
+            };
+            Ok((routes, dns_map))
         })
         .await
         .map_err(|e| DivertError::NetworkConfig(format!("路由安装任务异常终止: {e}")))??;
 
         *self.installed_routes.lock() = applied;
+        *self.hijacked_dns_services.lock() = saved_dns;
         *self.active_utun.lock() = Some(utun_name.clone());
         tracing::info!(
             "MacUtunSplitBackend started on {utun_name} with dual-stack IPv4/IPv6 smoltcp netstack"
         );
 
-        let dns_hijack_addr: Option<SocketAddr> = plan.dns_hijack_addr.parse().ok();
         let netstack_cfg = NetstackConfig {
             mtu: 1500,
             outbound_interface: plan.primary_interface.clone(),
             shared_outbound_interface: Some(Arc::clone(&self.shared_outbound_iface)),
             dns_hijack_addr,
             bypass_pids: Some(Arc::clone(&self.bypass_pids)),
+            parent_resolver: None,
         };
-        let resolver: ProcessResolverFn =
-            Arc::new(lookup_process_by_local_port);
+        let resolver: ProcessResolverFn = Arc::new(lookup_process_by_local_port);
 
         let netstack = SmoltcpNetstack::new(
             netstack_cfg,
@@ -400,6 +546,7 @@ impl TrafficInterceptor for MacUtunSplitBackend {
             resolver,
             Arc::clone(&self.telemetry),
         );
+        *self.netstack_control.lock() = Some(netstack.control());
 
         // Decoupled full-duplex RX and TX tasks so `dev.recv` and `dev.send` NEVER block each other!
         let (inbound_tx, inbound_rx) = mpsc::channel::<Vec<u8>>(4096);
@@ -411,6 +558,7 @@ impl TrafficInterceptor for MacUtunSplitBackend {
 
         let dev_rx = Arc::clone(&dev);
         let routes_on_error = Arc::clone(&self.installed_routes);
+        let dns_on_error = Arc::clone(&self.hijacked_dns_services);
         let active_utun_on_error = Arc::clone(&self.active_utun);
         let stopping_flag = Arc::clone(&self.stopping);
         let rx_task = tokio::spawn(async move {
@@ -427,8 +575,16 @@ impl TrafficInterceptor for MacUtunSplitBackend {
                         tracing::warn!("utun recv loop exited unexpectedly: {err}");
                         if !stopping_flag.load(Ordering::SeqCst) {
                             let routes = std::mem::take(&mut *routes_on_error.lock());
+                            let saved_dns = std::mem::take(&mut *dns_on_error.lock());
                             *active_utun_on_error.lock() = None;
-                            let _ = tokio::task::spawn_blocking(move || teardown_routes_list(routes)).await;
+                            let _ = tokio::task::spawn_blocking(move || {
+                                teardown_routes_list(routes);
+                                #[cfg(target_os = "macos")]
+                                restore_utun_service_dns(saved_dns);
+                                #[cfg(not(target_os = "macos"))]
+                                let _ = saved_dns;
+                            })
+                            .await;
                         }
                         break;
                     }
@@ -452,8 +608,13 @@ impl TrafficInterceptor for MacUtunSplitBackend {
     async fn reload_rules(&self, plan: InterceptionPlan) -> Result<()> {
         let _guard = self.lifecycle_lock.lock().await;
 
-        if plan.primary_interface.is_some() {
-            *self.shared_outbound_iface.write() = plan.primary_interface.clone();
+        if let Some(iface) = plan
+            .primary_interface
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+        {
+            *self.shared_outbound_iface.write() = Some(iface.to_string());
         }
         if plan.primary_gateway.is_some() {
             *self.primary_gateway.lock() = plan.primary_gateway.clone();
@@ -475,8 +636,16 @@ impl TrafficInterceptor for MacUtunSplitBackend {
             let _ = tokio::task::spawn_blocking(move || {
                 if let Some(gw) = gw4 {
                     for v4 in v4s {
+                        if !is_routable_public_vps_ip(IpAddr::V4(v4)) {
+                            continue;
+                        }
                         let cidr = format!("{v4}/32");
-                        if add_or_replace_gateway_route(&cidr, &gw, false) {
+                        let already_installed = routes_arc.lock().iter().any(|r| {
+                            !r.is_ipv6
+                                && r.dest_cidr == cidr
+                                && r.via_gateway.as_deref() == Some(gw.as_str())
+                        });
+                        if !already_installed && add_or_replace_gateway_route(&cidr, &gw, false) {
                             record_installed_route(
                                 &routes_arc,
                                 InstalledRoute {
@@ -491,8 +660,16 @@ impl TrafficInterceptor for MacUtunSplitBackend {
                 }
                 if let Some(gw6) = gw6 {
                     for v6 in v6s {
+                        if !is_routable_public_vps_ip(IpAddr::V6(v6)) {
+                            continue;
+                        }
                         let cidr = format!("{v6}/128");
-                        if add_or_replace_gateway_route(&cidr, &gw6, true) {
+                        let already_installed = routes_arc.lock().iter().any(|r| {
+                            r.is_ipv6
+                                && r.dest_cidr == cidr
+                                && r.via_gateway.as_deref() == Some(gw6.as_str())
+                        });
+                        if !already_installed && add_or_replace_gateway_route(&cidr, &gw6, true) {
                             record_installed_route(
                                 &routes_arc,
                                 InstalledRoute {
@@ -525,8 +702,13 @@ impl TrafficInterceptor for MacUtunSplitBackend {
             event.new_gateway,
             event.reason
         );
-        if event.new_interface.is_some() {
-            *self.shared_outbound_iface.write() = event.new_interface.clone();
+        if let Some(iface) = event
+            .new_interface
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+        {
+            *self.shared_outbound_iface.write() = Some(iface.to_string());
         }
         if event.new_gateway.is_some() {
             *self.primary_gateway.lock() = event.new_gateway.clone();
@@ -547,27 +729,58 @@ impl TrafficInterceptor for MacUtunSplitBackend {
             let vps_list = self.vps_targets.lock().clone();
             let (v4_list, v6_list) = resolve_host_ips_batch(&vps_list).await;
             let routes_arc = Arc::clone(&self.installed_routes);
-            let new_gw = event.new_gateway.clone();
+            let dns_arc = Arc::clone(&self.hijacked_dns_services);
+            let hook_opt = self.pre_apply_hook.lock().clone();
+            let new_gw = event
+                .new_gateway
+                .clone()
+                .or_else(|| self.primary_gateway.lock().clone());
             let new_iface = event.new_interface.clone();
             let effective_gw6 = gw6.or_else(|| self.primary_gateway_v6.lock().clone());
 
-            let _ = tokio::task::spawn_blocking(move || {
-                if let Some(gw) = &new_gw {
-                    for lan_cidr in ["10.0.0.0/8", "172.16.0.0/12", "192.168.0.0/16"] {
-                        if update_or_replace_v4_route(lan_cidr, gw) {
-                            record_installed_route(
-                                &routes_arc,
-                                InstalledRoute {
-                                    dest_cidr: lan_cidr.to_string(),
-                                    is_ipv6: false,
-                                    via_interface: None,
-                                    via_gateway: Some(gw.clone()),
-                                },
-                            );
+            let newly_dns = tokio::task::spawn_blocking(move || {
+                // Collect ALL existing gateway routes so pre-existing `/32` & `/128` routes are
+                // migrated to the new gateway even if DNS resolution temporarily failed during Wi-Fi roaming!
+                let (existing_v4_cidrs, existing_v6_cidrs) = {
+                    let g = routes_arc.lock();
+                    let mut c4: Vec<String> = g
+                        .iter()
+                        .filter(|r| !r.is_ipv6 && r.via_gateway.is_some())
+                        .map(|r| r.dest_cidr.clone())
+                        .collect();
+                    for lan in ["10.0.0.0/8", "172.16.0.0/12", "192.168.0.0/16"] {
+                        let s = lan.to_string();
+                        if !c4.contains(&s) {
+                            c4.push(s);
                         }
                     }
                     for v4 in v4_list {
-                        let cidr = format!("{v4}/32");
+                        if is_routable_public_vps_ip(IpAddr::V4(v4)) {
+                            let s = format!("{v4}/32");
+                            if !c4.contains(&s) {
+                                c4.push(s);
+                            }
+                        }
+                    }
+
+                    let mut c6: Vec<String> = g
+                        .iter()
+                        .filter(|r| r.is_ipv6 && r.via_gateway.is_some())
+                        .map(|r| r.dest_cidr.clone())
+                        .collect();
+                    for v6 in v6_list {
+                        if is_routable_public_vps_ip(IpAddr::V6(v6)) {
+                            let s = format!("{v6}/128");
+                            if !c6.contains(&s) {
+                                c6.push(s);
+                            }
+                        }
+                    }
+                    (c4, c6)
+                };
+
+                if let Some(gw) = &new_gw {
+                    for cidr in existing_v4_cidrs {
                         if update_or_replace_v4_route(&cidr, gw) {
                             record_installed_route(
                                 &routes_arc,
@@ -606,8 +819,7 @@ impl TrafficInterceptor for MacUtunSplitBackend {
                     }
                 }
                 if let Some(gw6) = &effective_gw6 {
-                    for v6 in v6_list {
-                        let cidr = format!("{v6}/128");
+                    for cidr in existing_v6_cidrs {
                         if update_or_replace_v6_gateway_route(&cidr, gw6) {
                             record_installed_route(
                                 &routes_arc,
@@ -621,10 +833,70 @@ impl TrafficInterceptor for MacUtunSplitBackend {
                         }
                     }
                 }
+
+                // If host DNS sentinel hijacking is active, ensure any newly attached Network Services
+                // are snapshotted via `hook_opt` BEFORE pointing their DNS at `198.18.0.2`.
+                let mut newly_attached_svcs = Vec::new();
+                if !dns_arc.lock().is_empty() {
+                    let active_svcs = MacSystemProxyBackend::list_active_network_services();
+                    let unapplied: Vec<String> = {
+                        let existing = dns_arc.lock();
+                        active_svcs
+                            .into_iter()
+                            .filter(|s| !existing.contains_key(s))
+                            .collect()
+                    };
+                    if !unapplied.is_empty() {
+                        if let Some(hook) = &hook_opt {
+                            hook(&unapplied);
+                        }
+                        let added = apply_utun_service_dns(&unapplied);
+                        let mut g = dns_arc.lock();
+                        for (svc, orig) in added {
+                            newly_attached_svcs.push(svc.clone());
+                            g.insert(svc, orig);
+                        }
+                    }
+                }
+                newly_attached_svcs
             })
-            .await;
+            .await
+            .unwrap_or_default();
+
+            if !newly_dns.is_empty() {
+                let mut g = self.newly_attached.lock();
+                for s in newly_dns {
+                    if !g.contains(&s) {
+                        g.push(s);
+                    }
+                }
+            }
         }
         Ok(())
+    }
+
+    async fn close_connection(&self, conn_id: &str) -> bool {
+        let ctrl = self.netstack_control.lock().clone();
+        match ctrl {
+            Some(c) => c.close_connection(conn_id).await,
+            None => false,
+        }
+    }
+
+    async fn close_all_connections(&self) -> usize {
+        let ctrl = self.netstack_control.lock().clone();
+        match ctrl {
+            Some(c) => c.close_all_connections().await,
+            None => 0,
+        }
+    }
+
+    fn installed_routes_snapshot(&self) -> Vec<InstalledRoute> {
+        MacUtunSplitBackend::installed_routes_snapshot(self)
+    }
+
+    fn take_newly_attached_services(&self) -> Vec<String> {
+        std::mem::take(&mut *self.newly_attached.lock())
     }
 }
 
@@ -752,8 +1024,11 @@ fn add_gateway_route(cidr: &str, gw: &str, is_ipv6: bool) -> bool {
 }
 
 /// Concurrently resolves a deduplicated list of VPS hostnames/IPs off the async executor,
-/// bounding each DNS lookup to 3 seconds so unreachable hosts cannot stall startup/reconcile.
+/// bounding concurrency and filtering out non-public/bogon addresses so untrusted subscriptions
+/// cannot stall startup or inject local/loopback routes.
 pub async fn resolve_host_ips_batch(hosts: &[String]) -> (Vec<Ipv4Addr>, Vec<Ipv6Addr>) {
+    const MAX_DNS_HOSTS_PER_BATCH: usize = 64;
+
     let mut v4_set = HashSet::new();
     let mut v6_set = HashSet::new();
     let mut v4_out = Vec::new();
@@ -767,6 +1042,9 @@ pub async fn resolve_host_ips_batch(hosts: &[String]) -> (Vec<Ipv4Addr>, Vec<Ipv
             continue;
         }
         if let Ok(ip) = clean.parse::<IpAddr>() {
+            if !is_routable_public_vps_ip(ip) {
+                continue;
+            }
             match ip {
                 IpAddr::V4(v4) => {
                     if v4_set.insert(v4) {
@@ -779,16 +1057,19 @@ pub async fn resolve_host_ips_batch(hosts: &[String]) -> (Vec<Ipv4Addr>, Vec<Ipv
                     }
                 }
             }
-        } else {
+        } else if dns_hosts.len() < MAX_DNS_HOSTS_PER_BATCH {
             dns_hosts.push(clean.to_string());
         }
     }
 
+    let sem = Arc::new(tokio::sync::Semaphore::new(16));
     let mut join_set = tokio::task::JoinSet::new();
     for host in dns_hosts {
+        let sem = Arc::clone(&sem);
         join_set.spawn(async move {
+            let _permit = sem.acquire_owned().await.ok();
             match tokio::time::timeout(
-                Duration::from_secs(3),
+                Duration::from_secs(2),
                 tokio::task::spawn_blocking(move || resolve_host_ips(&host)),
             )
             .await
@@ -802,12 +1083,12 @@ pub async fn resolve_host_ips_batch(hosts: &[String]) -> (Vec<Ipv4Addr>, Vec<Ipv
     while let Some(res) = join_set.join_next().await {
         if let Ok((v4s, v6s)) = res {
             for ip in v4s {
-                if v4_set.insert(ip) {
+                if is_routable_public_vps_ip(IpAddr::V4(ip)) && v4_set.insert(ip) {
                     v4_out.push(ip);
                 }
             }
             for ip in v6s {
-                if v6_set.insert(ip) {
+                if is_routable_public_vps_ip(IpAddr::V6(ip)) && v6_set.insert(ip) {
                     v6_out.push(ip);
                 }
             }
@@ -820,6 +1101,9 @@ pub async fn resolve_host_ips_batch(hosts: &[String]) -> (Vec<Ipv4Addr>, Vec<Ipv
 pub fn resolve_host_ips(host: &str) -> (Vec<Ipv4Addr>, Vec<Ipv6Addr>) {
     let clean = host.trim().trim_matches(|c| c == '[' || c == ']');
     if let Ok(ip) = clean.parse::<IpAddr>() {
+        if !is_routable_public_vps_ip(ip) {
+            return (Vec::new(), Vec::new());
+        }
         return match ip {
             IpAddr::V4(v4) => (vec![v4], Vec::new()),
             IpAddr::V6(v6) => (Vec::new(), vec![v6]),
@@ -829,7 +1113,11 @@ pub fn resolve_host_ips(host: &str) -> (Vec<Ipv4Addr>, Vec<Ipv6Addr>) {
     let mut v6s = Vec::new();
     if let Ok(addrs) = (clean, 443u16).to_socket_addrs() {
         for addr in addrs {
-            match addr.ip() {
+            let ip = addr.ip();
+            if !is_routable_public_vps_ip(ip) {
+                continue;
+            }
+            match ip {
                 IpAddr::V4(v4) => {
                     if !v4s.contains(&v4) {
                         v4s.push(v4);
@@ -851,7 +1139,7 @@ mod tests {
     use super::*;
 
     #[test]
-    fn test_dual_stack_route_computation_includes_ipv4_and_ipv6() {
+    fn test_dual_stack_route_computation_includes_ipv4_and_ipv6_and_rejects_bogons() {
         let plan = InterceptionPlan {
             mode: EngineMode::UtunSplit,
             app_rules: Vec::new(),
@@ -866,6 +1154,12 @@ mod tests {
             vps_server_ips: vec![
                 "203.0.113.9".to_string(),
                 "203.0.113.9".to_string(),
+                "127.0.0.1".to_string(),
+                "0.0.0.0".to_string(),
+                "192.168.1.50".to_string(),
+                "198.18.0.1".to_string(),
+                "::1".to_string(),
+                "fc00::42".to_string(),
                 "2001:db8::99".to_string(),
             ],
             ..Default::default()
@@ -879,6 +1173,19 @@ mod tests {
             1,
             "duplicate VPS IPv4 must be deduplicated"
         );
+        for bogon in [
+            "127.0.0.1/32",
+            "0.0.0.0/32",
+            "192.168.1.50/32",
+            "198.18.0.1/32",
+            "::1/128",
+            "fc00::42/128",
+        ] {
+            assert!(
+                !routes.iter().any(|r| r.dest_cidr == bogon),
+                "bogon/local IP {bogon} must never be emitted as a gateway bypass route"
+            );
+        }
         assert!(routes.iter().any(|r| {
             r.dest_cidr == "169.254.0.0/16"
                 && !r.is_ipv6
@@ -891,7 +1198,11 @@ mod tests {
                 && r.via_gateway.as_deref() == Some("fe80::1%en0")
                 && r.via_interface.is_none()
         }));
-        assert!(routes.iter().any(|r| r.dest_cidr == "0.0.0.0/1" && !r.is_ipv6));
+        assert!(
+            routes
+                .iter()
+                .any(|r| r.dest_cidr == "0.0.0.0/1" && !r.is_ipv6)
+        );
         assert!(routes.iter().any(|r| r.dest_cidr == "::/1" && r.is_ipv6));
         assert!(routes.iter().any(|r| r.dest_cidr == "8000::/1" && r.is_ipv6));
 

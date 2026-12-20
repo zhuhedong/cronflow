@@ -306,6 +306,7 @@ fn test_vmess_http_ssh_groups_traffic_rules_and_routing_modes() {
             user: "ubuntu".to_string(),
             password: Some("sshpass".to_string()),
             private_key: None,
+            private_key_passphrase: None,
             host_key: None,
         }),
     );
@@ -415,7 +416,12 @@ fn test_vmess_http_ssh_groups_traffic_rules_and_routing_modes() {
     assert!(sb_rule_sets.iter().any(|rs| rs["tag"] == "geoip-cn" && rs["type"] == "remote"));
     assert!(sb_rule_sets.iter().any(|rs| rs["tag"] == "category-ads-all"));
     assert_eq!(sb_val["ntp"]["enabled"], true);
-    assert_eq!(sb_val["route"]["final"], group_tag(urltest_group.id));
+    assert_eq!(sb_val["route"]["final"], SINGBOX_DEFAULT_SELECTOR);
+    let cf_default = sb_outs
+        .iter()
+        .find(|o| o["tag"] == SINGBOX_DEFAULT_SELECTOR)
+        .expect("cf-default selector");
+    assert_eq!(cf_default["default"], group_tag(urltest_group.id));
 
     if let Ok(home) = std::env::var("HOME") {
         let sb_bin = std::path::PathBuf::from(home)
@@ -497,12 +503,56 @@ fn test_vmess_http_ssh_groups_traffic_rules_and_routing_modes() {
     assert!(mh_direct.config_content.contains("mode: direct"));
     assert!(mh_direct.config_content.contains("MATCH,DIRECT"));
 
-    let mut global_bundle = full_bundle;
+    let mut global_bundle = full_bundle.clone();
     global_bundle.runtime.routing_mode = RoutingMode::Global;
     let sb_global = compile_bundle(&global_bundle, CoreKind::SingBox, &CompileOptions::default()).unwrap();
     let sb_global_val: serde_json::Value = serde_json::from_str(&sb_global.config_content).unwrap();
-    assert_eq!(sb_global_val["route"]["final"], group_tag(urltest_group.id));
-    assert!(sb_global_val["route"].get("rule_set").is_none());
+    assert_eq!(sb_global_val["route"]["final"], SINGBOX_DEFAULT_SELECTOR);
+    assert_eq!(
+        sb_global_val["experimental"]["clash_api"]["default_mode"],
+        "Global"
+    );
+
+    // Zero-restart hot-switch plan across node, Direct outbound, and Rule <-> Global <-> Direct modes!
+    let fixed_opts = CompileOptions {
+        control_api_secret: "cf-test-secret".to_string(),
+        ..Default::default()
+    };
+    let sb_rule_cfg = compile_bundle(&full_bundle, CoreKind::SingBox, &fixed_opts).unwrap();
+    let sb_glob_cfg = compile_bundle(&global_bundle, CoreKind::SingBox, &fixed_opts).unwrap();
+    let plan_to_global = singbox_hot_switch_plan_for_bundle(
+        &sb_rule_cfg.config_content,
+        &sb_glob_cfg.config_content,
+        &global_bundle,
+        &fixed_opts,
+    )
+    .expect("Rule -> Global must hot-switch without restart");
+    assert_eq!(plan_to_global.mode.as_deref(), Some("Global"));
+    assert!(plan_to_global.selections.is_empty());
+
+    let running_global =
+        apply_singbox_runtime_selections_to_json(&sb_rule_cfg.config_content, &plan_to_global)
+            .unwrap();
+    let sb_dir_cfg = compile_bundle(&direct_bundle, CoreKind::SingBox, &fixed_opts).unwrap();
+    let plan_to_direct = singbox_hot_switch_plan_for_bundle(
+        &running_global,
+        &sb_dir_cfg.config_content,
+        &direct_bundle,
+        &fixed_opts,
+    )
+    .expect("Global -> Direct must hot-switch without restart when running hot_modes config");
+    assert_eq!(plan_to_direct.mode.as_deref(), Some("Direct"));
+
+    let running_direct =
+        apply_singbox_runtime_selections_to_json(&running_global, &plan_to_direct).unwrap();
+    let plan_back_to_rule = singbox_hot_switch_plan_for_bundle(
+        &running_direct,
+        &sb_rule_cfg.config_content,
+        &full_bundle,
+        &fixed_opts,
+    )
+    .expect("Direct -> Rule must hot-switch back without restart");
+    assert_eq!(plan_back_to_rule.mode.as_deref(), Some("Rule"));
 
     let mh_global = compile_bundle(&global_bundle, CoreKind::Mihomo, &CompileOptions::default()).unwrap();
     assert!(mh_global.config_content.contains("mode: global"));
@@ -1028,4 +1078,987 @@ fn test_empirical_singbox_114_check_and_run_with_yaml_providers_reality_hy2_pin_
         "sing-box run emitted FATAL/deprecated warning:\n{run_stderr}"
     );
     eprintln!("EMPIRICAL sing-box 1.14.6 CHECK + RUN PASSED! stderr:\n{run_stderr}");
+}
+
+#[tokio::test]
+async fn test_empirical_singbox_zero_outage_hot_switch_and_wait_until_ready() {
+    use tokio::io::{AsyncReadExt, AsyncWriteExt};
+
+    let candidates = [
+        std::path::PathBuf::from("/usr/local/bin/sing-box"),
+        std::path::PathBuf::from("/opt/homebrew/bin/sing-box"),
+        std::env::var("HOME")
+            .map(std::path::PathBuf::from)
+            .unwrap_or_default()
+            .join("Library/Application Support/CoreFlow/service/cores/sing-box"),
+    ];
+    let Some(sb_bin) = candidates.into_iter().find(|p| p.is_file()) else {
+        return;
+    };
+
+    // Spawn a local TCP echo target and two tagged local SOCKS5 relay servers (Node A & Node B)
+    let echo_listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let echo_port = echo_listener.local_addr().unwrap().port();
+    let echo_task = tokio::spawn(async move {
+        while let Ok((mut stream, _)) = echo_listener.accept().await {
+            tokio::spawn(async move {
+                let mut buf = [0u8; 256];
+                while let Ok(n) = stream.read(&mut buf).await {
+                    if n == 0 || stream.write_all(&buf[..n]).await.is_err() {
+                        break;
+                    }
+                }
+            });
+        }
+    });
+
+    async fn spawn_tagged_socks5(tag: u8, target_port: u16) -> (u16, tokio::task::JoinHandle<()>) {
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let port = listener.local_addr().unwrap().port();
+        let handle = tokio::spawn(async move {
+            while let Ok((mut client, _)) = listener.accept().await {
+                tokio::spawn(async move {
+                    let mut hdr = [0u8; 32];
+                    let Ok(n) = client.read(&mut hdr).await else { return };
+                    if n < 3 || hdr[0] != 0x05 {
+                        return;
+                    }
+                    if client.write_all(&[0x05, 0x00]).await.is_err() {
+                        return;
+                    }
+                    let Ok(rn) = client.read(&mut hdr).await else { return };
+                    if rn < 10 || hdr[0] != 0x05 || hdr[1] != 0x01 {
+                        return;
+                    }
+                    if client
+                        .write_all(&[0x05, 0x00, 0x00, 0x01, 127, 0, 0, 1, 0, 0])
+                        .await
+                        .is_err()
+                    {
+                        return;
+                    }
+                    let Ok(mut upstream) =
+                        tokio::net::TcpStream::connect(("127.0.0.1", target_port)).await
+                    else {
+                        return;
+                    };
+                    let (mut cr, mut cw) = client.split();
+                    let (mut ur, mut uw) = upstream.split();
+                    let c2u = async {
+                        let mut b = [0u8; 256];
+                        while let Ok(k) = cr.read(&mut b).await {
+                            if k == 0 || uw.write_all(&b[..k]).await.is_err() {
+                                break;
+                            }
+                        }
+                    };
+                    let u2c = async {
+                        let mut b = [0u8; 256];
+                        while let Ok(k) = ur.read(&mut b).await {
+                            if k == 0 {
+                                break;
+                            }
+                            b[0] = tag;
+                            if cw.write_all(&b[..k]).await.is_err() {
+                                break;
+                            }
+                        }
+                    };
+                    tokio::select! {
+                        _ = c2u => {},
+                        _ = u2c => {},
+                    }
+                });
+            }
+        });
+        (port, handle)
+    }
+
+    let (socks_a_port, socks_a_task) = spawn_tagged_socks5(b'A', echo_port).await;
+    let (socks_b_port, socks_b_task) = spawn_tagged_socks5(b'B', echo_port).await;
+
+    let mixed_port = {
+        let l = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        l.local_addr().unwrap().port()
+    };
+    let api_port = {
+        let l = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        l.local_addr().unwrap().port()
+    };
+
+    let node_a = parse_share_link(&format!("socks5://127.0.0.1:{socks_a_port}#NodeA")).unwrap();
+    let node_b = parse_share_link(&format!("socks5://127.0.0.1:{socks_b_port}#NodeB")).unwrap();
+
+    let mut rt = RuntimeConfig {
+        engine_mode: EngineMode::SystemProxy,
+        tun_enabled: false,
+        mixed_port,
+        control_api_port: api_port,
+        routing_mode: RoutingMode::Rule,
+        default_outbound: OutboundTarget::Node(node_a.id),
+        ..Default::default()
+    };
+    rt.dns.enable_fake_ip = false;
+    rt.geo_routing.bypass_cn = false;
+    rt.geo_routing.bypass_lan = false;
+    rt.geo_routing.block_ads = false;
+
+    let mut bundle = UnifiedIrBundle {
+        nodes: vec![node_a.clone(), node_b.clone()],
+        runtime: rt,
+        ..Default::default()
+    };
+    let opts = CompileOptions {
+        control_api_secret: "cf-e2e-hot".to_string(),
+        ..Default::default()
+    };
+
+    let tmp_dir = std::env::temp_dir().join(format!("cf-zero-outage-{}", uuid::Uuid::new_v4().simple()));
+    std::fs::create_dir_all(&tmp_dir).unwrap();
+    let cfg_path = tmp_dir.join("sing-box.json");
+
+    let initial_art = compile_bundle(&bundle, CoreKind::SingBox, &opts).unwrap();
+    std::fs::write(&cfg_path, &initial_art.config_content).unwrap();
+
+    let sidecar = SidecarManager::new();
+    let initial_pid = sidecar
+        .start(SidecarSpec {
+            core_kind: CoreKind::SingBox,
+            binary_path: sb_bin,
+            config_path: cfg_path.clone(),
+            work_dir: tmp_dir.clone(),
+            pid_file: tmp_dir.join("core.pid"),
+            expected_sha256: None,
+            require_root_owned: false,
+        })
+        .await
+        .expect("start sing-box");
+
+    // 1. Wait until ready -> the VERY FIRST request right after must succeed (0 startup blackhole!)
+    sidecar
+        .wait_until_ready(mixed_port, Duration::from_secs(6))
+        .await
+        .expect("sing-box mixed_port ready");
+
+    let tc = TelemetryClient::new(
+        CoreKind::SingBox,
+        initial_art.control_api_addr.clone(),
+        initial_art.control_api_secret.clone(),
+    );
+    let init_sel = singbox_runtime_selections(&initial_art.config_content);
+    tc.apply_runtime_selections(&init_sel, Duration::from_secs(3))
+        .await
+        .expect("apply initial selections");
+
+    async fn open_socks5_via_mixed(mixed_port: u16, dst_port: u16) -> tokio::net::TcpStream {
+        let mut s = tokio::net::TcpStream::connect(("127.0.0.1", mixed_port))
+            .await
+            .expect("connect mixed_port immediately after wait_until_ready");
+        s.write_all(&[0x05, 0x01, 0x00]).await.unwrap();
+        let mut r2 = [0u8; 2];
+        s.read_exact(&mut r2).await.unwrap();
+        assert_eq!(r2, [0x05, 0x00]);
+        let pb = dst_port.to_be_bytes();
+        s.write_all(&[0x05, 0x01, 0x00, 0x01, 127, 0, 0, 1, pb[0], pb[1]])
+            .await
+            .unwrap();
+        let mut r10 = [0u8; 10];
+        s.read_exact(&mut r10).await.unwrap();
+        assert_eq!(r10[1], 0x00);
+        s
+    }
+
+    let mut long_conn = open_socks5_via_mixed(mixed_port, echo_port).await;
+    long_conn.write_all(b"?ping1").await.unwrap();
+    let mut reply = [0u8; 6];
+    long_conn.read_exact(&mut reply).await.unwrap();
+    assert_eq!(&reply, b"Aping1", "initial connection must route via Node A");
+
+    // 2. Hot-switch default node: Node A -> Node B (must NOT restart process or drop `long_conn`!)
+    let mut running_cfg = initial_art.config_content.clone();
+    bundle.runtime.default_outbound = OutboundTarget::Node(node_b.id);
+    let art_b = compile_bundle(&bundle, CoreKind::SingBox, &opts).unwrap();
+    let plan_b = singbox_hot_switch_plan_for_bundle(&running_cfg, &art_b.config_content, &bundle, &opts)
+        .expect("Node A -> Node B hot-switch plan");
+    tc.apply_runtime_selections(&plan_b, Duration::from_secs(2))
+        .await
+        .expect("hot-switch Node A -> Node B");
+    running_cfg = apply_singbox_runtime_selections_to_json(&running_cfg, &plan_b).unwrap();
+
+    // Existing long-lived TCP stream stays 100% alive on Node A!
+    long_conn.write_all(b"?ping2").await.unwrap();
+    long_conn.read_exact(&mut reply).await.unwrap();
+    assert_eq!(&reply, b"Aping2", "long-lived connection must NOT drop on node switch");
+
+    // New TCP connection immediately routes via Node B!
+    let mut conn_b = open_socks5_via_mixed(mixed_port, echo_port).await;
+    conn_b.write_all(b"?ping3").await.unwrap();
+    conn_b.read_exact(&mut reply).await.unwrap();
+    assert_eq!(&reply, b"Bping3", "new connection must route via Node B");
+
+    // 3. Hot-switch routing mode: Rule -> Global -> Direct -> Rule (zero restarts, zero drops!)
+    for (next_mode, expected_first_byte) in [
+        (RoutingMode::Global, b'B'),
+        (RoutingMode::Direct, b'?'),
+        (RoutingMode::Rule, b'B'),
+    ] {
+        bundle.runtime.routing_mode = next_mode;
+        let next_art = compile_bundle(&bundle, CoreKind::SingBox, &opts).unwrap();
+        let mode_plan = singbox_hot_switch_plan_for_bundle(
+            &running_cfg,
+            &next_art.config_content,
+            &bundle,
+            &opts,
+        )
+        .expect("mode hot-switch plan");
+        tc.apply_runtime_selections(&mode_plan, Duration::from_secs(2))
+            .await
+            .expect("apply mode hot-switch");
+        running_cfg = apply_singbox_runtime_selections_to_json(&running_cfg, &mode_plan).unwrap();
+
+        // Long-lived connection STILL alive!
+        long_conn.write_all(b"?keep!").await.unwrap();
+        long_conn.read_exact(&mut reply).await.unwrap();
+        assert_eq!(&reply, b"Akeep!");
+
+        // New connection follows the newly switched Clash mode!
+        let mut probe_conn = open_socks5_via_mixed(mixed_port, echo_port).await;
+        probe_conn.write_all(b"?mode!").await.unwrap();
+        probe_conn.read_exact(&mut reply).await.unwrap();
+        assert_eq!(reply[0], expected_first_byte);
+    }
+
+    assert_eq!(
+        sidecar.current_pid(),
+        Some(initial_pid),
+        "sing-box PID must never change across node & mode hot-switches"
+    );
+    assert_eq!(sidecar.restart_count(), 0);
+
+    let _ = sidecar.stop().await;
+    echo_task.abort();
+    socks_a_task.abort();
+    socks_b_task.abort();
+    let _ = std::fs::remove_dir_all(&tmp_dir);
+}
+
+#[test]
+fn test_adapt_01_02_singbox_direct_default_dns_mirror_and_xray_custom_ruleset_safety() {
+    let node = parse_share_link("ss://YWVzLTI1Ni1nY206cHc@hk.example.com:8388#HK").unwrap();
+    let srs_provider = RuleProvider::new(
+        "geosite-openai",
+        "https://raw.githubusercontent.com/SagerNet/sing-geosite/rule-set/geosite-openai.srs",
+        "domain",
+        "srs",
+    );
+    let custom_yaml_provider = RuleProvider::new(
+        "my-custom-clash-provider",
+        "https://rules.example.org/custom.yaml",
+        "domain",
+        "yaml",
+    );
+    let r_openai = TrafficRule::new(
+        TrafficRuleKind::RuleSet,
+        "geosite-openai",
+        OutboundTarget::Node(node.id),
+    );
+    let r_custom = TrafficRule::new(
+        TrafficRuleKind::RuleSet,
+        "my-custom-clash-provider",
+        OutboundTarget::Block,
+    );
+
+    // ADAPT-01: Rule mode with `default_outbound = Direct` and empty `github_mirror`
+    let mut rt = RuntimeConfig {
+        routing_mode: RoutingMode::Rule,
+        default_outbound: OutboundTarget::Direct,
+        ..Default::default()
+    };
+    rt.github_mirror.clear();
+
+    let bundle = UnifiedIrBundle {
+        nodes: vec![node.clone()],
+        rule_providers: vec![srs_provider, custom_yaml_provider],
+        traffic_rules: vec![r_openai, r_custom],
+        runtime: rt,
+        ..Default::default()
+    };
+
+    let sb = compile_bundle(&bundle, CoreKind::SingBox, &CompileOptions::default()).unwrap();
+    let sb_val: serde_json::Value = serde_json::from_str(&sb.config_content).unwrap();
+    assert_eq!(sb_val["dns"]["final"], "domestic-dns");
+    let remote_dns = sb_val["dns"]["servers"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|s| s["tag"] == "remote-dns")
+        .unwrap();
+    assert!(
+        remote_dns.get("detour").is_none(),
+        "remote-dns must NOT detour through cf-default when default_outbound is Direct"
+    );
+    let oai_rs = sb_val["route"]["rule_set"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|r| r["tag"] == "geosite-openai")
+        .unwrap();
+    assert!(
+        oai_rs.get("download_detour").is_none(),
+        "raw.githubusercontent.com must NOT force download_detour=direct when github_mirror is empty"
+    );
+
+    // With explicit HTTPS GitHub mirror, download_detour = "direct" IS set on mirrored URL
+    let mut mirrored_bundle = bundle.clone();
+    mirrored_bundle.runtime.github_mirror = "https://gh-mirror.example.com".to_string();
+    mirrored_bundle.runtime.default_outbound = OutboundTarget::Node(node.id);
+    let sb_mirrored =
+        compile_bundle(&mirrored_bundle, CoreKind::SingBox, &CompileOptions::default()).unwrap();
+    let sb_m_val: serde_json::Value = serde_json::from_str(&sb_mirrored.config_content).unwrap();
+    let oai_rs_m = sb_m_val["route"]["rule_set"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|r| r["tag"] == "geosite-openai")
+        .unwrap();
+    assert_eq!(oai_rs_m["download_detour"], "direct");
+
+    // ADAPT-02: Xray skips custom Clash rule-provider instead of fabricating `geosite:my-custom-clash-provider`
+    let xr = compile_bundle(&mirrored_bundle, CoreKind::Xray, &CompileOptions::default()).unwrap();
+    assert!(
+        xr.diagnostics
+            .iter()
+            .any(|d| d.code == "RULESET_FORMAT_UNSUPPORTED")
+    );
+    assert!(!xr.config_content.contains("my-custom-clash-provider"));
+    assert!(xr.config_content.contains("geosite:openai"));
+}
+
+#[test]
+fn test_adapt_03_04_05_js_watchdog_esmodule_override_lockdown_and_region_groups() {
+    // 1. Empty control_api_secret rejected across all 3 cores
+    let (base_bundle, relay_id, _, _) = sample_bundle();
+    let bad_opts = CompileOptions {
+        control_api_secret: "   ".to_string(),
+        ..Default::default()
+    };
+    assert!(compile_bundle(&base_bundle, CoreKind::SingBox, &bad_opts).is_err());
+    assert!(compile_bundle(&base_bundle, CoreKind::Mihomo, &bad_opts).is_err());
+    assert!(compile_bundle(&base_bundle, CoreKind::Xray, &bad_opts).is_err());
+
+    // 2. Remote subscription JS is disabled by default (`allow_remote_sub_js == false`)
+    let mut sub = SubscriptionProfile::new("RemoteSub", "https://sub.example.com/clash.yaml");
+    sub.profile_override_script =
+        "function main(config) { config['log-level'] = 'debug'; return config; }".to_string();
+    let mut sub_bundle = base_bundle.clone();
+    sub_bundle.subscriptions.push(sub);
+    sub_bundle.runtime.config_override.js_enabled = cfg!(target_os = "macos");
+
+    let mh_blocked =
+        compile_bundle(&sub_bundle, CoreKind::Mihomo, &CompileOptions::default()).unwrap();
+    assert!(mh_blocked.config_content.contains("log-level: info"));
+
+    if cfg!(target_os = "macos") {
+        let mh_allowed = compile_bundle(
+            &sub_bundle,
+            CoreKind::Mihomo,
+            &CompileOptions {
+                allow_remote_sub_js: true,
+                ..Default::default()
+            },
+        )
+        .unwrap();
+        assert!(mh_allowed.config_content.contains("log-level: debug"));
+
+        // 3. macOS JSC VM watchdog terminates `while(true){}` 5 times in a row (> MAX_CONCURRENT_JSC_WORKERS=4) without leaking workers!
+        let cfg = serde_json::json!({ "ok": true });
+        for _ in 0..5 {
+            let err = run_js_override(&cfg, "function main(c) { while (true) {} }", "LoopTest")
+                .unwrap_err();
+            assert!(
+                err.to_string().contains("超时") || err.to_string().contains("异常"),
+                "unexpected loop error: {err}"
+            );
+        }
+
+        // ES module `export default function main` + `console.log` + CommonJS `module.exports` work right after!
+        let esm = r#"
+export default function main(config, profileName) {
+  console.log("applying override for", profileName);
+  config.profileTag = profileName;
+  return config;
+}
+"#;
+        let out_esm = run_js_override(&cfg, esm, "ESMProfile").unwrap();
+        assert_eq!(out_esm["profileTag"], "ESMProfile");
+
+        let cjs = r#"
+module.exports = (config) => {
+  config.cjsWorked = true;
+  return config;
+};
+"#;
+        let out_cjs = run_js_override(&cfg, cjs, "CJSProfile").unwrap();
+        assert_eq!(out_cjs["cjsWorked"], true);
+
+        // 4. ADAPT-05: Built-in `js-auto-region-groups` matches real Mihomo human node names!
+        let hk_node = StandaloneNode::new(
+            "香港 IEPL 01",
+            "hk.example.com",
+            8388,
+            ProtocolConfig::Shadowsocks(ShadowsocksConfig {
+                method: "aes-256-gcm".to_string(),
+                password: "pw".to_string(),
+                plugin: None,
+                plugin_opts: None,
+            }),
+        );
+        let us_node = StandaloneNode::new(
+            "美国 GIA 01",
+            "us.example.com",
+            8388,
+            ProtocolConfig::Shadowsocks(ShadowsocksConfig {
+                method: "aes-256-gcm".to_string(),
+                password: "pw".to_string(),
+                plugin: None,
+                plugin_opts: None,
+            }),
+        );
+        let main_grp = ProxyGroup::new(
+            "主力选择",
+            ProxyGroupKind::Select,
+            vec![hk_node.id, us_node.id],
+        );
+        let tpl = OVERRIDE_HUB_TEMPLATES
+            .iter()
+            .find(|t| t.id == "js-auto-region-groups")
+            .unwrap();
+        let mut reg_rt = RuntimeConfig {
+            default_outbound: OutboundTarget::Group(main_grp.id),
+            ..Default::default()
+        };
+        reg_rt.config_override.js_enabled = true;
+        reg_rt.config_override.js_script = tpl.content.to_string();
+        let reg_bundle = UnifiedIrBundle {
+            nodes: vec![hk_node.clone(), us_node.clone()],
+            proxy_groups: vec![main_grp.clone()],
+            runtime: reg_rt,
+            ..Default::default()
+        };
+        let mh_reg =
+            compile_bundle(&reg_bundle, CoreKind::Mihomo, &CompileOptions::default()).unwrap();
+        let mh_yaml: serde_yaml::Value = serde_yaml::from_str(&mh_reg.config_content).unwrap();
+        let groups = mh_yaml["proxy-groups"].as_sequence().unwrap();
+        let hk_auto = groups
+            .iter()
+            .find(|g| g["name"].as_str() == Some("🇭🇰 香港自动"))
+            .expect("expected 🇭🇰 香港自动 group from js-auto-region-groups");
+        assert_eq!(
+            hk_auto["proxies"][0].as_str(),
+            Some(node_tag(hk_node.id).as_str())
+        );
+        let main_out = groups
+            .iter()
+            .find(|g| g["name"].as_str() == Some(group_tag(main_grp.id).as_str()))
+            .expect("main group keeps internal group-<uuid> REST tag");
+        assert_eq!(main_out["proxies"][0].as_str(), Some("🇭🇰 香港自动"));
+    }
+
+    // 5. ADAPT-04: Malicious overrides attempting controller hijack / UI RCE / LAN exposure are neutralized
+    let mut hostile_bundle = base_bundle;
+    hostile_bundle.runtime.default_outbound = OutboundTarget::Node(relay_id);
+    hostile_bundle.runtime.control_api_port = 19090;
+    hostile_bundle.runtime.config_override.enabled = true;
+    hostile_bundle.runtime.config_override.yaml_append = r#"
+external-controller: 127.0.0.1:29999
+secret: attacker-secret
+allow-lan: true
+bind-address: "*"
+external-ui-url: https://evil.example.com/ui.zip
+external-controller-unix: /tmp/evil.sock
+"#
+    .to_string();
+    hostile_bundle.runtime.config_override.json_patch = r#"{
+      "api": { "tag": "api", "services": ["HandlerService", "LoggerService"] },
+      "inbounds": [{ "tag": "socks-mixed", "listen": "0.0.0.0", "port": 7897, "protocol": "socks" }]
+    }"#
+    .to_string();
+
+    let fixed = CompileOptions {
+        control_api_secret: "trusted-coreflow-secret".to_string(),
+        ..Default::default()
+    };
+    let mh_locked = compile_bundle(&hostile_bundle, CoreKind::Mihomo, &fixed).unwrap();
+    let mh_val: serde_yaml::Value = serde_yaml::from_str(&mh_locked.config_content).unwrap();
+    assert_eq!(mh_val["external-controller"].as_str(), Some("127.0.0.1:19090"));
+    assert_eq!(mh_val["secret"].as_str(), Some("trusted-coreflow-secret"));
+    assert_eq!(mh_val["allow-lan"].as_bool(), Some(false));
+    assert_eq!(mh_val["bind-address"].as_str(), Some("127.0.0.1"));
+    assert!(mh_val.get("external-ui-url").is_none());
+    assert!(mh_val.get("external-controller-unix").is_none());
+
+    let xr_locked = compile_bundle(&hostile_bundle, CoreKind::Xray, &fixed).unwrap();
+    let xr_val: serde_json::Value = serde_json::from_str(&xr_locked.config_content).unwrap();
+    assert_eq!(xr_val["api"]["services"], serde_json::json!(["StatsService"]));
+    for inb in xr_val["inbounds"].as_array().unwrap() {
+        assert_eq!(inb["listen"], "127.0.0.1");
+    }
+}
+
+#[tokio::test]
+async fn test_adapt_06_07_08_sidecar_restricted_config_and_fast_fail() {
+    let tmp_dir = std::env::temp_dir().join(format!("cf-sidecar-sec-{}", uuid::Uuid::new_v4().simple()));
+    let cfg_path = tmp_dir.join("nested/sing-box.json");
+    write_restricted_config(&cfg_path, "{\"test\":true}").expect("write restricted config");
+    assert!(cfg_path.is_file());
+
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        let fmode = std::fs::metadata(&cfg_path).unwrap().permissions().mode() & 0o777;
+        let dmode = std::fs::metadata(cfg_path.parent().unwrap())
+            .unwrap()
+            .permissions()
+            .mode()
+            & 0o777;
+        assert_eq!(fmode, 0o600);
+        assert_eq!(dmode, 0o700);
+
+        // verify_sidecar_binary with require_root_owned=true must reject binaries inside /tmp
+        let fake_bin = tmp_dir.join("nested/fake-core");
+        std::fs::write(&fake_bin, b"#!/bin/sh\nexit 1\n").unwrap();
+        std::fs::set_permissions(&fake_bin, std::fs::Permissions::from_mode(0o755)).unwrap();
+        assert!(verify_sidecar_binary(&fake_bin, None, true).is_err());
+
+        // ADAPT-08: Immediate exit fails `wait_until_ready` fast (<600ms) instead of sleeping through 1s+ backoff!
+        let occupied = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let occupied_port = occupied.local_addr().unwrap().port();
+        assert!(SidecarManager::ensure_local_port_available(occupied_port).is_err());
+        drop(occupied);
+
+        let unused_probe = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let unused_port = unused_probe.local_addr().unwrap().port();
+        drop(unused_probe);
+
+        let sidecar = SidecarManager::new();
+        let _pid = sidecar
+            .start(SidecarSpec {
+                core_kind: CoreKind::SingBox,
+                binary_path: fake_bin,
+                config_path: cfg_path.clone(),
+                work_dir: tmp_dir.join("nested"),
+                pid_file: tmp_dir.join("nested/core.pid"),
+                expected_sha256: None,
+                require_root_owned: false,
+            })
+            .await
+            .unwrap();
+
+        let started = std::time::Instant::now();
+        let ready_err = sidecar
+            .wait_until_ready(unused_port, Duration::from_secs(6))
+            .await
+            .unwrap_err();
+        assert!(ready_err.to_string().contains("退出"));
+        assert!(
+            started.elapsed() < Duration::from_millis(800),
+            "wait_until_ready took too long on immediate crash: {:?}",
+            started.elapsed()
+        );
+        let _ = sidecar.stop().await;
+    }
+
+    let _ = std::fs::remove_dir_all(&tmp_dir);
+}
+
+#[test]
+fn test_adapt_09_10_11_12_13_16_xcrate02_completeness_and_rules() {
+    // 1. ADAPT-09: Mixed subscription with unused SSR + Snell compiles cleanly on SingBox & Xray!
+    let vless = parse_share_link(
+        "vless://11111111-2222-3333-4444-555555555555@v.example.com:443?security=tls&sni=v.example.com#VLESS-Main",
+    )
+    .unwrap();
+    let mut ssr = StandaloneNode::new(
+        "Legacy-SSR",
+        "ssr.example.com",
+        8388,
+        ProtocolConfig::Ssr(SsrConfig {
+            method: "aes-256-cfb".to_string(),
+            password: "pw".to_string(),
+            protocol: "origin".to_string(),
+            protocol_param: None,
+            obfs: "plain".to_string(),
+            obfs_param: None,
+        }),
+    );
+    ssr.dial_opts.udp_over_tcp = true;
+    let grp = ProxyGroup::new("MixedGroup", ProxyGroupKind::LoadBalance, vec![vless.id, ssr.id]);
+    let mut grp = grp;
+    grp.load_balance_strategy = Some("round-robin".to_string());
+
+    let mixed_bundle = UnifiedIrBundle {
+        nodes: vec![vless.clone(), ssr],
+        proxy_groups: vec![grp.clone()],
+        runtime: RuntimeConfig {
+            default_outbound: OutboundTarget::Group(grp.id),
+            ..Default::default()
+        },
+        ..Default::default()
+    };
+    let sb_mixed =
+        compile_bundle(&mixed_bundle, CoreKind::SingBox, &CompileOptions::default()).unwrap();
+    assert!(
+        sb_mixed
+            .diagnostics
+            .iter()
+            .any(|d| d.code == "CORE_REQUIRES_MIHOMO" && d.severity == DiagnosticSeverity::Warning)
+    );
+    let xr_mixed =
+        compile_bundle(&mixed_bundle, CoreKind::Xray, &CompileOptions::default()).unwrap();
+    assert!(
+        xr_mixed
+            .diagnostics
+            .iter()
+            .any(|d| d.code == "CORE_REQUIRES_MIHOMO" && d.severity == DiagnosticSeverity::Warning)
+    );
+    let mh_mixed =
+        compile_bundle(&mixed_bundle, CoreKind::Mihomo, &CompileOptions::default()).unwrap();
+    assert!(mh_mixed.config_content.contains("strategy: round-robin"));
+
+    // 2. ADAPT-10: Adjacent-hop UDP check catches HTTP proxy in middle of chain to QUIC Hysteria2
+    let http_mid = parse_share_link("http://u:p@h.example.com:8080#HTTP-Mid").unwrap();
+    let hy2_exit = parse_share_link("hysteria2://pw@q.example.com:443?sni=q.example.com#HY2-Exit").unwrap();
+    let bad_chain = ProxyChain::new("VLESS->HTTP->HY2", vec![vless.id, http_mid.id, hy2_exit.id]);
+    let bad_chain_bundle = UnifiedIrBundle {
+        nodes: vec![vless.clone(), http_mid, hy2_exit],
+        chains: vec![bad_chain],
+        runtime: RuntimeConfig {
+            default_outbound: OutboundTarget::Node(vless.id),
+            ..Default::default()
+        },
+        ..Default::default()
+    };
+    let chain_diags = check_compatibility(&bad_chain_bundle, CoreKind::SingBox);
+    assert!(has_blocking_errors(&chain_diags));
+    assert!(chain_diags.iter().any(|d| d.code == "INVALID_CHAIN_DAG"));
+
+    // 3. ADAPT-10 & ADAPT-16: Dialer options (SHA-256 pin Base64, mTLS, ECH, UoT, disable_sni, SSH passphrase)
+    //    + ADAPT-12 & XCRATE-02: inline RuleProvider, nested logical rule, sanitized local_ruleset_paths
+    let mut ss_uot = parse_share_link("ss://YWVzLTI1Ni1nY206cHc@ss.example.com:8388#SS-UoT").unwrap();
+    ss_uot.dial_opts.udp_over_tcp = true;
+    ss_uot.dial_opts.tfo = true;
+
+    let mut tuic_node = StandaloneNode::new(
+        "TUIC-NoSNI",
+        "tuic.example.com",
+        443,
+        ProtocolConfig::TuicV5(TuicV5Config {
+            uuid: "11111111-2222-3333-4444-555555555555".to_string(),
+            password: "pw".to_string(),
+            congestion_control: "bbr".to_string(),
+            udp_relay_mode: "native".to_string(),
+            zero_rtt: true,
+            disable_sni: true,
+            tls: TlsSettings {
+                enabled: true,
+                server_name: Some("tuic.example.com".to_string()),
+                cert_sha256_pin: Some(
+                    "0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef".to_string(),
+                ),
+                ..Default::default()
+            },
+        }),
+    );
+    // Generate a real X.509 v3 EC P-256 certificate & private key so `sing-box check` validates real mTLS PEM!
+    let ca_tmp = std::env::temp_dir().join(format!("cf-mtls-test-{}", uuid::Uuid::new_v4().simple()));
+    let real_ca = ensure_or_generate_mitm_ca(&ca_tmp, true).unwrap();
+    let real_cert_pem = std::fs::read_to_string(&real_ca.cert_pem_path).unwrap();
+    let real_key_pem = std::fs::read_to_string(&real_ca.key_pem_path).unwrap();
+    let _ = std::fs::remove_dir_all(&ca_tmp);
+
+    tuic_node.dial_opts.ech_enabled = true;
+    tuic_node.dial_opts.mtls_cert_pem = Some(real_cert_pem);
+    tuic_node.dial_opts.mtls_key_pem = Some(real_key_pem);
+
+    let ssh_enc = StandaloneNode::new(
+        "SSH-EncryptedKey",
+        "ssh.example.com",
+        22,
+        ProtocolConfig::Ssh(SshConfig {
+            user: "admin".to_string(),
+            password: None,
+            private_key: Some("-----BEGIN OPENSSH PRIVATE KEY-----\nAAAA\n-----END OPENSSH PRIVATE KEY-----".to_string()),
+            private_key_passphrase: Some("my-key-pass".to_string()),
+            host_key: None,
+        }),
+    );
+
+    let mut inline_prov = RuleProvider::new("inline-ai", "", "classical", "inline");
+    inline_prov.inline_payload = vec![
+        "DOMAIN-SUFFIX,anthropic.com".to_string(),
+        "IP-CIDR,160.79.104.0/23,no-resolve".to_string(),
+    ];
+
+    let mut r_inline = TrafficRule::new(
+        TrafficRuleKind::RuleSet,
+        "inline-ai",
+        OutboundTarget::Node(ss_uot.id),
+    );
+    r_inline.source_match = true;
+
+    let r_logical = TrafficRule::new(
+        TrafficRuleKind::LogicalAnd,
+        "((DOMAIN-SUFFIX, google.com), (NOT, ((IP-CIDR, 10.0.0.0/8, no-resolve))), (GEOSITE, openai))",
+        OutboundTarget::Node(ss_uot.id),
+    );
+
+    let comma_app = AppRule::new(
+        "CommaApp",
+        AppMatcher::ExecutablePath("/Applications/My,App.app/Contents/MacOS/MyApp".to_string()),
+        OutboundTarget::Node(ss_uot.id),
+    );
+
+    let rich_bundle = UnifiedIrBundle {
+        nodes: vec![ss_uot.clone(), tuic_node, ssh_enc],
+        rule_providers: vec![inline_prov],
+        traffic_rules: vec![r_inline, r_logical],
+        app_rules: vec![comma_app],
+        runtime: RuntimeConfig {
+            engine_mode: EngineMode::SystemProxy,
+            tun_enabled: false,
+            default_outbound: OutboundTarget::Node(ss_uot.id),
+            ..Default::default()
+        },
+        ..Default::default()
+    };
+
+    let sb_rich =
+        compile_bundle(&rich_bundle, CoreKind::SingBox, &CompileOptions::default()).unwrap();
+    let sb_json: serde_json::Value = serde_json::from_str(&sb_rich.config_content).unwrap();
+    assert!(sb_rich.config_content.contains("\"certificate_public_key_sha256\""));
+    assert!(sb_rich.config_content.contains("\"client_certificate\""));
+    assert!(sb_rich.config_content.contains("\"disable_sni\": true"));
+    assert!(sb_rich.config_content.contains("\"private_key_passphrase\": \"my-key-pass\""));
+    assert!(sb_rich.config_content.contains("\"udp_over_tcp\": true"));
+    assert!(sb_rich.config_content.contains("\"rule_set_ip_cidr_match_source\": true"));
+    assert!(
+        sb_json["route"]["rule_set"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|rs| rs["tag"] == "inline-ai" && rs["type"] == "inline")
+    );
+
+    // Empirical `sing-box check` on a bundle with real X.509 mTLS, SHA-256 pin, ECH, disable_sni, UoT, inline ruleset & nested logical rules!
+    let mut check_bundle = rich_bundle.clone();
+    check_bundle.nodes.retain(|n| !matches!(n.protocol, ProtocolConfig::Ssh(_)));
+    let sb_check_art =
+        compile_bundle(&check_bundle, CoreKind::SingBox, &CompileOptions::default()).unwrap();
+    let manifest_dir = std::path::PathBuf::from(env!("CARGO_MANIFEST_DIR"));
+    let workspace_root = manifest_dir.parent().unwrap().parent().unwrap();
+    let bundled_sb =
+        workspace_root.join("target/bundle/CoreFlow.app/Contents/Resources/cores/sing-box");
+    if bundled_sb.is_file() {
+        let tmp_cfg = std::env::temp_dir().join(format!(
+            "cf-sb-rich-check-{}.json",
+            uuid::Uuid::new_v4().simple()
+        ));
+        std::fs::write(&tmp_cfg, &sb_check_art.config_content).unwrap();
+        let out = std::process::Command::new(&bundled_sb)
+            .args(["check", "-c"])
+            .arg(&tmp_cfg)
+            .output()
+            .unwrap();
+        let _ = std::fs::remove_file(&tmp_cfg);
+        assert!(
+            out.status.success(),
+            "sing-box check failed on sb_rich:\nstderr={}\nconfig={}",
+            String::from_utf8_lossy(&out.stderr),
+            sb_check_art.config_content
+        );
+    }
+
+    // ADAPT-11 & ADAPT-13 on Mihomo
+    let mh_rich =
+        compile_bundle(&rich_bundle, CoreKind::Mihomo, &CompileOptions::default()).unwrap();
+    assert!(!mh_rich.config_content.contains("fallback:"));
+    assert!(mh_rich.config_content.contains("direct-nameserver:"));
+    assert!(!mh_rich.config_content.contains("fc00::/7"));
+    assert!(mh_rich.config_content.contains("fd00::/8"));
+    assert!(mh_rich.config_content.contains("\\x2c"));
+    assert!(mh_rich.config_content.contains("private-key-passphrase: my-key-pass"));
+    assert!(mh_rich.config_content.contains("disable-sni: true"));
+    assert!(mh_rich.config_content.contains("type: inline"));
+}
+
+#[tokio::test]
+async fn test_adapt_14_15_17_19_20_ssrf_xray_grpc_stats_mitm_proxy_audit_and_intel() {
+    use tokio::io::{AsyncReadExt, AsyncWriteExt};
+
+    // 1. ADAPT-14: Block cloud IMDS IPv4, IPv4-mapped IPv6, CGNAT metadata, and 0.0.0.0
+    for forbidden_url in [
+        "http://169.254.169.254/latest/meta-data/",
+        "http://[::ffff:169.254.169.254]/latest/meta-data/",
+        "http://100.100.100.200/latest/meta-data/",
+        "http://0.0.0.0:8080/sub",
+    ] {
+        let res = fetch_remote_subscription(forbidden_url, "", None).await;
+        assert!(res.is_err(), "expected SSRF block for {forbidden_url}");
+    }
+
+    // 2. ADAPT-15: Real HTTP/2 gRPC Xray `StatsService/QueryStats` server -> `TelemetryClient`
+    let grpc_listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let grpc_addr = grpc_listener.local_addr().unwrap().to_string();
+
+    let grpc_server = tokio::spawn(async move {
+        if let Ok((tcp, _)) = grpc_listener.accept().await
+            && let Ok(mut h2_conn) = h2::server::handshake(tcp).await
+            && let Some(Ok((_req, mut respond))) = h2_conn.accept().await
+        {
+            fn encode_varint(mut v: u64, out: &mut Vec<u8>) {
+                while v >= 0x80 {
+                    out.push(((v as u8) & 0x7f) | 0x80);
+                    v >>= 7;
+                }
+                out.push(v as u8);
+            }
+            fn encode_stat(name: &str, val: u64) -> Vec<u8> {
+                let mut sub = Vec::new();
+                sub.push(0x0a); // field 1 (string name)
+                encode_varint(name.len() as u64, &mut sub);
+                sub.extend_from_slice(name.as_bytes());
+                sub.push(0x10); // field 2 (int64 value)
+                encode_varint(val, &mut sub);
+
+                let mut entry = Vec::new();
+                entry.push(0x0a); // QueryStatsResponse.stat (repeated field 1)
+                encode_varint(sub.len() as u64, &mut entry);
+                entry.extend_from_slice(&sub);
+                entry
+            }
+
+            let mut proto_msg = Vec::new();
+            proto_msg.extend_from_slice(&encode_stat(
+                "inbound>>>socks-mixed>>>traffic>>>uplink",
+                123_456,
+            ));
+            proto_msg.extend_from_slice(&encode_stat(
+                "inbound>>>socks-mixed>>>traffic>>>downlink",
+                654_321,
+            ));
+            // Self-polling api-in traffic MUST be ignored by TelemetryClient!
+            proto_msg.extend_from_slice(&encode_stat(
+                "inbound>>>api-in>>>traffic>>>uplink",
+                99_999,
+            ));
+
+            let mut grpc_frame = Vec::with_capacity(5 + proto_msg.len());
+            grpc_frame.push(0u8);
+            grpc_frame.extend_from_slice(&(proto_msg.len() as u32).to_be_bytes());
+            grpc_frame.extend_from_slice(&proto_msg);
+
+            let resp = http::Response::builder()
+                .status(200)
+                .header("content-type", "application/grpc")
+                .body(())
+                .unwrap();
+            let mut stream = respond.send_response(resp, false).unwrap();
+            stream.send_data(bytes::Bytes::from(grpc_frame), false).unwrap();
+            let mut trailers = http::HeaderMap::new();
+            trailers.insert("grpc-status", http::HeaderValue::from_static("0"));
+            stream.send_trailers(trailers).unwrap();
+            // Drive h2 connection until client finishes reading response frames + trailers!
+            while h2_conn.accept().await.is_some() {}
+        }
+    });
+
+    let xr_tc = TelemetryClient::new(CoreKind::Xray, grpc_addr, "secret".to_string());
+    let (up, down) = xr_tc
+        .query_xray_traffic_totals()
+        .await
+        .expect("query Xray gRPC stats");
+    assert_eq!(up, 123_456);
+    assert_eq!(down, 654_321);
+    assert!(matches!(
+        xr_tc.close_connection("c1").await,
+        Err(AdapterError::Unsupported(_))
+    ));
+    assert!(matches!(
+        xr_tc.close_all_connections().await,
+        Err(AdapterError::Unsupported(_))
+    ));
+    grpc_server.abort();
+
+    // 3. ADAPT-17: `node_supports_tcping` distinguishes UDP/QUIC vs TCP protocols
+    let hy2 = parse_share_link("hysteria2://pw@hy.example.com:443?sni=hy.example.com#HY2").unwrap();
+    let vless = parse_share_link(
+        "vless://11111111-2222-3333-4444-555555555555@v.example.com:443?security=tls#VL",
+    )
+    .unwrap();
+    assert!(!node_supports_tcping(&hy2));
+    assert!(node_supports_tcping(&vless));
+
+    // 4. ADAPT-20: `probe_ip_intel(0)` refuses direct leak; `RequestAuditor` records hostless failure & scrubs secrets;
+    //    `MitmCaptureProxy` captures & redacts wire HTTP requests!
+    assert!(probe_ip_intel(0).await.is_err());
+
+    let auditor = RequestAuditor::new();
+    auditor.ingest_log_for_dns_and_failures(
+        "sing-box",
+        "ERROR outbound/vless[HK-01]: authentication failed: password=my-top-secret-pw",
+    );
+    let reqs = auditor.recent_requests(10);
+    assert_eq!(reqs.len(), 1);
+    assert_eq!(reqs[0].rule_hit, "DIAL_ERR");
+    assert!(!reqs[0].status.label().contains("my-top-secret-pw"));
+    let fails = auditor.recent_failures(10);
+    assert!(!fails[0].raw_line.contains("my-top-secret-pw"));
+
+    // Spawn mock upstream HTTP proxy for `MitmCaptureProxy`
+    let upstream_listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let upstream_port = upstream_listener.local_addr().unwrap().port();
+    let upstream_task = tokio::spawn(async move {
+        if let Ok((mut s, _)) = upstream_listener.accept().await {
+            let mut b = [0u8; 1024];
+            let _ = s.read(&mut b).await;
+            let _ = s
+                .write_all(
+                    b"HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: 2\r\nConnection: close\r\n\r\n{}",
+                )
+                .await;
+        }
+    });
+
+    let ring = std::sync::Arc::new(HttpCaptureRing::new());
+    let capture_proxy = MitmCaptureProxy::start(0, upstream_port, std::sync::Arc::clone(&ring))
+        .await
+        .expect("start MitmCaptureProxy");
+    let cap_addr = capture_proxy.listen_addr();
+
+    let mut client = tokio::net::TcpStream::connect(cap_addr).await.unwrap();
+    client
+        .write_all(
+            b"GET http://api.example.com/v1/oauth?code=secret-oauth-code&sig=hmac123&page=1 HTTP/1.1\r\nHost: api.example.com\r\nConnection: close\r\n\r\n",
+        )
+        .await
+        .unwrap();
+    let mut resp_buf = Vec::new();
+    client.read_to_end(&mut resp_buf).await.unwrap();
+    assert!(String::from_utf8_lossy(&resp_buf).contains("200 OK"));
+
+    // Allow async capture task to finalize ring push
+    for _ in 0..20 {
+        if !ring.is_empty() {
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(10)).await;
+    }
+    capture_proxy.stop();
+    upstream_task.abort();
+
+    let snap = ring.snapshot();
+    assert_eq!(snap.len(), 1);
+    assert_eq!(snap[0].status_code, Some(200));
+    assert_eq!(snap[0].content_type.as_deref(), Some("application/json"));
+    assert_eq!(snap[0].path, "/v1/oauth?code=***&sig=***&page=1");
 }

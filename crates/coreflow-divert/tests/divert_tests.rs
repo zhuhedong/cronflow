@@ -183,4 +183,301 @@ fn test_macos_app_and_process_discovery() {
     let udp_owner = coreflow_divert::macos::lookup_process_by_local_port(udp_port, false)
         .expect("sysctl udp pcblist_n should resolve owning process");
     assert_eq!(udp_owner.pid, my_pid);
+
+    // Verify parent process lookup (`PROC_PIDTBSDINFO` `pbi_ppid`) resolves our parent process cleanly
+    let _ = coreflow_divert::macos::lookup_parent_process(my_pid);
+}
+
+#[test]
+fn test_is_routable_public_vps_ip_rejects_all_bogons_fakeip_and_mapped_v6() {
+    use std::net::IpAddr;
+
+    for rejected in [
+        "0.0.0.0",
+        "0.42.1.1",
+        "127.0.0.1",
+        "127.255.255.254",
+        "10.0.0.1",
+        "172.16.0.1",
+        "172.31.255.254",
+        "192.168.1.1",
+        "169.254.10.20",
+        "198.18.0.1",
+        "198.18.0.2",
+        "198.19.255.255",
+        "224.0.0.1",
+        "240.0.0.1",
+        "255.255.255.255",
+        "::",
+        "::1",
+        "fe80::1",
+        "fc00::1",
+        "fd12:3456:789a::1",
+        "ff02::1",
+        "::ffff:127.0.0.1",
+        "::ffff:198.18.0.5",
+        "::ffff:192.168.0.1",
+    ] {
+        let ip: IpAddr = rejected.parse().unwrap();
+        assert!(
+            !is_routable_public_vps_ip(ip),
+            "expected {rejected} to be rejected as non-routable/bogon/Fake-IP"
+        );
+    }
+
+    for accepted in [
+        "1.1.1.1",
+        "8.8.8.8",
+        "198.17.255.254",
+        "198.20.0.1",
+        "203.0.113.42",
+        "2606:4700:4700::1111",
+        "::ffff:8.8.8.8",
+    ] {
+        let ip: IpAddr = accepted.parse().unwrap();
+        assert!(
+            is_routable_public_vps_ip(ip),
+            "expected {accepted} to be accepted as routable unicast VPS IP"
+        );
+    }
+}
+
+#[test]
+fn test_port_owner_cache_handles_ephemeral_port_burst_and_targeted_lookup() {
+    use std::collections::HashMap;
+    use std::sync::atomic::{AtomicUsize, Ordering};
+    use std::time::Duration;
+
+    let cache = PortOwnerCache::new(Duration::from_secs(1), Duration::from_millis(50));
+    let snapshot_calls = AtomicUsize::new(0);
+
+    // 1. Initial miss populates port 50001
+    let p1 = cache.lookup(50001, true, || {
+        snapshot_calls.fetch_add(1, Ordering::SeqCst);
+        Some(HashMap::from([(50001u16, 1001u32)]))
+    });
+    assert_eq!(p1, Some(1001));
+    assert_eq!(snapshot_calls.load(Ordering::SeqCst), 1);
+
+    // 2. Immediate burst miss (< 1ms, inside 50ms min_refresh_interval) on newly opened port 50002 MUST refresh!
+    let p2 = cache.lookup(50002, true, || {
+        snapshot_calls.fetch_add(1, Ordering::SeqCst);
+        Some(HashMap::from([(50001u16, 1001u32), (50002u16, 2002u32)]))
+    });
+    assert_eq!(p2, Some(2002));
+    assert_eq!(snapshot_calls.load(Ordering::SeqCst), 2);
+
+    // 3. Subsequent hit on 50001 is served in O(1) without calling fetch
+    let p1_again = cache.lookup(50001, true, || {
+        snapshot_calls.fetch_add(1, Ordering::SeqCst);
+        None
+    });
+    assert_eq!(p1_again, Some(1001));
+    assert_eq!(snapshot_calls.load(Ordering::SeqCst), 2);
+
+    // 4. `lookup_with_targeted` resolves port 50003 via targeted query without full snapshot
+    let p3 = cache.lookup_with_targeted(
+        50003,
+        true,
+        |port| (port == 50003).then_some(3003),
+        || {
+            snapshot_calls.fetch_add(1, Ordering::SeqCst);
+            None
+        },
+    );
+    assert_eq!(p3, Some(3003));
+    assert_eq!(snapshot_calls.load(Ordering::SeqCst), 2);
+}
+
+#[test]
+fn test_process_flow_router_priority_wildcards_and_ancestor_inheritance() {
+    let node_us = Uuid::now_v7();
+    let node_jp = Uuid::now_v7();
+
+    let mut rule_block = AppRule::new(
+        "BlockedCLI",
+        AppMatcher::ProcessName("blocked-cli".to_string()),
+        OutboundTarget::Block,
+    );
+    rule_block.priority = 5;
+
+    let mut rule_vscode = AppRule::new(
+        "VSCode",
+        AppMatcher::BundleId("com.microsoft.VSCode".to_string()),
+        OutboundTarget::Node(node_us),
+    );
+    rule_vscode.priority = 10;
+    rule_vscode.include_child_processes = true;
+
+    let mut rule_git_direct = AppRule::new(
+        "GitDirect",
+        AppMatcher::ProcessName("git".to_string()),
+        OutboundTarget::Direct,
+    );
+    rule_git_direct.priority = 20;
+
+    let mut rule_opt_wildcard = AppRule::new(
+        "OptTools",
+        AppMatcher::ExecutablePath("/opt/custom/bin/*".to_string()),
+        OutboundTarget::Node(node_jp),
+    );
+    rule_opt_wildcard.priority = 30;
+
+    let router = ProcessFlowRouter::new();
+    router.update_plan(&InterceptionPlan {
+        mode: EngineMode::UtunSplit,
+        app_rules: vec![rule_git_direct, rule_opt_wildcard, rule_vscode, rule_block],
+        app_whitelist_only: true,
+        target_ports: vec![
+            TargetPortEntry {
+                target: OutboundTarget::Node(node_us),
+                listen_addr: "127.0.0.1".to_string(),
+                listen_port: 24101,
+                socks_user: String::new(),
+                socks_pass: String::new(),
+                outbound_label: "US".to_string(),
+            },
+            TargetPortEntry {
+                target: OutboundTarget::Node(node_jp),
+                listen_addr: "127.0.0.1".to_string(),
+                listen_port: 24102,
+                socks_user: String::new(),
+                socks_pass: String::new(),
+                outbound_label: "JP".to_string(),
+            },
+        ],
+        ..Default::default()
+    });
+
+    assert!(router.has_child_process_rules());
+    assert!(router.has_active_proxy_targets());
+
+    let parent_tree = |pid: u32| -> Option<RunningProcessInfo> {
+        match pid {
+            // 300 (node) -> 200 (zsh) -> 100 (VSCode)
+            300..=302 => Some(RunningProcessInfo {
+                pid: 200,
+                name: "zsh".to_string(),
+                executable_path: "/bin/zsh".to_string(),
+                bundle_id: None,
+            }),
+            200 => Some(RunningProcessInfo {
+                pid: 100,
+                name: "Code Helper".to_string(),
+                executable_path: "/Applications/Visual Studio Code.app/Contents/MacOS/Electron"
+                    .to_string(),
+                bundle_id: Some("com.microsoft.VSCode".to_string()),
+            }),
+            // Pathological cycle 400 <-> 401
+            400 => Some(RunningProcessInfo {
+                pid: 401,
+                name: "loop-a".to_string(),
+                executable_path: "/tmp/loop-a".to_string(),
+                bundle_id: None,
+            }),
+            401 => Some(RunningProcessInfo {
+                pid: 400,
+                name: "loop-b".to_string(),
+                executable_path: "/tmp/loop-b".to_string(),
+                bundle_id: None,
+            }),
+            _ => None,
+        }
+    };
+
+    // Child `node` (unmatched directly) inherits grandparent VSCode (port 24101)
+    match router.decide_with_ancestors(Some(300), None, "node", "/usr/local/bin/node", parent_tree)
+    {
+        FlowAction::ForwardSocks5 { port, .. } => assert_eq!(port, 24101),
+        other => panic!("expected inherited ForwardSocks5(24101), got {other:?}"),
+    }
+
+    // Child `git` (priority 20 Direct) under VSCode (priority 10, include_child_processes=true)
+    // yields to higher-priority ancestor rule (10 < 20)!
+    match router.decide_with_ancestors(Some(301), None, "git", "/usr/bin/git", parent_tree) {
+        FlowAction::ForwardSocks5 { port, .. } => assert_eq!(port, 24101),
+        other => panic!("expected higher-priority ancestor rule 24101, got {other:?}"),
+    }
+
+    // Child `blocked-cli` (priority 5 Block < 10 VSCode) keeps its own higher-priority Block!
+    assert_eq!(
+        router.decide_with_ancestors(
+            Some(302),
+            None,
+            "blocked-cli",
+            "/usr/local/bin/blocked-cli",
+            parent_tree
+        ),
+        FlowAction::Block
+    );
+
+    // Cycle in `ppid` terminates cleanly without hanging
+    assert_eq!(
+        router.decide_with_ancestors(Some(400), None, "unmatched", "/tmp/x", parent_tree),
+        FlowAction::Direct
+    );
+
+    // Path wildcard matches `/opt/custom/bin/tool` but NOT `/opt/custom/binary_other`
+    match router.decide(None, "tool", "/opt/custom/bin/tool") {
+        FlowAction::ForwardSocks5 { port, .. } => assert_eq!(port, 24102),
+        other => panic!("expected ForwardSocks5(24102), got {other:?}"),
+    }
+    assert_eq!(
+        router.decide(None, "binary_other", "/opt/custom/binary_other"),
+        FlowAction::Direct
+    );
+}
+
+#[tokio::test]
+async fn test_extract_stream_hostname_and_ne_bridge_fails_closed() {
+    // 1. Build minimal RFC 8446 TLS ClientHello with SNI `api.openai.com`
+    let host = b"api.openai.com";
+    let mut sni_ext = Vec::new();
+    sni_ext.extend_from_slice(&0x0000u16.to_be_bytes()); // ext_type = server_name
+    let sni_list_len = (3 + host.len()) as u16;
+    sni_ext.extend_from_slice(&(sni_list_len + 2).to_be_bytes()); // ext_len
+    sni_ext.extend_from_slice(&sni_list_len.to_be_bytes()); // list_len
+    sni_ext.push(0x00); // host_name
+    sni_ext.extend_from_slice(&(host.len() as u16).to_be_bytes());
+    sni_ext.extend_from_slice(host);
+
+    let mut ch_body = Vec::new();
+    ch_body.extend_from_slice(&[0x03, 0x03]); // legacy_version = TLS 1.2
+    ch_body.extend_from_slice(&[0x11; 32]); // random
+    ch_body.push(0x00); // session_id_len = 0
+    ch_body.extend_from_slice(&2u16.to_be_bytes()); // cipher_suites_len = 2
+    ch_body.extend_from_slice(&[0x13, 0x01]); // TLS_AES_128_GCM_SHA256
+    ch_body.extend_from_slice(&[0x01, 0x00]); // compression_methods = [null]
+    ch_body.extend_from_slice(&(sni_ext.len() as u16).to_be_bytes());
+    ch_body.extend_from_slice(&sni_ext);
+
+    let mut tls_record = vec![0x16, 0x03, 0x01];
+    let hs_total = 4 + ch_body.len();
+    tls_record.extend_from_slice(&(hs_total as u16).to_be_bytes());
+    tls_record.push(0x01); // ClientHello
+    let ch_len = ch_body.len() as u32;
+    tls_record.extend_from_slice(&ch_len.to_be_bytes()[1..4]);
+    tls_record.extend_from_slice(&ch_body);
+
+    assert_eq!(
+        extract_stream_hostname(&tls_record).as_deref(),
+        Some("api.openai.com")
+    );
+
+    // 2. HTTP/1.1 Host header extraction (stripping port, lowercasing, rejecting bare IPs)
+    let http_req = b"GET /v1/health HTTP/1.1\r\nUser-Agent: test\r\nHost: Api.GitHub.com:8443\r\n\r\n";
+    assert_eq!(
+        extract_stream_hostname(http_req).as_deref(),
+        Some("api.github.com")
+    );
+    let ip_http = b"GET / HTTP/1.1\r\nHost: 1.1.1.1:80\r\n\r\n";
+    assert_eq!(extract_stream_hostname(ip_http), None);
+
+    // 3. `MacNeAppProxyBackend` must fail closed with `DivertError::Unsupported`
+    let ne = coreflow_divert::macos::MacNeAppProxyBackend;
+    let err = ne.start(InterceptionPlan::default()).await.unwrap_err();
+    assert!(
+        matches!(err, DivertError::Unsupported(_)),
+        "expected DivertError::Unsupported, got {err:?}"
+    );
 }

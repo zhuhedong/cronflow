@@ -2,6 +2,7 @@ use chrono::{DateTime, Utc};
 use serde::{Deserialize, Serialize};
 use uuid::Uuid;
 
+use crate::model::default_true;
 use crate::{
     ChainId, CoreBinary, CoreKind, EngineMode, GroupId, NodeId, OutboundTarget, ProxyGroup,
     RuleProvider, StandaloneNode, SubStorePipeline, SubscriptionImportMode, TrafficRule,
@@ -11,8 +12,8 @@ use crate::{
 pub const IPC_PROTOCOL_VERSION: u32 = 1;
 pub const DEFAULT_MACOS_SOCKET_PATH: &str = "/var/run/coreflow/service.sock";
 pub const DEFAULT_WINDOWS_PIPE_NAME: &str = r"\\.\pipe\coreflow-service";
-/// Shared maximum IPC frame size across `coreflow-gui` and `coreflow-service` (16 MiB).
-pub const MAX_IPC_FRAME_BYTES: usize = 16 * 1024 * 1024;
+/// Shared maximum IPC frame size across `coreflow-gui` and `coreflow-service` (32 MiB).
+pub const MAX_IPC_FRAME_BYTES: usize = 32 * 1024 * 1024;
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(tag = "frame", rename_all = "snake_case")]
@@ -31,29 +32,34 @@ pub enum IpcFrame {
     },
 }
 
-#[derive(Debug, Clone, Serialize, Deserialize)]
+#[derive(Clone, Serialize, Deserialize)]
 #[serde(tag = "method", content = "params", rename_all = "snake_case")]
 pub enum IpcRequest {
     AuthHello {
         protocol_version: u32,
         client_version: String,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
         dev_token: Option<String>,
     },
     ProxyStart {
         bundle: UnifiedIrBundle,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
         core_binary_path: Option<String>,
     },
     ProxyReload {
         bundle: UnifiedIrBundle,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
         core_binary_path: Option<String>,
     },
     SelectProxyGroup {
         group_id: GroupId,
         target: OutboundTarget,
-        bundle: UnifiedIrBundle,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        bundle: Option<UnifiedIrBundle>,
     },
     ProxyStop,
     ProxyStatus,
+    DaemonShutdown,
     CompatCheck {
         bundle: UnifiedIrBundle,
         target_core: CoreKind,
@@ -63,20 +69,24 @@ pub enum IpcRequest {
         targets: Vec<(NodeId, String, u16)>,
     },
     ProbeUrlTest {
-        bundle: UnifiedIrBundle,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        bundle: Option<UnifiedIrBundle>,
         node_ids: Vec<NodeId>,
+        #[serde(default)]
         chain_ids: Vec<ChainId>,
         test_url: String,
     },
     CoreList,
     CoreVerify {
         binary_path: String,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
         expected_sha256: Option<String>,
     },
     CoreDownload {
         kind: CoreKind,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
         version: Option<String>,
-        #[serde(default)]
+        #[serde(default, skip_serializing_if = "Option::is_none")]
         mirror_prefix: Option<String>,
     },
     SystemListApps,
@@ -89,6 +99,10 @@ pub enum IpcRequest {
     NetworkRecover,
     SubscribeTelemetry {
         enable_logs: bool,
+        #[serde(default = "default_true")]
+        enable_connections: bool,
+        #[serde(default = "default_true")]
+        enable_traffic: bool,
     },
     IpIntelCheck {
         mixed_port: u16,
@@ -105,6 +119,7 @@ pub enum IpcRequest {
     WebDavSync {
         direction: WebDavSyncDirection,
         config: WebDavConfig,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
         payload_json: Option<String>,
     },
     PreviewCompiledConfig {
@@ -115,16 +130,199 @@ pub enum IpcRequest {
     MitmStatusOrGenerateCa {
         regenerate: bool,
     },
+    MitmCaptureToggle {
+        enabled: bool,
+    },
     RefreshRuleProviders {
         providers: Vec<RuleProvider>,
-        #[serde(default)]
+        #[serde(default, skip_serializing_if = "Option::is_none")]
         mirror_prefix: Option<String>,
     },
     CheckAppUpdate {
         current_version: String,
-        #[serde(default)]
+        #[serde(default, skip_serializing_if = "Option::is_none")]
         mirror_prefix: Option<String>,
     },
+}
+
+impl std::fmt::Debug for IpcRequest {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            Self::AuthHello {
+                protocol_version,
+                client_version,
+                dev_token,
+            } => f
+                .debug_struct("AuthHello")
+                .field("protocol_version", protocol_version)
+                .field("client_version", client_version)
+                .field("dev_token", &dev_token.as_ref().map(|_| "[REDACTED]"))
+                .finish(),
+            Self::ProxyStart {
+                bundle,
+                core_binary_path,
+            } => f
+                .debug_struct("ProxyStart")
+                .field("bundle", bundle)
+                .field("core_binary_path", core_binary_path)
+                .finish(),
+            Self::ProxyReload {
+                bundle,
+                core_binary_path,
+            } => f
+                .debug_struct("ProxyReload")
+                .field("bundle", bundle)
+                .field("core_binary_path", core_binary_path)
+                .finish(),
+            Self::SelectProxyGroup {
+                group_id,
+                target,
+                bundle,
+            } => f
+                .debug_struct("SelectProxyGroup")
+                .field("group_id", group_id)
+                .field("target", target)
+                .field("has_bundle", &bundle.is_some())
+                .finish(),
+            Self::ProxyStop => f.write_str("ProxyStop"),
+            Self::ProxyStatus => f.write_str("ProxyStatus"),
+            Self::DaemonShutdown => f.write_str("DaemonShutdown"),
+            Self::CompatCheck {
+                bundle,
+                target_core,
+            } => f
+                .debug_struct("CompatCheck")
+                .field("bundle", bundle)
+                .field("target_core", target_core)
+                .finish(),
+            Self::ProbeTcping { node_ids, targets } => f
+                .debug_struct("ProbeTcping")
+                .field("node_ids", node_ids)
+                .field("targets_len", &targets.len())
+                .finish(),
+            Self::ProbeUrlTest {
+                bundle,
+                node_ids,
+                chain_ids,
+                test_url,
+            } => f
+                .debug_struct("ProbeUrlTest")
+                .field("has_bundle", &bundle.is_some())
+                .field("node_ids", node_ids)
+                .field("chain_ids", chain_ids)
+                .field("test_url", test_url)
+                .finish(),
+            Self::CoreList => f.write_str("CoreList"),
+            Self::CoreVerify {
+                binary_path,
+                expected_sha256,
+            } => f
+                .debug_struct("CoreVerify")
+                .field("binary_path", binary_path)
+                .field("expected_sha256", expected_sha256)
+                .finish(),
+            Self::CoreDownload {
+                kind,
+                version,
+                mirror_prefix,
+            } => f
+                .debug_struct("CoreDownload")
+                .field("kind", kind)
+                .field("version", version)
+                .field("mirror_prefix", mirror_prefix)
+                .finish(),
+            Self::SystemListApps => f.write_str("SystemListApps"),
+            Self::SystemListProcesses => f.write_str("SystemListProcesses"),
+            Self::ConnClose { connection_id } => f
+                .debug_struct("ConnClose")
+                .field("connection_id", connection_id)
+                .finish(),
+            Self::ConnCloseAll => f.write_str("ConnCloseAll"),
+            Self::NetworkStatus => f.write_str("NetworkStatus"),
+            Self::NetworkRecover => f.write_str("NetworkRecover"),
+            Self::SubscribeTelemetry {
+                enable_logs,
+                enable_connections,
+                enable_traffic,
+            } => f
+                .debug_struct("SubscribeTelemetry")
+                .field("enable_logs", enable_logs)
+                .field("enable_connections", enable_connections)
+                .field("enable_traffic", enable_traffic)
+                .finish(),
+            Self::IpIntelCheck { mixed_port } => f
+                .debug_struct("IpIntelCheck")
+                .field("mixed_port", mixed_port)
+                .finish(),
+            Self::SubscriptionFetch {
+                url,
+                user_agent,
+                group_name,
+                import_mode,
+                pipeline,
+            } => f
+                .debug_struct("SubscriptionFetch")
+                .field(
+                    "url",
+                    &if url.is_empty() {
+                        ""
+                    } else {
+                        "[REDACTED_URL]"
+                    },
+                )
+                .field("user_agent", user_agent)
+                .field("group_name", group_name)
+                .field("import_mode", import_mode)
+                .field("pipeline", pipeline)
+                .finish(),
+            Self::WebDavSync {
+                direction,
+                config,
+                payload_json,
+            } => f
+                .debug_struct("WebDavSync")
+                .field("direction", direction)
+                .field("config", config)
+                .field(
+                    "payload_json",
+                    &payload_json.as_ref().map(|p| format!("<{} bytes>", p.len())),
+                )
+                .finish(),
+            Self::PreviewCompiledConfig {
+                bundle,
+                target_core,
+            } => f
+                .debug_struct("PreviewCompiledConfig")
+                .field("bundle", bundle)
+                .field("target_core", target_core)
+                .finish(),
+            Self::RequestAuditSnapshot => f.write_str("RequestAuditSnapshot"),
+            Self::MitmStatusOrGenerateCa { regenerate } => f
+                .debug_struct("MitmStatusOrGenerateCa")
+                .field("regenerate", regenerate)
+                .finish(),
+            Self::MitmCaptureToggle { enabled } => f
+                .debug_struct("MitmCaptureToggle")
+                .field("enabled", enabled)
+                .finish(),
+            Self::RefreshRuleProviders {
+                providers,
+                mirror_prefix,
+            } => f
+                .debug_struct("RefreshRuleProviders")
+                .field("providers_len", &providers.len())
+                .field("mirror_prefix", mirror_prefix)
+                .finish(),
+            Self::CheckAppUpdate {
+                current_version,
+                mirror_prefix,
+            } => f
+                .debug_struct("CheckAppUpdate")
+                .field("current_version", current_version)
+                .field("mirror_prefix", mirror_prefix)
+                .finish(),
+        }
+    }
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -158,7 +356,7 @@ pub enum IpcResponseData {
     Ack,
 }
 
-#[derive(Debug, Clone, Serialize, Deserialize)]
+#[derive(Debug, Clone, Serialize, Deserialize, Default)]
 pub struct ServiceCapabilities {
     pub service_version: String,
     pub protocol_version: u32,
@@ -167,6 +365,9 @@ pub struct ServiceCapabilities {
     pub is_privileged: bool,
     pub supported_modes: Vec<EngineMode>,
     pub ne_extension_available: bool,
+    /// True when the daemon honors `SubscribeTelemetry.{enable_connections, enable_traffic}`.
+    #[serde(default)]
+    pub supports_telemetry_filter: bool,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
@@ -511,6 +712,12 @@ pub struct MitmCaInfo {
     pub cert_fingerprint: String,
     #[serde(default)]
     pub trust_command: String,
+    #[serde(default)]
+    pub untrust_command: String,
+    #[serde(default)]
+    pub system_trusted: bool,
+    #[serde(default)]
+    pub capture_enabled: bool,
     #[serde(default)]
     pub captured_requests: Vec<CapturedHttpEntry>,
 }

@@ -19,14 +19,16 @@ const KEY_LEN: usize = 32;
 const BACKUP_V2_M_COST_KIB: u32 = 65_536;
 const BACKUP_V2_T_COST: u32 = 3;
 const BACKUP_V2_P_COST: u32 = 1;
+const MIN_BACKUP_PASSWORD_CHARS: usize = 8;
+const MAX_BACKUP_CIPHERTEXT_HEX_LEN: usize = 64 * 1024 * 1024;
 
 /// Platform-abstracted provider for the 256-bit Master Encryption Key (MEK).
 /// - macOS: Keychain Services (`com.coreflow.vault`)
 /// - Windows: native Win32 DPAPI (`CryptProtectData` / `CryptUnprotectData`)
 /// - Linux: Secret Service (`secret-tool`)
-/// - Fallback: `0600` local key file created with `O_NOFOLLOW`
+/// - Passphrase fallback: Argon2id + AES-256-GCM wrapped `.vault.enc`
 pub trait MasterKeyProvider: Send + Sync {
-    fn load_or_create_key(&self) -> Result<[u8; KEY_LEN]>;
+    fn load_or_create_key(&self) -> Result<Zeroizing<[u8; KEY_LEN]>>;
 }
 
 /// macOS Keychain master key provider (first-class default on macOS).
@@ -47,9 +49,9 @@ impl Default for MacKeychainProvider {
 }
 
 #[cfg(target_os = "macos")]
-impl MasterKeyProvider for MacKeychainProvider {
-    fn load_or_create_key(&self) -> Result<[u8; KEY_LEN]> {
-        use security_framework::passwords::{get_generic_password, set_generic_password};
+impl MacKeychainProvider {
+    pub fn load_existing_key(&self) -> Result<Option<Zeroizing<[u8; KEY_LEN]>>> {
+        use security_framework::passwords::get_generic_password;
 
         const ERR_SEC_ITEM_NOT_FOUND: i32 = -25300;
 
@@ -61,28 +63,231 @@ impl MasterKeyProvider for MacKeychainProvider {
                         "macOS Keychain 中存储的主密钥长度异常".to_string(),
                     ));
                 }
-                let mut key = [0u8; KEY_LEN];
-                key.copy_from_slice(&bytes);
-                Ok(key)
-            }
-            Err(err) if err.code() == ERR_SEC_ITEM_NOT_FOUND => {
                 let mut key = Zeroizing::new([0u8; KEY_LEN]);
-                OsRng.fill_bytes(&mut *key);
-                set_generic_password(&self.service, &self.account, &*key)
-                    .map_err(|e| IrError::Vault(format!("写入 macOS Keychain 主密钥失败: {e}")))?;
-                Ok(*key)
+                key.copy_from_slice(&bytes);
+                Ok(Some(key))
             }
+            Err(err) if err.code() == ERR_SEC_ITEM_NOT_FOUND => Ok(None),
             Err(err) => Err(IrError::Vault(format!(
                 "访问 macOS Keychain 主密钥被拒绝或不可用 (OSStatus={}): {err}",
                 err.code()
             ))),
         }
     }
+
+    pub fn store_key(&self, key: &[u8; KEY_LEN]) -> Result<()> {
+        use security_framework::passwords::set_generic_password;
+        set_generic_password(&self.service, &self.account, key)
+            .map_err(|e| IrError::Vault(format!("写入 macOS Keychain 主密钥失败: {e}")))
+    }
 }
 
-/// Protected local file fallback provider (`0600` permissions + `O_NOFOLLOW` on Unix).
+#[cfg(target_os = "macos")]
+impl MasterKeyProvider for MacKeychainProvider {
+    fn load_or_create_key(&self) -> Result<Zeroizing<[u8; KEY_LEN]>> {
+        if let Some(existing) = self.load_existing_key()? {
+            return Ok(existing);
+        }
+        let mut key = Zeroizing::new([0u8; KEY_LEN]);
+        OsRng.fill_bytes(&mut *key);
+        self.store_key(&key)?;
+        Ok(key)
+    }
+}
+
+/// Protected local file fallback provider (`0600` permissions + `O_NOFOLLOW` + `fchmod` on Unix).
 pub struct FileKeyProvider {
     path: PathBuf,
+}
+
+/// Argon2id + AES-256-GCM passphrase-protected local master key file provider (`.vault.enc`).
+pub struct PassphraseKeyProvider {
+    path: PathBuf,
+    passphrase: Zeroizing<String>,
+}
+
+#[derive(Serialize, Deserialize)]
+struct WrappedKeyBlob {
+    version: u32,
+    salt_hex: String,
+    nonce_hex: String,
+    ciphertext_hex: String,
+}
+
+impl PassphraseKeyProvider {
+    pub fn new(path: impl Into<PathBuf>, passphrase: impl Into<String>) -> Self {
+        Self {
+            path: path.into(),
+            passphrase: Zeroizing::new(passphrase.into()),
+        }
+    }
+
+    fn derive_wrapping_cipher(&self, salt: &[u8; 16]) -> Result<Aes256Gcm> {
+        if self.passphrase.trim().is_empty() {
+            return Err(IrError::Vault("本地主密钥保护口令不能为空".to_string()));
+        }
+        let params = Params::new(
+            BACKUP_V2_M_COST_KIB,
+            BACKUP_V2_T_COST,
+            BACKUP_V2_P_COST,
+            Some(KEY_LEN),
+        )
+        .map_err(|e| IrError::Vault(format!("Argon2id 参数无效: {e}")))?;
+        let argon2 = Argon2::new(Algorithm::Argon2id, Version::V0x13, params);
+        let mut derived = Zeroizing::new([0u8; KEY_LEN]);
+        argon2
+            .hash_password_into(self.passphrase.as_bytes(), salt, &mut *derived)
+            .map_err(|e| IrError::Vault(format!("Argon2id 密钥派生失败: {e}")))?;
+        Ok(Aes256Gcm::new(Key::<Aes256Gcm>::from_slice(&*derived)))
+    }
+
+    fn read_existing_wrapped_key(&self) -> Result<Zeroizing<[u8; KEY_LEN]>> {
+        let mut opts = OpenOptions::new();
+        opts.read(true);
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::OpenOptionsExt;
+            opts.custom_flags(libc::O_NOFOLLOW);
+        }
+        let mut file = opts
+            .open(&self.path)
+            .map_err(|e| IrError::Vault(format!("读取加密主密钥文件失败: {e}")))?;
+        let meta = file
+            .metadata()
+            .map_err(|e| IrError::Vault(format!("读取加密主密钥元数据失败: {e}")))?;
+        if !meta.is_file() {
+            return Err(IrError::Vault("加密主密钥路径不是常规文件".to_string()));
+        }
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            let mode = meta.permissions().mode() & 0o777;
+            if (mode & 0o077) != 0 {
+                file.set_permissions(fs::Permissions::from_mode(0o600))
+                    .map_err(|e| IrError::Vault(format!("收紧加密主密钥权限失败: {e}")))?;
+            }
+        }
+        let mut raw = String::new();
+        file.read_to_string(&mut raw)
+            .map_err(|e| IrError::Vault(format!("读取加密主密钥内容失败: {e}")))?;
+        let wrapped: WrappedKeyBlob = serde_json::from_str(&raw)
+            .map_err(|e| IrError::Vault(format!("加密主密钥格式损坏: {e}")))?;
+        if wrapped.version != 1 {
+            return Err(IrError::Vault(format!(
+                "不支持的加密主密钥版本: v{}",
+                wrapped.version
+            )));
+        }
+        let salt_vec = hex::decode(&wrapped.salt_hex)
+            .map_err(|e| IrError::Vault(format!("加密主密钥盐值无效: {e}")))?;
+        let salt: [u8; 16] = salt_vec
+            .try_into()
+            .map_err(|_| IrError::Vault("加密主密钥盐值长度错误".to_string()))?;
+        let nonce_vec = hex::decode(&wrapped.nonce_hex)
+            .map_err(|e| IrError::Vault(format!("加密主密钥 Nonce 无效: {e}")))?;
+        if nonce_vec.len() != NONCE_LEN {
+            return Err(IrError::Vault("加密主密钥 Nonce 长度错误".to_string()));
+        }
+        if wrapped.ciphertext_hex.len() > 1024 {
+            return Err(IrError::Vault("加密主密钥密文长度异常".to_string()));
+        }
+        let ciphertext = hex::decode(&wrapped.ciphertext_hex)
+            .map_err(|e| IrError::Vault(format!("加密主密钥密文无效: {e}")))?;
+
+        let cipher = self.derive_wrapping_cipher(&salt)?;
+        let plain = Zeroizing::new(
+            cipher
+                .decrypt(
+                    Nonce::from_slice(&nonce_vec),
+                    Payload {
+                        msg: &ciphertext,
+                        aad: b"coreflow-vault-wrapped-mek-v1",
+                    },
+                )
+                .map_err(|_| IrError::Vault("加密主密钥口令错误或文件被篡改".to_string()))?,
+        );
+        if plain.len() != KEY_LEN {
+            return Err(IrError::Vault("解密出的主密钥长度异常".to_string()));
+        }
+        let mut key = Zeroizing::new([0u8; KEY_LEN]);
+        key.copy_from_slice(&plain);
+        Ok(key)
+    }
+}
+
+impl MasterKeyProvider for PassphraseKeyProvider {
+    fn load_or_create_key(&self) -> Result<Zeroizing<[u8; KEY_LEN]>> {
+        if self.path.symlink_metadata().is_ok() {
+            return self.read_existing_wrapped_key();
+        }
+        if self.passphrase.chars().count() < MIN_BACKUP_PASSWORD_CHARS {
+            return Err(IrError::Vault(format!(
+                "本地主密钥保护口令至少需要 {} 个字符",
+                MIN_BACKUP_PASSWORD_CHARS
+            )));
+        }
+        if let Some(parent) = self.path.parent() {
+            fs::create_dir_all(parent)
+                .map_err(|e| IrError::Vault(format!("创建密钥目录失败: {e}")))?;
+            #[cfg(unix)]
+            {
+                use std::os::unix::fs::PermissionsExt;
+                let _ = fs::set_permissions(parent, fs::Permissions::from_mode(0o700));
+            }
+        }
+
+        let mut key = Zeroizing::new([0u8; KEY_LEN]);
+        let mut salt = [0u8; 16];
+        let mut nonce = [0u8; NONCE_LEN];
+        OsRng.fill_bytes(&mut *key);
+        OsRng.fill_bytes(&mut salt);
+        OsRng.fill_bytes(&mut nonce);
+
+        let cipher = self.derive_wrapping_cipher(&salt)?;
+        let ciphertext = cipher
+            .encrypt(
+                Nonce::from_slice(&nonce),
+                Payload {
+                    msg: &*key,
+                    aad: b"coreflow-vault-wrapped-mek-v1",
+                },
+            )
+            .map_err(|e| IrError::Vault(format!("封装主密钥失败: {e}")))?;
+        let wrapped = WrappedKeyBlob {
+            version: 1,
+            salt_hex: hex::encode(salt),
+            nonce_hex: hex::encode(nonce),
+            ciphertext_hex: hex::encode(ciphertext),
+        };
+        let encoded = serde_json::to_vec(&wrapped)
+            .map_err(|e| IrError::Serialization(e.to_string()))?;
+
+        let mut opts = OpenOptions::new();
+        opts.write(true).create_new(true);
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::OpenOptionsExt;
+            opts.mode(0o600).custom_flags(libc::O_NOFOLLOW);
+        }
+        match opts.open(&self.path) {
+            Ok(mut file) => {
+                #[cfg(unix)]
+                {
+                    use std::os::unix::fs::PermissionsExt;
+                    file.set_permissions(fs::Permissions::from_mode(0o600))
+                        .map_err(|e| IrError::Vault(format!("设置加密主密钥 0600 权限失败: {e}")))?;
+                }
+                file.write_all(&encoded)
+                    .and_then(|_| file.sync_all())
+                    .map_err(|e| IrError::Vault(format!("写入加密主密钥文件失败: {e}")))?;
+                Ok(key)
+            }
+            Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => {
+                self.read_existing_wrapped_key()
+            }
+            Err(e) => Err(IrError::Vault(format!("创建加密主密钥文件失败: {e}"))),
+        }
+    }
 }
 
 /// Linux Secret Service (`libsecret` / GNOME Keyring / KWallet via `secret-tool`) key provider.
@@ -103,17 +308,19 @@ impl Default for LinuxSecretServiceProvider {
 }
 
 #[cfg(target_os = "linux")]
-impl MasterKeyProvider for LinuxSecretServiceProvider {
-    fn load_or_create_key(&self) -> Result<[u8; KEY_LEN]> {
-        use std::process::{Command, Stdio};
-
-        let secret_tool_bin = if Path::new("/usr/bin/secret-tool").exists() {
+impl LinuxSecretServiceProvider {
+    fn secret_tool_bin() -> &'static str {
+        if Path::new("/usr/bin/secret-tool").exists() {
             "/usr/bin/secret-tool"
         } else {
             "secret-tool"
-        };
+        }
+    }
 
-        let lookup = Command::new(secret_tool_bin)
+    pub fn load_existing_key(&self) -> Result<Option<Zeroizing<[u8; KEY_LEN]>>> {
+        use std::process::Command;
+
+        let lookup = Command::new(Self::secret_tool_bin())
             .args(["lookup", "service", &self.service, "account", &self.account])
             .output()
             .map_err(|e| IrError::Vault(format!("secret-tool 不可用: {e}")))?;
@@ -122,34 +329,38 @@ impl MasterKeyProvider for LinuxSecretServiceProvider {
             let stdout_buf = Zeroizing::new(lookup.stdout);
             let hex_str = Zeroizing::new(String::from_utf8_lossy(&stdout_buf).trim().to_string());
             let decoded = Zeroizing::new(
-                hex::decode(hex_str.as_str())
-                    .map_err(|_| IrError::Vault("Linux Secret Service 中主密钥格式损坏".to_string()))?,
+                hex::decode(hex_str.as_str()).map_err(|_| {
+                    IrError::Vault("Linux Secret Service 中主密钥格式损坏".to_string())
+                })?,
             );
             if decoded.len() != KEY_LEN {
                 return Err(IrError::Vault(
                     "Linux Secret Service 中主密钥长度异常".to_string(),
                 ));
             }
-            let mut key = [0u8; KEY_LEN];
+            let mut key = Zeroizing::new([0u8; KEY_LEN]);
             key.copy_from_slice(&decoded);
-            return Ok(key);
+            return Ok(Some(key));
         }
 
-        // Only create a new key when secret-tool cleanly reports "not found" (exit 1 with empty stderr).
+        // Only report `None` when secret-tool cleanly reports "not found" (exit 1 with empty stderr).
         let stderr = String::from_utf8_lossy(&lookup.stderr);
-        if lookup.status.code() != Some(1) || !stderr.trim().is_empty() {
-            return Err(IrError::Vault(format!(
-                "Linux Secret Service 不可用或已锁定 (exit={}): {}",
-                lookup.status,
-                stderr.trim()
-            )));
+        if lookup.status.code() == Some(1) && stderr.trim().is_empty() {
+            return Ok(None);
         }
 
-        let mut key = Zeroizing::new([0u8; KEY_LEN]);
-        OsRng.fill_bytes(&mut *key);
-        let hex_key = Zeroizing::new(hex::encode(*key));
+        Err(IrError::Vault(format!(
+            "Linux Secret Service 不可用或已锁定 (exit={}): {}",
+            lookup.status,
+            stderr.trim()
+        )))
+    }
 
-        let mut child = Command::new(secret_tool_bin)
+    pub fn store_key(&self, key: &[u8; KEY_LEN]) -> Result<()> {
+        use std::process::{Command, Stdio};
+
+        let hex_key = Zeroizing::new(hex::encode(key));
+        let mut child = Command::new(Self::secret_tool_bin())
             .args([
                 "store",
                 "--label=CoreFlow Master Encryption Key",
@@ -175,12 +386,26 @@ impl MasterKeyProvider for LinuxSecretServiceProvider {
         if !status.success() {
             return Err(IrError::Vault("Linux Secret Service 拒绝存储密钥".to_string()));
         }
-        Ok(*key)
+        Ok(())
+    }
+}
+
+#[cfg(target_os = "linux")]
+impl MasterKeyProvider for LinuxSecretServiceProvider {
+    fn load_or_create_key(&self) -> Result<Zeroizing<[u8; KEY_LEN]>> {
+        if let Some(existing) = self.load_existing_key()? {
+            return Ok(existing);
+        }
+        let mut key = Zeroizing::new([0u8; KEY_LEN]);
+        OsRng.fill_bytes(&mut *key);
+        self.store_key(&key)?;
+        Ok(key)
     }
 }
 
 /// Native Windows DPAPI (`CryptProtectData` / `CryptUnprotectData`) per-user encrypted master key provider.
-/// Zero PowerShell invocations, zero command-line secret exposure, never overwrites existing DPAPI blobs on error.
+/// Zero PowerShell invocations, zero command-line secret exposure, never overwrites existing DPAPI blobs on error,
+/// and non-recursive on symlink / `AlreadyExists` races.
 #[cfg(target_os = "windows")]
 pub struct WindowsDpapiProvider {
     path: PathBuf,
@@ -191,11 +416,105 @@ impl WindowsDpapiProvider {
     pub fn new(path: impl Into<PathBuf>) -> Self {
         Self { path: path.into() }
     }
-}
 
-#[cfg(target_os = "windows")]
-impl MasterKeyProvider for WindowsDpapiProvider {
-    fn load_or_create_key(&self) -> Result<[u8; KEY_LEN]> {
+    pub fn load_existing_key(&self) -> Result<Option<Zeroizing<[u8; KEY_LEN]>>> {
+        if self.path.symlink_metadata().is_err() {
+            return Ok(None);
+        }
+        self.read_existing_dpapi_key().map(Some)
+    }
+
+    fn read_existing_dpapi_key(&self) -> Result<Zeroizing<[u8; KEY_LEN]>> {
+        use base64::Engine as _;
+        use std::ffi::c_void;
+        use std::ptr;
+
+        #[repr(C)]
+        struct DataBlob {
+            cb_data: u32,
+            pb_data: *mut u8,
+        }
+
+        #[link(name = "crypt32")]
+        unsafe extern "system" {
+            fn CryptUnprotectData(
+                p_data_in: *const DataBlob,
+                ppsz_data_descr: *mut *mut u16,
+                p_optional_entropy: *const DataBlob,
+                pv_reserved: *mut c_void,
+                p_prompt_struct: *const c_void,
+                dw_flags: u32,
+                p_data_out: *mut DataBlob,
+            ) -> i32;
+        }
+
+        #[link(name = "kernel32")]
+        unsafe extern "system" {
+            fn LocalFree(h_mem: *mut c_void) -> *mut c_void;
+        }
+
+        const CRYPTPROTECT_UI_FORBIDDEN: u32 = 0x1;
+
+        let meta = fs::symlink_metadata(&self.path)
+            .map_err(|e| IrError::Vault(format!("读取 DPAPI 密钥文件元数据失败: {e}")))?;
+        if meta.file_type().is_symlink() || !meta.is_file() {
+            return Err(IrError::Vault(
+                "Windows DPAPI 主密钥路径不是常规文件（拒绝跟随符号链接）".to_string(),
+            ));
+        }
+
+        let b64_cipher = fs::read_to_string(&self.path)
+            .map_err(|e| IrError::Vault(format!("读取 DPAPI 密文失败: {e}")))?;
+        let mut cipher = base64::engine::general_purpose::STANDARD
+            .decode(b64_cipher.trim())
+            .map_err(|e| IrError::Vault(format!("DPAPI 密文 Base64 损坏: {e}")))?;
+        if cipher.is_empty() {
+            return Err(IrError::Vault("DPAPI 密文为空".to_string()));
+        }
+        let in_blob = DataBlob {
+            cb_data: cipher.len().min(u32::MAX as usize) as u32,
+            pb_data: cipher.as_mut_ptr(),
+        };
+        let mut out_blob = DataBlob {
+            cb_data: 0,
+            pb_data: ptr::null_mut(),
+        };
+        let ok = unsafe {
+            CryptUnprotectData(
+                &in_blob,
+                ptr::null_mut(),
+                ptr::null(),
+                ptr::null_mut(),
+                ptr::null(),
+                CRYPTPROTECT_UI_FORBIDDEN,
+                &mut out_blob,
+            )
+        };
+        if ok == 0 || out_blob.pb_data.is_null() {
+            return Err(IrError::Vault(
+                "Windows DPAPI 解密主密钥失败（拒绝覆盖已有密钥文件）".to_string(),
+            ));
+        }
+        let plain_slice = unsafe {
+            std::slice::from_raw_parts_mut(out_blob.pb_data, out_blob.cb_data as usize)
+        };
+        let res = if plain_slice.len() == KEY_LEN {
+            let mut key = Zeroizing::new([0u8; KEY_LEN]);
+            key.copy_from_slice(plain_slice);
+            Ok(key)
+        } else {
+            Err(IrError::Vault(
+                "Windows DPAPI 解密出的主密钥长度异常".to_string(),
+            ))
+        };
+        plain_slice.zeroize();
+        unsafe {
+            let _ = LocalFree(out_blob.pb_data as *mut c_void);
+        }
+        res
+    }
+
+    pub fn store_key(&self, key: &[u8; KEY_LEN]) -> Result<()> {
         use base64::Engine as _;
         use std::ffi::c_void;
         use std::ptr;
@@ -217,15 +536,6 @@ impl MasterKeyProvider for WindowsDpapiProvider {
                 dw_flags: u32,
                 p_data_out: *mut DataBlob,
             ) -> i32;
-            fn CryptUnprotectData(
-                p_data_in: *const DataBlob,
-                ppsz_data_descr: *mut *mut u16,
-                p_optional_entropy: *const DataBlob,
-                pv_reserved: *mut c_void,
-                p_prompt_struct: *const c_void,
-                dw_flags: u32,
-                p_data_out: *mut DataBlob,
-            ) -> i32;
         }
 
         #[link(name = "kernel32")]
@@ -235,65 +545,14 @@ impl MasterKeyProvider for WindowsDpapiProvider {
 
         const CRYPTPROTECT_UI_FORBIDDEN: u32 = 0x1;
 
-        if self.path.exists() {
-            let b64_cipher = fs::read_to_string(&self.path)
-                .map_err(|e| IrError::Vault(format!("读取 DPAPI 密文失败: {e}")))?;
-            let mut cipher = base64::engine::general_purpose::STANDARD
-                .decode(b64_cipher.trim())
-                .map_err(|e| IrError::Vault(format!("DPAPI 密文 Base64 损坏: {e}")))?;
-            if cipher.is_empty() {
-                return Err(IrError::Vault("DPAPI 密文为空".to_string()));
-            }
-            let in_blob = DataBlob {
-                cb_data: cipher.len().min(u32::MAX as usize) as u32,
-                pb_data: cipher.as_mut_ptr(),
-            };
-            let mut out_blob = DataBlob {
-                cb_data: 0,
-                pb_data: ptr::null_mut(),
-            };
-            let ok = unsafe {
-                CryptUnprotectData(
-                    &in_blob,
-                    ptr::null_mut(),
-                    ptr::null(),
-                    ptr::null_mut(),
-                    ptr::null(),
-                    CRYPTPROTECT_UI_FORBIDDEN,
-                    &mut out_blob,
-                )
-            };
-            if ok == 0 || out_blob.pb_data.is_null() {
-                return Err(IrError::Vault(
-                    "Windows DPAPI 解密主密钥失败（拒绝覆盖已有密钥文件）".to_string(),
-                ));
-            }
-            let plain_slice =
-                unsafe { std::slice::from_raw_parts_mut(out_blob.pb_data, out_blob.cb_data as usize) };
-            let res = if plain_slice.len() == KEY_LEN {
-                let mut key = [0u8; KEY_LEN];
-                key.copy_from_slice(plain_slice);
-                Ok(key)
-            } else {
-                Err(IrError::Vault("Windows DPAPI 解密出的主密钥长度异常".to_string()))
-            };
-            plain_slice.zeroize();
-            unsafe {
-                let _ = LocalFree(out_blob.pb_data as *mut c_void);
-            }
-            return res;
-        }
-
         if let Some(parent) = self.path.parent() {
             fs::create_dir_all(parent)
                 .map_err(|e| IrError::Vault(format!("创建 DPAPI 密钥目录失败: {e}")))?;
         }
-        let mut key = Zeroizing::new([0u8; KEY_LEN]);
-        OsRng.fill_bytes(&mut *key);
-
+        let mut key_copy = Zeroizing::new(*key);
         let in_blob = DataBlob {
             cb_data: KEY_LEN as u32,
-            pb_data: key.as_mut_ptr(),
+            pb_data: key_copy.as_mut_ptr(),
         };
         let mut out_blob = DataBlob {
             cb_data: 0,
@@ -320,15 +579,30 @@ impl MasterKeyProvider for WindowsDpapiProvider {
             let _ = LocalFree(out_blob.pb_data as *mut c_void);
         }
 
-        match OpenOptions::new().write(true).create_new(true).open(&self.path) {
-            Ok(mut f) => {
-                f.write_all(encoded.as_bytes())
-                    .and_then(|_| f.sync_all())
-                    .map_err(|e| IrError::Vault(format!("保存 DPAPI 密钥文件失败: {e}")))?;
-                Ok(*key)
-            }
-            Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => self.load_or_create_key(),
-            Err(e) => Err(IrError::Vault(format!("创建 DPAPI 密钥文件失败: {e}"))),
+        let mut f = OpenOptions::new()
+            .write(true)
+            .create_new(true)
+            .open(&self.path)
+            .map_err(|e| IrError::Vault(format!("创建 DPAPI 密钥文件失败: {e}")))?;
+        f.write_all(encoded.as_bytes())
+            .and_then(|_| f.sync_all())
+            .map_err(|e| IrError::Vault(format!("保存 DPAPI 密钥文件失败: {e}")))?;
+        Ok(())
+    }
+}
+
+#[cfg(target_os = "windows")]
+impl MasterKeyProvider for WindowsDpapiProvider {
+    fn load_or_create_key(&self) -> Result<Zeroizing<[u8; KEY_LEN]>> {
+        if self.path.symlink_metadata().is_ok() {
+            return self.read_existing_dpapi_key();
+        }
+        let mut key = Zeroizing::new([0u8; KEY_LEN]);
+        OsRng.fill_bytes(&mut *key);
+        match self.store_key(&key) {
+            Ok(()) => Ok(key),
+            Err(_) if self.path.symlink_metadata().is_ok() => self.read_existing_dpapi_key(),
+            Err(e) => Err(e),
         }
     }
 }
@@ -338,7 +612,7 @@ impl FileKeyProvider {
         Self { path: path.into() }
     }
 
-    fn read_existing_key(&self) -> Result<[u8; KEY_LEN]> {
+    fn read_existing_key(&self) -> Result<Zeroizing<[u8; KEY_LEN]>> {
         let mut opts = OpenOptions::new();
         opts.read(true);
         #[cfg(unix)]
@@ -361,7 +635,8 @@ impl FileKeyProvider {
             use std::os::unix::fs::PermissionsExt;
             let mode = meta.permissions().mode() & 0o777;
             if (mode & 0o077) != 0 {
-                fs::set_permissions(&self.path, fs::Permissions::from_mode(0o600))
+                // Use fd-backed `fchmod` (`File::set_permissions`) rather than path-based `chmod` to eliminate TOCTOU.
+                file.set_permissions(fs::Permissions::from_mode(0o600))
                     .map_err(|e| IrError::Vault(format!("收紧本地主密钥文件权限失败: {e}")))?;
             }
         }
@@ -372,15 +647,15 @@ impl FileKeyProvider {
         if bytes.len() != KEY_LEN {
             return Err(IrError::Vault("本地主密钥文件损坏".to_string()));
         }
-        let mut key = [0u8; KEY_LEN];
+        let mut key = Zeroizing::new([0u8; KEY_LEN]);
         key.copy_from_slice(&bytes);
         Ok(key)
     }
 }
 
 impl MasterKeyProvider for FileKeyProvider {
-    fn load_or_create_key(&self) -> Result<[u8; KEY_LEN]> {
-        if self.path.exists() {
+    fn load_or_create_key(&self) -> Result<Zeroizing<[u8; KEY_LEN]>> {
+        if self.path.symlink_metadata().is_ok() {
             return self.read_existing_key();
         }
 
@@ -407,16 +682,16 @@ impl MasterKeyProvider for FileKeyProvider {
 
         match opts.open(&self.path) {
             Ok(mut file) => {
-                file.write_all(&*key)
-                    .and_then(|_| file.sync_all())
-                    .map_err(|e| IrError::Vault(format!("写入密钥文件失败: {e}")))?;
                 #[cfg(unix)]
                 {
                     use std::os::unix::fs::PermissionsExt;
-                    fs::set_permissions(&self.path, fs::Permissions::from_mode(0o600))
+                    file.set_permissions(fs::Permissions::from_mode(0o600))
                         .map_err(|e| IrError::Vault(format!("设置密钥文件 0600 权限失败: {e}")))?;
                 }
-                Ok(*key)
+                file.write_all(&*key)
+                    .and_then(|_| file.sync_all())
+                    .map_err(|e| IrError::Vault(format!("写入密钥文件失败: {e}")))?;
+                Ok(key)
             }
             Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => self.read_existing_key(),
             Err(e) => Err(IrError::Vault(format!("创建密钥文件失败: {e}"))),
@@ -444,94 +719,167 @@ impl InMemoryKeyProvider {
 }
 
 impl MasterKeyProvider for InMemoryKeyProvider {
-    fn load_or_create_key(&self) -> Result<[u8; KEY_LEN]> {
-        Ok(self.key)
+    fn load_or_create_key(&self) -> Result<Zeroizing<[u8; KEY_LEN]>> {
+        Ok(Zeroizing::new(self.key))
     }
 }
 
-/// Envelope encryption engine backed by AES-256-GCM + AAD.
+/// Envelope encryption engine backed by pre-expanded AES-256-GCM + AAD.
 pub struct SecretVault {
-    key: [u8; KEY_LEN],
-}
-
-impl Drop for SecretVault {
-    fn drop(&mut self) {
-        self.key.zeroize();
-    }
+    cipher: Aes256Gcm,
 }
 
 impl SecretVault {
-    pub fn from_provider(provider: &dyn MasterKeyProvider) -> Result<Self> {
-        let key = Zeroizing::new(provider.load_or_create_key()?);
-        Ok(Self { key: *key })
+    fn from_raw_key(key: &[u8; KEY_LEN]) -> Self {
+        Self {
+            cipher: Aes256Gcm::new(Key::<Aes256Gcm>::from_slice(key)),
+        }
     }
 
-    /// Initializes the best available platform key provider (macOS Keychain / Windows DPAPI / Linux Secret Service).
-    /// Refuses to silently fall back to generating a brand-new `.vault.key` when an existing encrypted
-    /// database is present without `.vault.key`, preventing split-key corruption.
-    pub fn open_default(data_dir: &Path) -> Result<Self> {
-        let fallback_key_path = data_dir.join(".vault.key");
-        let existing_db = data_dir.join("coreflow.db").exists();
+    pub fn from_provider(provider: &dyn MasterKeyProvider) -> Result<Self> {
+        let key = provider.load_or_create_key()?;
+        Ok(Self::from_raw_key(&key))
+    }
 
-        // If an earlier session explicitly initialized the local `.vault.key`, keep using it consistently.
-        if fallback_key_path.exists() {
+    /// Opens or initializes an Argon2id passphrase-wrapped local vault key (`data_dir/.vault.enc`).
+    pub fn open_with_passphrase(data_dir: &Path, passphrase: &str) -> Result<Self> {
+        let provider = PassphraseKeyProvider::new(data_dir.join(".vault.enc"), passphrase);
+        Self::from_provider(&provider)
+    }
+
+    /// Initializes the platform key provider (macOS Keychain / Windows DPAPI / Linux Secret Service).
+    /// - Always consults the OS keystore FIRST so a pre-planted `.vault.key` cannot hijack an existing keystore key.
+    /// - Never silently writes an unencrypted `.vault.key` when the OS keystore is locked, denied, or unavailable
+    ///   (unless `COREFLOW_VAULT_PASSPHRASE` is set for Argon2id `.vault.enc` or `COREFLOW_ALLOW_INSECURE_FILE_VAULT=1` is explicitly opted in).
+    pub fn open_default(data_dir: &Path) -> Result<Self> {
+        let wrapped_key_path = data_dir.join(".vault.enc");
+        if wrapped_key_path.symlink_metadata().is_ok() {
+            let pass = std::env::var("COREFLOW_VAULT_PASSPHRASE").unwrap_or_default();
+            if pass.trim().is_empty() {
+                return Err(IrError::Vault(
+                    "检测到 Argon2id 加密主密钥文件 (.vault.enc)，请提供口令 (COREFLOW_VAULT_PASSPHRASE)".to_string(),
+                ));
+            }
+            return Self::open_with_passphrase(data_dir, &pass);
+        }
+
+        let fallback_key_path = data_dir.join(".vault.key");
+        let existing_db = data_dir.join("coreflow.db").symlink_metadata().is_ok();
+        let legacy_file_exists = fallback_key_path.symlink_metadata().is_ok();
+
+        #[cfg(target_os = "macos")]
+        {
+            let keychain = MacKeychainProvider::default();
+            match keychain.load_existing_key() {
+                Ok(Some(key)) => Ok(Self::from_raw_key(&key)),
+                Ok(None) => {
+                    if existing_db && legacy_file_exists {
+                        let legacy = FileKeyProvider::new(&fallback_key_path).load_or_create_key()?;
+                        let _ = keychain.store_key(&legacy);
+                        Ok(Self::from_raw_key(&legacy))
+                    } else {
+                        let key = keychain.load_or_create_key()?;
+                        Ok(Self::from_raw_key(&key))
+                    }
+                }
+                Err(err) => Self::handle_keystore_unavailable(data_dir, existing_db, err),
+            }
+        }
+
+        #[cfg(target_os = "windows")]
+        {
+            let dpapi = WindowsDpapiProvider::new(data_dir.join(".vault.dpapi"));
+            match dpapi.load_existing_key() {
+                Ok(Some(key)) => Ok(Self::from_raw_key(&key)),
+                Ok(None) => {
+                    if existing_db && legacy_file_exists {
+                        let legacy = FileKeyProvider::new(&fallback_key_path).load_or_create_key()?;
+                        let _ = dpapi.store_key(&legacy);
+                        Ok(Self::from_raw_key(&legacy))
+                    } else {
+                        let key = dpapi.load_or_create_key()?;
+                        Ok(Self::from_raw_key(&key))
+                    }
+                }
+                Err(err) => Self::handle_keystore_unavailable(data_dir, existing_db, err),
+            }
+        }
+
+        #[cfg(target_os = "linux")]
+        {
+            let secret_svc = LinuxSecretServiceProvider::default();
+            match secret_svc.load_existing_key() {
+                Ok(Some(key)) => Ok(Self::from_raw_key(&key)),
+                Ok(None) => {
+                    if existing_db && legacy_file_exists {
+                        let legacy = FileKeyProvider::new(&fallback_key_path).load_or_create_key()?;
+                        let _ = secret_svc.store_key(&legacy);
+                        Ok(Self::from_raw_key(&legacy))
+                    } else {
+                        let key = secret_svc.load_or_create_key()?;
+                        Ok(Self::from_raw_key(&key))
+                    }
+                }
+                Err(err) => Self::handle_keystore_unavailable(data_dir, existing_db, err),
+            }
+        }
+
+        #[cfg(not(any(target_os = "macos", target_os = "windows", target_os = "linux")))]
+        {
+            Self::handle_keystore_unavailable(
+                data_dir,
+                existing_db,
+                IrError::Vault("当前操作系统未内置系统密钥库后端".to_string()),
+            )
+        }
+    }
+
+    fn handle_keystore_unavailable(
+        data_dir: &Path,
+        existing_db: bool,
+        err: IrError,
+    ) -> Result<Self> {
+        if let Ok(pass) = std::env::var("COREFLOW_VAULT_PASSPHRASE")
+            && !pass.trim().is_empty()
+        {
+            if existing_db && data_dir.join(".vault.enc").symlink_metadata().is_err() {
+                return Err(IrError::Vault(format!(
+                    "检测到已有加密数据库，但系统密钥库不可用，已拒绝生成新密钥覆盖数据: {err}"
+                )));
+            }
+            return Self::open_with_passphrase(data_dir, &pass);
+        }
+
+        let fallback_key_path = data_dir.join(".vault.key");
+        let allow_insecure_file = std::env::var("COREFLOW_ALLOW_INSECURE_FILE_VAULT")
+            .map(|v| matches!(v.trim(), "1" | "true" | "TRUE"))
+            .unwrap_or(false);
+
+        if allow_insecure_file {
+            if existing_db && fallback_key_path.symlink_metadata().is_err() {
+                return Err(IrError::Vault(format!(
+                    "检测到已有加密数据库且无 .vault.key，已拒绝生成新密钥以防止数据损坏: {err}"
+                )));
+            }
+            tracing::warn!(
+                "COREFLOW_ALLOW_INSECURE_FILE_VAULT enabled while platform keystore failed ({err}); using 0600 .vault.key"
+            );
             let fallback = FileKeyProvider::new(fallback_key_path);
             return Self::from_provider(&fallback);
         }
 
-        let platform_err: Option<IrError> = {
-            #[cfg(target_os = "macos")]
-            {
-                let keychain = MacKeychainProvider::default();
-                match Self::from_provider(&keychain) {
-                    Ok(vault) => return Ok(vault),
-                    Err(e) => Some(e),
-                }
-            }
-            #[cfg(target_os = "windows")]
-            {
-                let dpapi = WindowsDpapiProvider::new(data_dir.join(".vault.dpapi"));
-                match Self::from_provider(&dpapi) {
-                    Ok(vault) => return Ok(vault),
-                    Err(e) => Some(e),
-                }
-            }
-            #[cfg(target_os = "linux")]
-            {
-                let secret_svc = LinuxSecretServiceProvider::default();
-                match Self::from_provider(&secret_svc) {
-                    Ok(vault) => return Ok(vault),
-                    Err(e) => Some(e),
-                }
-            }
-            #[cfg(not(any(target_os = "macos", target_os = "windows", target_os = "linux")))]
-            {
-                None
-            }
-        };
-
-        if let Some(err) = platform_err {
-            if existing_db {
-                return Err(IrError::Vault(format!(
-                    "检测到已有加密数据库，但系统密钥库不可用，已拒绝自动回退生成新密钥以防止数据损坏: {err}"
-                )));
-            }
-            tracing::warn!(
-                "Platform keystore unavailable for fresh initialization ({err}), falling back to 0600 local vault key"
-            );
-        }
-
-        let fallback = FileKeyProvider::new(fallback_key_path);
-        Self::from_provider(&fallback)
+        Err(IrError::Vault(format!(
+            "系统安全密钥库不可用，已拒绝静默明文落盘主密钥（请解锁系统钥匙串，或配置 COREFLOW_VAULT_PASSPHRASE 启用 Argon2id 加密密钥库）: {err}"
+        )))
     }
 
     pub fn encrypt_bytes(&self, aad: &str, plaintext: &[u8]) -> Result<Vec<u8>> {
-        let cipher = Aes256Gcm::new(Key::<Aes256Gcm>::from_slice(&self.key));
         let mut nonce_bytes = [0u8; NONCE_LEN];
         OsRng.fill_bytes(&mut nonce_bytes);
         let nonce = Nonce::from_slice(&nonce_bytes);
 
-        let ciphertext = cipher
+        let ciphertext = self
+            .cipher
             .encrypt(
                 nonce,
                 Payload {
@@ -554,8 +902,7 @@ impl SecretVault {
         }
         let nonce = Nonce::from_slice(&blob[4..4 + NONCE_LEN]);
         let ciphertext = &blob[4 + NONCE_LEN..];
-        let cipher = Aes256Gcm::new(Key::<Aes256Gcm>::from_slice(&self.key));
-        cipher
+        self.cipher
             .decrypt(
                 nonce,
                 Payload {
@@ -563,7 +910,9 @@ impl SecretVault {
                     aad: aad.as_bytes(),
                 },
             )
-            .map_err(|_| IrError::Vault("AES-256-GCM 解密校验失败（密钥不匹配或数据被篡改）".to_string()))
+            .map_err(|_| {
+                IrError::Vault("AES-256-GCM 解密校验失败（密钥不匹配或数据被篡改）".to_string())
+            })
     }
 
     pub fn encrypt_json<T: Serialize>(&self, aad: &str, value: &T) -> Result<Vec<u8>> {
@@ -596,8 +945,10 @@ pub struct EncryptedBackupFile {
 
 impl EncryptedBackupFile {
     pub fn seal(bundle: &UnifiedIrBundle, password: &str) -> Result<Self> {
-        if password.chars().count() < 6 {
-            return Err(IrError::Vault("备份加密密码长度至少 6 个字符".to_string()));
+        if password.chars().count() < MIN_BACKUP_PASSWORD_CHARS {
+            return Err(IrError::Vault(format!(
+                "备份加密密码长度至少 {MIN_BACKUP_PASSWORD_CHARS} 个字符"
+            )));
         }
         let mut salt = [0u8; 16];
         let mut nonce_bytes = [0u8; NONCE_LEN];
@@ -649,6 +1000,11 @@ impl EncryptedBackupFile {
     }
 
     pub fn open(&self, password: &str) -> Result<UnifiedIrBundle> {
+        if self.ciphertext_hex.len() > MAX_BACKUP_CIPHERTEXT_HEX_LEN {
+            return Err(IrError::Vault(
+                "备份文件密文体积超出安全上限 (32 MiB)".to_string(),
+            ));
+        }
         let salt = hex::decode(&self.salt_hex)
             .map_err(|e| IrError::Vault(format!("备份盐值无效: {e}")))?;
         if salt.len() != 16 {
@@ -656,11 +1012,11 @@ impl EncryptedBackupFile {
         }
         let nonce_bytes = hex::decode(&self.nonce_hex)
             .map_err(|e| IrError::Vault(format!("备份 Nonce 无效: {e}")))?;
-        let ciphertext = hex::decode(&self.ciphertext_hex)
-            .map_err(|e| IrError::Vault(format!("备份密文无效: {e}")))?;
         if nonce_bytes.len() != NONCE_LEN {
             return Err(IrError::Vault("备份 Nonce 长度错误".to_string()));
         }
+        let ciphertext = hex::decode(&self.ciphertext_hex)
+            .map_err(|e| IrError::Vault(format!("备份密文无效: {e}")))?;
 
         let (argon2, aad): (Argon2<'static>, String) = match self.version {
             1 => (Argon2::default(), "coreflow-backup-v1".to_string()),

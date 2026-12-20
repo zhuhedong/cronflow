@@ -28,8 +28,11 @@ gpui_kit::actions!(
         NavRules,
         NavMonitor,
         NavSettings,
+        QuickSearch,
         NewNode,
         ProbeNodes,
+        CloseOrHideWindow,
+        QuitApp,
         DismissOverlay,
     ]
 );
@@ -47,8 +50,14 @@ pub struct CoreFlowApp {
     pub substore_exclude_input: Entity<InputState>,
     pub substore_rename_from_input: Entity<InputState>,
     pub substore_rename_to_input: Entity<InputState>,
+    pub substore_prefix_input: Entity<InputState>,
+    pub substore_suffix_input: Entity<InputState>,
     pub group_name_input: Entity<InputState>,
     pub group_filter_regex_input: Entity<InputState>,
+    pub group_exclude_regex_input: Entity<InputState>,
+    pub group_test_url_input: Entity<InputState>,
+    pub group_interval_input: Entity<InputState>,
+    pub group_tolerance_input: Entity<InputState>,
 
     // Chains inputs
     pub chain_name_input: Entity<InputState>,
@@ -68,14 +77,20 @@ pub struct CoreFlowApp {
     pub groups_list_scroll_handle: UniformListScrollHandle,
     pub chain_picker_scroll_handle: UniformListScrollHandle,
     pub traffic_rules_scroll_handle: UniformListScrollHandle,
+    pub monitor_conns_scroll_handle: UniformListScrollHandle,
+    pub monitor_history_scroll_handle: UniformListScrollHandle,
+    pub monitor_logs_scroll_handle: UniformListScrollHandle,
 
     // Monitor inputs
     pub monitor_filter_input: Entity<InputState>,
 
     // Settings, Multi-line Overrides, Mirror, Backup & WebDAV inputs
     pub mixed_port_input: Entity<InputState>,
+    pub control_port_input: Entity<InputState>,
     pub domestic_dns_input: Entity<InputState>,
     pub remote_dns_input: Entity<InputState>,
+    pub fake_ip_v4_input: Entity<InputState>,
+    pub system_proxy_bypass_input: Entity<InputState>,
     pub ntp_server_input: Entity<InputState>,
     pub github_mirror_input: Entity<InputState>,
     pub json_override_input: Entity<TextareaState>,
@@ -175,17 +190,20 @@ impl CoreFlowApp {
 
         let rt = &store.bundle.runtime;
         let init_port = rt.mixed_port.to_string();
+        let init_ctrl_port = rt.control_api_port.to_string();
         let init_dom_dns = rt.dns.domestic_dns.clone();
         let init_rem_dns = rt.dns.remote_dns.clone();
+        let init_fake_ip_v4 = rt.dns.fake_ip_v4_range.clone();
+        let init_bypass_list = rt.system_proxy_bypass.join(", ");
         let init_ntp = rt.config_override.ntp_server.clone();
         let init_mirror = rt.github_mirror.clone();
         let init_json_patch = rt.config_override.json_patch.clone();
         let init_yaml_append = rt.config_override.yaml_append.clone();
         let init_js_script = rt.config_override.js_script.clone();
         let init_pipe = store
-            .bundle
-            .subscriptions
-            .first()
+            .selected_substore_sub_id
+            .and_then(|sid| store.bundle.subscriptions.iter().find(|s| s.id == sid))
+            .or_else(|| store.bundle.subscriptions.first())
             .map(|s| s.pipeline.clone())
             .unwrap_or_default();
         let init_wd_url = rt.webdav.url.clone();
@@ -238,14 +256,40 @@ impl CoreFlowApp {
             window,
             cx,
         );
+        let substore_prefix_input = new_input_with_val(
+            init_pipe.name_prefix,
+            "节点名前缀（可选，如 [主力] ）",
+            window,
+            cx,
+        );
+        let substore_suffix_input = new_input_with_val(
+            init_pipe.name_suffix,
+            "节点名后缀（可选，如  · IEPL）",
+            window,
+            cx,
+        );
         let group_name_input =
             new_input_with_val("", "策略组名称，如：自动最优 / 香港 Smart", window, cx);
         let group_filter_regex_input = new_input_with_val(
             "",
-            "节点名称动态正则筛选（可选，如 (?i)香港|HK）",
+            "节点名称包含正则（可选，如 (?i)香港|HK）",
             window,
             cx,
         );
+        let group_exclude_regex_input = new_input_with_val(
+            "",
+            "节点名称排除正则（可选，如 (?i)倍率|体验|0\\.2x）",
+            window,
+            cx,
+        );
+        let group_test_url_input = new_input_with_val(
+            "https://www.gstatic.com/generate_204",
+            "https://www.gstatic.com/generate_204",
+            window,
+            cx,
+        );
+        let group_interval_input = new_input_with_val("300", "测速间隔(秒)", window, cx);
+        let group_tolerance_input = new_input_with_val("50", "容差(ms)", window, cx);
 
         let chain_name_input =
             new_input_with_val("", "链路名称，如：香港中转 → 日本落地", window, cx);
@@ -280,10 +324,19 @@ impl CoreFlowApp {
             new_input_with_val("", "过滤应用、域名、状态码或日志关键字", window, cx);
 
         let mixed_port_input = new_input_with_val(init_port, "7897", window, cx);
+        let control_port_input = new_input_with_val(init_ctrl_port, "19090", window, cx);
         let domestic_dns_input =
             new_input_with_val(init_dom_dns, "https://223.5.5.5/dns-query", window, cx);
         let remote_dns_input =
             new_input_with_val(init_rem_dns, "https://1.1.1.1/dns-query", window, cx);
+        let fake_ip_v4_input =
+            new_input_with_val(init_fake_ip_v4, "198.18.0.0/15", window, cx);
+        let system_proxy_bypass_input = new_input_with_val(
+            init_bypass_list,
+            "127.0.0.1, localhost, *.local, 10.0.0.0/8, 192.168.0.0/16",
+            window,
+            cx,
+        );
         let ntp_server_input = new_input_with_val(init_ntp, "time.apple.com", window, cx);
         let github_mirror_input = new_input_with_val(
             init_mirror,
@@ -310,7 +363,7 @@ impl CoreFlowApp {
             cx,
         );
         let backup_password_input =
-            new_masked_input_with_val("", "备份与云同步加密密码（至少 6 位）", window, cx);
+            new_masked_input_with_val("", "备份与云同步加密密码（至少 8 位）", window, cx);
         let backup_restore_path_input = new_input_with_val(
             "",
             "本地 .cfbak 路径（留空自动读取数据目录下最新备份）",
@@ -340,8 +393,14 @@ impl CoreFlowApp {
             substore_exclude_input,
             substore_rename_from_input,
             substore_rename_to_input,
+            substore_prefix_input,
+            substore_suffix_input,
             group_name_input,
             group_filter_regex_input,
+            group_exclude_regex_input,
+            group_test_url_input,
+            group_interval_input,
+            group_tolerance_input,
             chain_name_input,
             process_rule_input,
             app_search_input,
@@ -355,10 +414,16 @@ impl CoreFlowApp {
             groups_list_scroll_handle: UniformListScrollHandle::new(),
             chain_picker_scroll_handle: UniformListScrollHandle::new(),
             traffic_rules_scroll_handle: UniformListScrollHandle::new(),
+            monitor_conns_scroll_handle: UniformListScrollHandle::new(),
+            monitor_history_scroll_handle: UniformListScrollHandle::new(),
+            monitor_logs_scroll_handle: UniformListScrollHandle::new(),
             monitor_filter_input,
             mixed_port_input,
+            control_port_input,
             domestic_dns_input,
             remote_dns_input,
+            fake_ip_v4_input,
+            system_proxy_bypass_input,
             ntp_server_input,
             github_mirror_input,
             json_override_input,
@@ -377,8 +442,11 @@ impl CoreFlowApp {
     pub fn sync_settings_inputs(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         let rt = &self.store.bundle.runtime;
         let port = rt.mixed_port.to_string();
+        let ctrl_port = rt.control_api_port.to_string();
         let dom = rt.dns.domestic_dns.clone();
         let rem = rt.dns.remote_dns.clone();
+        let fake_v4 = rt.dns.fake_ip_v4_range.clone();
+        let bypass_list = rt.system_proxy_bypass.join(", ");
         let ntp = rt.config_override.ntp_server.clone();
         let mirror = rt.github_mirror.clone();
         let jp = rt.config_override.json_patch.clone();
@@ -389,12 +457,25 @@ impl CoreFlowApp {
         let wd_pass = rt.webdav.password.clone();
         let wd_path = rt.webdav.remote_path.clone();
 
+        let sel_pipe = self
+            .store
+            .selected_substore_sub_id
+            .and_then(|sid| self.store.bundle.subscriptions.iter().find(|s| s.id == sid))
+            .or_else(|| self.store.bundle.subscriptions.first())
+            .map(|s| s.pipeline.clone());
+
         self.mixed_port_input
             .update(cx, |s, cx| s.set_value(port, window, cx));
+        self.control_port_input
+            .update(cx, |s, cx| s.set_value(ctrl_port, window, cx));
         self.domestic_dns_input
             .update(cx, |s, cx| s.set_value(dom, window, cx));
         self.remote_dns_input
             .update(cx, |s, cx| s.set_value(rem, window, cx));
+        self.fake_ip_v4_input
+            .update(cx, |s, cx| s.set_value(fake_v4, window, cx));
+        self.system_proxy_bypass_input
+            .update(cx, |s, cx| s.set_value(bypass_list, window, cx));
         self.ntp_server_input
             .update(cx, |s, cx| s.set_value(ntp, window, cx));
         self.github_mirror_input
@@ -413,6 +494,21 @@ impl CoreFlowApp {
             .update(cx, |s, cx| s.set_value(wd_pass, window, cx));
         self.webdav_path_input
             .update(cx, |s, cx| s.set_value(wd_path, window, cx));
+
+        if let Some(pipe) = sel_pipe {
+            self.substore_include_input
+                .update(cx, |s, cx| s.set_value(pipe.include_regex, window, cx));
+            self.substore_exclude_input
+                .update(cx, |s, cx| s.set_value(pipe.exclude_regex, window, cx));
+            self.substore_rename_from_input
+                .update(cx, |s, cx| s.set_value(pipe.rename_pattern, window, cx));
+            self.substore_rename_to_input
+                .update(cx, |s, cx| s.set_value(pipe.rename_replacement, window, cx));
+            self.substore_prefix_input
+                .update(cx, |s, cx| s.set_value(pipe.name_prefix, window, cx));
+            self.substore_suffix_input
+                .update(cx, |s, cx| s.set_value(pipe.name_suffix, window, cx));
+        }
     }
 
     fn render_sidebar(&self, compact: bool, cx: &mut Context<Self>) -> impl IntoElement {
@@ -1043,9 +1139,32 @@ impl CoreFlowApp {
 
 impl Render for CoreFlowApp {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+        self.store.sync_telemetry_subscription(true);
+        if let Some(files) = self.store.pending_custom_themes.take() {
+            let count = crate::theme_hub::apply_custom_theme_files(files, cx);
+            let fam = self.store.bundle.runtime.config_override.theme_name.clone();
+            let pref = self
+                .store
+                .bundle
+                .runtime
+                .config_override
+                .theme_mode_pref
+                .clone();
+            crate::theme_hub::apply_theme_selection(&fam, &pref, Some(window), cx);
+            let msg = match self.store.ui_lang {
+                UiLang::ZhCn => format!("已扫描并加载 {count} 个自定义 JSON 主题"),
+                UiLang::EnUs => format!("Loaded {count} custom JSON themes"),
+            };
+            self.store.set_notice(msg, false);
+        }
         if self.store.sync_inputs_pending {
             self.store.sync_inputs_pending = false;
             self.sync_settings_inputs(window, cx);
+        }
+        if self.store.pending_focus_search {
+            self.store.pending_focus_search = false;
+            let fh = self.node_search_input.focus_handle(cx);
+            fh.focus(window, cx);
         }
 
         let theme = cx.theme().clone();
@@ -1093,6 +1212,13 @@ impl Render for CoreFlowApp {
                 this.store.active_page = ActivePage::Settings;
                 cx.notify();
             }))
+            .on_action(cx.listener(|this, _: &QuickSearch, window, cx| {
+                this.store.active_page = ActivePage::Nodes;
+                this.store.nodes_tab = NodesTab::SingleNodes;
+                let fh = this.node_search_input.focus_handle(cx);
+                fh.focus(window, cx);
+                cx.notify();
+            }))
             .on_action(cx.listener(|this, _: &NewNode, window, cx| {
                 this.store.active_page = ActivePage::Nodes;
                 this.store.nodes_tab = NodesTab::SingleNodes;
@@ -1102,6 +1228,12 @@ impl Render for CoreFlowApp {
             .on_action(cx.listener(|this, _: &ProbeNodes, _, cx| {
                 this.store.trigger_tcping_all();
                 cx.notify();
+            }))
+            .on_action(cx.listener(|_, _: &CloseOrHideWindow, window, _| {
+                window.remove_window();
+            }))
+            .on_action(cx.listener(|_, _: &QuitApp, _, cx| {
+                cx.quit();
             }))
             .on_action(cx.listener(|this, _: &DismissOverlay, _, cx| {
                 if this.node_editor.is_some() {

@@ -17,7 +17,10 @@ const MAX_SUBSCRIPTION_BYTES: usize = 16 * 1024 * 1024;
 const REGEX_SIZE_LIMIT: usize = 256 * 1024;
 const MAX_YAML_ANCHORS: usize = 512;
 const MAX_YAML_ALIASES: usize = 4096;
-const MAX_YAML_NESTED_ANCHOR_ALIASES: usize = 16;
+const MAX_YAML_NESTED_ANCHOR_ALIASES: usize = 0;
+const MAX_YAML_FLOW_DEPTH: usize = 64;
+const MAX_YAML_EXPANDED_NODES: usize = 250_000;
+const MAX_YAML_EXPANDED_BYTES: usize = 32 * 1024 * 1024;
 
 /// Full lossless topology parsed from a remote subscription (Clash/Mihomo YAML, sing-box JSON, or share links).
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
@@ -136,6 +139,11 @@ pub fn parse_subscription_full(
         return Err(IrError::InvalidShareLink("订阅内容为空".to_string()));
     }
 
+    let active_pipe = pipeline.filter(|p| p.enabled);
+    if let Some(pipe) = active_pipe {
+        pipe.validate_regexes()?;
+    }
+
     let mut parsed = parse_subscription_full_inner(trimmed)?;
     let grp = group_name.trim();
     if !grp.is_empty() {
@@ -144,12 +152,31 @@ pub fn parse_subscription_full(
         }
     }
 
-    if let Some(pipe) = pipeline.filter(|p| p.enabled) {
+    if let Some(pipe) = active_pipe {
+        let mutates_titles = pipe.auto_region_flag
+            || !pipe.rename_pattern.trim().is_empty()
+            || !pipe.name_prefix.is_empty()
+            || !pipe.name_suffix.is_empty();
+
+        // Pre-materialize any group regex filters against original node titles before Sub-Store mutates titles.
+        if !parsed.proxy_groups.is_empty() {
+            let orig_index: HashMap<NodeId, &str> =
+                parsed.nodes.iter().map(|n| (n.id, n.name.as_str())).collect();
+            for pg in &mut parsed.proxy_groups {
+                if pg.include_all_nodes || pg.filter_regex.is_some() || pg.exclude_regex.is_some() {
+                    pg.members = pg.resolve_matching_nodes_with_index(&parsed.nodes, &orig_index);
+                    if !pg.include_all_nodes && mutates_titles {
+                        pg.filter_regex = None;
+                    }
+                }
+            }
+        }
+
         let (filtered_nodes, dedup_remap) = apply_substore_pipeline_with_remap(parsed.nodes, pipe);
         parsed.nodes = filtered_nodes;
         let kept_ids: HashSet<NodeId> = parsed.nodes.iter().map(|n| n.id).collect();
         for pg in &mut parsed.proxy_groups {
-            let mut seen = HashSet::new();
+            let mut seen = HashSet::with_capacity(pg.members.len());
             let mut remapped = Vec::with_capacity(pg.members.len());
             for id in pg.members.drain(..) {
                 let target_id = dedup_remap.get(&id).copied().unwrap_or(id);
@@ -159,8 +186,42 @@ pub fn parse_subscription_full(
             }
             pg.members = remapped;
         }
-        parsed.traffic_rules.retain_mut(|tr| {
-            if let OutboundTarget::Node(nid) = tr.target {
+
+        // Iteratively prune any proxy groups left completely empty after Sub-Store node filtering.
+        let mut pruned_group_ids: HashSet<GroupId> = HashSet::new();
+        if !parsed.proxy_groups.is_empty() {
+            let post_index: HashMap<NodeId, &str> =
+                parsed.nodes.iter().map(|n| (n.id, n.name.as_str())).collect();
+            loop {
+                let mut newly_pruned = Vec::new();
+                for pg in &parsed.proxy_groups {
+                    if !pg.sub_groups.is_empty() || pg.include_direct || pg.include_reject {
+                        continue;
+                    }
+                    if pg
+                        .resolve_matching_nodes_with_index(&parsed.nodes, &post_index)
+                        .is_empty()
+                    {
+                        newly_pruned.push(pg.id);
+                    }
+                }
+                if newly_pruned.is_empty() {
+                    break;
+                }
+                for gid in newly_pruned {
+                    pruned_group_ids.insert(gid);
+                }
+                parsed
+                    .proxy_groups
+                    .retain(|pg| !pruned_group_ids.contains(&pg.id));
+                for pg in &mut parsed.proxy_groups {
+                    pg.sub_groups.retain(|cid| !pruned_group_ids.contains(cid));
+                }
+            }
+        }
+
+        parsed.traffic_rules.retain_mut(|tr| match tr.target {
+            OutboundTarget::Node(nid) => {
                 let target_id = dedup_remap.get(&nid).copied().unwrap_or(nid);
                 if kept_ids.contains(&target_id) {
                     tr.target = OutboundTarget::Node(target_id);
@@ -168,17 +229,35 @@ pub fn parse_subscription_full(
                 } else {
                     false
                 }
-            } else {
+            }
+            OutboundTarget::Group(gid) if pruned_group_ids.contains(&gid) => {
+                tr.target = OutboundTarget::DefaultOutbound;
                 true
             }
+            _ => true,
         });
-        if let Some(OutboundTarget::Node(nid)) = parsed.default_target {
-            let target_id = dedup_remap.get(&nid).copied().unwrap_or(nid);
-            if kept_ids.contains(&target_id) {
-                parsed.default_target = Some(OutboundTarget::Node(target_id));
-            } else {
-                parsed.default_target = select_first_usable_node(&parsed.nodes);
+
+        match parsed.default_target {
+            Some(OutboundTarget::Node(nid)) => {
+                let target_id = dedup_remap.get(&nid).copied().unwrap_or(nid);
+                if kept_ids.contains(&target_id) {
+                    parsed.default_target = Some(OutboundTarget::Node(target_id));
+                } else {
+                    parsed.default_target = parsed
+                        .proxy_groups
+                        .first()
+                        .map(|g| OutboundTarget::Group(g.id))
+                        .or_else(|| select_first_usable_node(&parsed.nodes));
+                }
             }
+            Some(OutboundTarget::Group(gid)) if pruned_group_ids.contains(&gid) => {
+                parsed.default_target = parsed
+                    .proxy_groups
+                    .first()
+                    .map(|g| OutboundTarget::Group(g.id))
+                    .or_else(|| select_first_usable_node(&parsed.nodes));
+            }
+            _ => {}
         }
     }
 
@@ -191,9 +270,17 @@ pub fn is_informational_placeholder_node(node: &StandaloneNode) -> bool {
         srv.as_str(),
         "" | "0.0.0.0" | "127.0.0.1" | "::" | "::1" | "localhost" | "example.com"
     );
-    let info_title = ["剩余流量", "套餐到期", "距离下次重置", "官网", "群组", "公告", "过期时间"]
-        .iter()
-        .any(|kw| node.name.contains(kw));
+    let info_title = [
+        "剩余流量",
+        "套餐到期",
+        "距离下次重置",
+        "官网",
+        "群组",
+        "公告",
+        "过期时间",
+    ]
+    .iter()
+    .any(|kw| node.name.contains(kw));
     info_title || (bogus_host && node.port <= 10)
 }
 
@@ -216,17 +303,27 @@ fn parse_subscription_full_inner(trimmed: &str) -> Result<ParsedSubscriptionBund
         .filter(|l| !l.is_empty() && !l.starts_with('#'))
         .any(|l| l.contains("://"));
 
+    // Decode Base64 once and dispatch directly without re-decoding in `parse_subscription_inner`.
     if !has_uri_scheme
         && let Ok(bytes) = decode_base64_flex(trimmed)
         && let Ok(decoded_str) = String::from_utf8(bytes)
     {
         let inner = decoded_str.trim_start_matches('\u{feff}').trim();
-        if !inner.is_empty() && inner != trimmed && looks_like_clash_yaml(inner) {
-            return parse_clash_yaml_full(inner);
+        if !inner.is_empty() && inner != trimmed {
+            if looks_like_clash_yaml(inner) {
+                return parse_clash_yaml_full(inner);
+            }
+            let nodes = parse_decoded_non_yaml_payload(inner)?;
+            let default_target = select_first_usable_node(&nodes);
+            return Ok(ParsedSubscriptionBundle {
+                nodes,
+                default_target,
+                ..Default::default()
+            });
         }
     }
 
-    let nodes = parse_subscription_inner(trimmed)?;
+    let nodes = parse_decoded_non_yaml_payload(trimmed)?;
     let default_target = select_first_usable_node(&nodes);
     Ok(ParsedSubscriptionBundle {
         nodes,
@@ -235,13 +332,27 @@ fn parse_subscription_full_inner(trimmed: &str) -> Result<ParsedSubscriptionBund
     })
 }
 
+fn parse_decoded_non_yaml_payload(text: &str) -> Result<Vec<StandaloneNode>> {
+    if text.starts_with('{')
+        && let Ok(json_val) = serde_json::from_str::<serde_json::Value>(text)
+        && (json_val.get("outbounds").is_some() || json_val.get("endpoints").is_some())
+    {
+        return parse_singbox_outbounds(&json_val);
+    }
+    if text.contains("[Interface]") && text.contains("[Peer]") {
+        return Ok(vec![parse_share_link(text)?]);
+    }
+    parse_multiline_share_links(text)
+}
+
 fn parse_subscription_inner(trimmed: &str) -> Result<Vec<StandaloneNode>> {
     // 1. sing-box JSON (`{ ... "outbounds": [...] ... }`)
     if trimmed.starts_with('{')
         && let Ok(json_val) = serde_json::from_str::<serde_json::Value>(trimmed)
-            && (json_val.get("outbounds").is_some() || json_val.get("endpoints").is_some()) {
-                return parse_singbox_outbounds(&json_val);
-            }
+        && (json_val.get("outbounds").is_some() || json_val.get("endpoints").is_some())
+    {
+        return parse_singbox_outbounds(&json_val);
+    }
 
     // 2. WireGuard `.conf` block
     if trimmed.contains("[Interface]") && trimmed.contains("[Peer]") {
@@ -262,25 +373,16 @@ fn parse_subscription_inner(trimmed: &str) -> Result<Vec<StandaloneNode>> {
 
     if !has_uri_scheme
         && let Ok(bytes) = decode_base64_flex(trimmed)
-            && let Ok(decoded_str) = String::from_utf8(bytes) {
-                let inner = decoded_str.trim_start_matches('\u{feff}').trim();
-                if !inner.is_empty() && inner != trimmed {
-                    if inner.starts_with('{')
-                        && let Ok(json_val) = serde_json::from_str::<serde_json::Value>(inner)
-                            && (json_val.get("outbounds").is_some()
-                                || json_val.get("endpoints").is_some())
-                            {
-                                return parse_singbox_outbounds(&json_val);
-                            }
-                    if inner.contains("[Interface]") && inner.contains("[Peer]") {
-                        return Ok(vec![parse_share_link(inner)?]);
-                    }
-                    if looks_like_clash_yaml(inner) {
-                        return parse_clash_yaml(inner);
-                    }
-                    return parse_multiline_share_links(inner);
-                }
+        && let Ok(decoded_str) = String::from_utf8(bytes)
+    {
+        let inner = decoded_str.trim_start_matches('\u{feff}').trim();
+        if !inner.is_empty() && inner != trimmed {
+            if looks_like_clash_yaml(inner) {
+                return parse_clash_yaml(inner);
             }
+            return parse_decoded_non_yaml_payload(inner);
+        }
+    }
 
     // 5. Plain multi-line share links
     parse_multiline_share_links(trimmed)
@@ -319,8 +421,9 @@ fn parse_multiline_share_links(text: &str) -> Result<Vec<StandaloneNode>> {
 
 // ---- Clash / Mihomo YAML Parser ----
 
-/// Pre-validates untrusted YAML text to guard against Billion Laughs / alias-bomb DoS before
-/// `serde_yaml::from_str` expands anchors.
+/// Pre-validates untrusted YAML text to guard against Billion Laughs / alias-bomb DoS (including
+/// YAML 1.2 indentless block sequences and extended `ns-anchor-char` names) before `serde_yaml::from_str`
+/// expands anchors, and enforces an iterative node/byte budget after expansion.
 fn parse_safe_yaml(text: &str) -> Result<serde_yaml::Value> {
     if text.len() > MAX_SUBSCRIPTION_BYTES {
         return Err(IrError::Serialization(
@@ -331,7 +434,8 @@ fn parse_safe_yaml(text: &str) -> Result<serde_yaml::Value> {
     let mut anchor_count: usize = 0;
     let mut alias_count: usize = 0;
     let mut nested_anchor_aliases: usize = 0;
-    let mut in_anchor_indent: Option<usize> = None;
+    let mut in_anchor_indent: Option<(usize, usize)> = None; // (indent, flow_depth_at_anchor)
+    let mut flow_depth: usize = 0;
 
     for raw_line in text.lines() {
         let trimmed = raw_line.trim_start();
@@ -339,15 +443,20 @@ fn parse_safe_yaml(text: &str) -> Result<serde_yaml::Value> {
             continue;
         }
         let indent = raw_line.len() - trimmed.len();
-        if let Some(anc_indent) = in_anchor_indent
-            && indent <= anc_indent
+        let is_block_seq_entry =
+            trimmed == "-" || trimmed.starts_with("- ") || trimmed.starts_with("-\t");
+
+        if let Some((anc_indent, anc_flow)) = in_anchor_indent
+            && flow_depth <= anc_flow
+            && (indent < anc_indent || (indent == anc_indent && !is_block_seq_entry))
         {
             in_anchor_indent = None;
         }
 
-        // Tokenize outside quotes to find YAML anchors (`&name`) and aliases (`*name`).
+        // Tokenize outside quotes to find YAML 1.2 anchors (`&name`), aliases (`*name`), and flow nesting.
         let mut line_anchors = 0usize;
         let mut line_aliases = 0usize;
+        let mut first_anchor_flow_depth: Option<usize> = None;
         let bytes = trimmed.as_bytes();
         let mut i = 0usize;
         let mut in_single = false;
@@ -372,17 +481,41 @@ fn parse_safe_yaml(text: &str) -> Result<serde_yaml::Value> {
                 if b == b'#' && (i == 0 || bytes[i - 1].is_ascii_whitespace()) {
                     break;
                 }
-                let prev_delim = i == 0
-                    || matches!(
-                        bytes[i - 1],
-                        b' ' | b'\t' | b':' | b'[' | b',' | b'{' | b'-'
-                    );
-                if prev_delim && i + 1 < bytes.len() && is_yaml_anchor_char(bytes[i + 1]) {
-                    if b == b'&' {
-                        line_anchors += 1;
-                    } else if b == b'*' {
-                        line_aliases += 1;
+                match b {
+                    b'[' | b'{' => {
+                        flow_depth += 1;
+                        if flow_depth > MAX_YAML_FLOW_DEPTH {
+                            return Err(IrError::Serialization(
+                                "Clash YAML 嵌套层级过深（超过安全限制）".to_string(),
+                            ));
+                        }
                     }
+                    b']' | b'}' => {
+                        flow_depth = flow_depth.saturating_sub(1);
+                        if let Some((_, anc_flow)) = in_anchor_indent
+                            && anc_flow > flow_depth
+                        {
+                            in_anchor_indent = None;
+                        }
+                    }
+                    b'&' | b'*' => {
+                        let prev_delim = i == 0
+                            || matches!(
+                                bytes[i - 1],
+                                b' ' | b'\t' | b':' | b'[' | b',' | b'{' | b'-' | b'?'
+                            );
+                        if prev_delim && i + 1 < bytes.len() && is_yaml_anchor_char(bytes[i + 1]) {
+                            if b == b'&' {
+                                line_anchors += 1;
+                                if first_anchor_flow_depth.is_none() {
+                                    first_anchor_flow_depth = Some(flow_depth);
+                                }
+                            } else {
+                                line_aliases += 1;
+                            }
+                        }
+                    }
+                    _ => {}
                 }
             }
             i += 1;
@@ -390,10 +523,12 @@ fn parse_safe_yaml(text: &str) -> Result<serde_yaml::Value> {
 
         anchor_count += line_anchors;
         alias_count += line_aliases;
-        if line_anchors > 0 {
-            in_anchor_indent = Some(indent);
+        if let Some(anc_flow) = first_anchor_flow_depth
+            && in_anchor_indent.is_none()
+        {
+            in_anchor_indent = Some((indent, anc_flow));
         }
-        if line_aliases > 0 && in_anchor_indent.is_some() {
+        if line_aliases > 0 && (in_anchor_indent.is_some() || line_anchors > 0) {
             nested_anchor_aliases += line_aliases;
         }
 
@@ -409,13 +544,62 @@ fn parse_safe_yaml(text: &str) -> Result<serde_yaml::Value> {
 
     let mut doc: serde_yaml::Value = serde_yaml::from_str(text)
         .map_err(|e| IrError::Serialization(format!("Clash YAML 解析失败: {e}")))?;
+    enforce_yaml_value_budget(&doc)?;
     doc.apply_merge()
         .map_err(|e| IrError::Serialization(format!("Clash YAML 合并锚点失败: {e}")))?;
+    enforce_yaml_value_budget(&doc)?;
     Ok(doc)
 }
 
+/// YAML 1.2 `ns-anchor-char`: any non-whitespace character excluding flow indicators `,`, `[`, `]`, `{`, `}`.
 fn is_yaml_anchor_char(b: u8) -> bool {
-    b.is_ascii_alphanumeric() || matches!(b, b'_' | b'-')
+    !b.is_ascii_whitespace() && !matches!(b, b',' | b'[' | b']' | b'{' | b'}')
+}
+
+fn enforce_yaml_value_budget(root: &serde_yaml::Value) -> Result<()> {
+    let mut stack: Vec<(&serde_yaml::Value, usize)> = vec![(root, 0)];
+    let mut visited_nodes: usize = 0;
+    let mut scalar_bytes: usize = 0;
+
+    while let Some((val, depth)) = stack.pop() {
+        if depth > MAX_YAML_FLOW_DEPTH {
+            return Err(IrError::Serialization(
+                "Clash YAML 结构深度超过安全上限".to_string(),
+            ));
+        }
+        visited_nodes += 1;
+        if visited_nodes > MAX_YAML_EXPANDED_NODES {
+            return Err(IrError::Serialization(
+                "Clash YAML 展开后节点总数超出安全上限（疑似锚点放大攻击）".to_string(),
+            ));
+        }
+        match val {
+            serde_yaml::Value::String(s) => {
+                scalar_bytes = scalar_bytes.saturating_add(s.len());
+                if scalar_bytes > MAX_YAML_EXPANDED_BYTES {
+                    return Err(IrError::Serialization(
+                        "Clash YAML 展开后文本总容量超出 32 MiB 安全上限".to_string(),
+                    ));
+                }
+            }
+            serde_yaml::Value::Sequence(seq) => {
+                for child in seq {
+                    stack.push((child, depth + 1));
+                }
+            }
+            serde_yaml::Value::Mapping(map) => {
+                for (k, v) in map {
+                    stack.push((k, depth + 1));
+                    stack.push((v, depth + 1));
+                }
+            }
+            serde_yaml::Value::Tagged(tagged) => {
+                stack.push((&tagged.value, depth + 1));
+            }
+            _ => {}
+        }
+    }
+    Ok(())
 }
 
 fn parse_clash_yaml(text: &str) -> Result<Vec<StandaloneNode>> {
@@ -445,6 +629,27 @@ fn parse_clash_yaml(text: &str) -> Result<Vec<StandaloneNode>> {
     }
 }
 
+fn yaml_first_scalar_str(val: Option<&serde_yaml::Value>) -> Option<String> {
+    let v = val?;
+    match v {
+        serde_yaml::Value::String(s) => {
+            let t = s.trim();
+            if t.is_empty() {
+                None
+            } else {
+                Some(t.to_string())
+            }
+        }
+        serde_yaml::Value::Number(n) => Some(n.to_string()),
+        serde_yaml::Value::Sequence(seq) => seq.first().and_then(|first| match first {
+            serde_yaml::Value::String(s) if !s.trim().is_empty() => Some(s.trim().to_string()),
+            serde_yaml::Value::Number(n) => Some(n.to_string()),
+            _ => None,
+        }),
+        _ => None,
+    }
+}
+
 fn parse_clash_proxy_item(item: &serde_yaml::Value) -> Result<StandaloneNode> {
     let kind = yaml_str(item, "type")
         .ok_or_else(|| IrError::InvalidShareLink("Clash 节点缺少 type".to_string()))?
@@ -460,21 +665,27 @@ fn parse_clash_proxy_item(item: &serde_yaml::Value) -> Result<StandaloneNode> {
         .or_else(|| peer0.and_then(|p| yaml_str(p, "server")))
         .ok_or_else(|| IrError::InvalidShareLink("Clash 节点缺少 server".to_string()))?;
 
+    let mieru_port_spec = if kind == "mieru" {
+        yaml_first_scalar_str(item.get("port-range"))
+            .or_else(|| yaml_first_scalar_str(item.get("ports")))
+    } else {
+        None
+    };
+
     let port = yaml_u16(item, "port")
         .or_else(|| peer0.and_then(|p| yaml_u16(p, "port")))
         .or_else(|| {
-            if kind == "mieru" {
-                yaml_str(item, "port-range")
-                    .and_then(|pr| parse_port_hopping_str(&pr))
-                    .map(|ph| ph.start_port)
-            } else {
-                None
-            }
+            mieru_port_spec.as_deref().and_then(|pr| {
+                pr.parse::<u16>()
+                    .ok()
+                    .or_else(|| parse_port_hopping_str(pr, 30).map(|ph| ph.start_port))
+            })
         })
         .filter(|&p| p > 0)
         .ok_or_else(|| IrError::InvalidShareLink("Clash 节点缺少有效 port".to_string()))?;
 
-    let name = yaml_str(item, "name").unwrap_or_else(|| format!("{}-{server}", kind.to_uppercase()));
+    let name =
+        yaml_str(item, "name").unwrap_or_else(|| format!("{}-{server}", kind.to_uppercase()));
 
     let protocol = match kind.as_str() {
         "vless" => {
@@ -511,8 +722,9 @@ fn parse_clash_proxy_item(item: &serde_yaml::Value) -> Result<StandaloneNode> {
             })
         }
         "trojan" => {
-            let password = yaml_str(item, "password")
-                .ok_or_else(|| IrError::InvalidShareLink("Clash Trojan 缺少 password".to_string()))?;
+            let password = yaml_str(item, "password").ok_or_else(|| {
+                IrError::InvalidShareLink("Clash Trojan 缺少 password".to_string())
+            })?;
             let tls = yaml_clash_tls(item, true);
             let transport = yaml_clash_transport(item);
             ProtocolConfig::Trojan(TrojanConfig {
@@ -550,9 +762,13 @@ fn parse_clash_proxy_item(item: &serde_yaml::Value) -> Result<StandaloneNode> {
                 });
             let up_mbps = yaml_bandwidth_mbps(item, "up");
             let down_mbps = yaml_bandwidth_mbps(item, "down");
+            let hop_interval = yaml_u32(item, "hop-interval")
+                .or_else(|| yaml_u32(item, "hop_interval"))
+                .filter(|&v| v > 0)
+                .unwrap_or(30);
             let port_hopping = yaml_str(item, "ports")
                 .or_else(|| yaml_str(item, "mport"))
-                .and_then(|s| parse_port_hopping_str(&s));
+                .and_then(|s| parse_port_hopping_str(&s, hop_interval));
             let tls = yaml_clash_tls(item, true);
             ProtocolConfig::Hysteria2(Hysteria2Config {
                 password,
@@ -576,6 +792,9 @@ fn parse_clash_proxy_item(item: &serde_yaml::Value) -> Result<StandaloneNode> {
             let zero_rtt = yaml_bool(item, "reduce-rtt")
                 .or_else(|| yaml_bool(item, "zero-rtt"))
                 .unwrap_or(false);
+            let disable_sni = yaml_bool(item, "disable-sni")
+                .or_else(|| yaml_bool(item, "disable_sni"))
+                .unwrap_or(false);
             let mut tls = yaml_clash_tls(item, true);
             if tls.alpn.is_empty() {
                 tls.alpn.push("h3".to_string());
@@ -586,12 +805,14 @@ fn parse_clash_proxy_item(item: &serde_yaml::Value) -> Result<StandaloneNode> {
                 congestion_control,
                 udp_relay_mode,
                 zero_rtt,
+                disable_sni,
                 tls,
             })
         }
         "anytls" => {
-            let password = yaml_str(item, "password")
-                .ok_or_else(|| IrError::InvalidShareLink("Clash AnyTLS 缺少 password".to_string()))?;
+            let password = yaml_str(item, "password").ok_or_else(|| {
+                IrError::InvalidShareLink("Clash AnyTLS 缺少 password".to_string())
+            })?;
             let tls = yaml_clash_tls(item, true);
             let idle_session_check_interval_secs = yaml_u32(item, "idle-session-check-interval")
                 .or_else(|| yaml_u32(item, "idle_session_check_interval"));
@@ -681,18 +902,18 @@ fn parse_clash_proxy_item(item: &serde_yaml::Value) -> Result<StandaloneNode> {
                 .or_else(|| yaml_str(item, "user"))
                 .unwrap_or_else(|| "root".to_string());
             let password = yaml_str(item, "password");
-            let private_key = yaml_str(item, "private-key").or_else(|| yaml_str(item, "private_key"));
+            let private_key =
+                yaml_str(item, "private-key").or_else(|| yaml_str(item, "private_key"));
+            let private_key_passphrase = yaml_str(item, "private-key-passphrase")
+                .or_else(|| yaml_str(item, "private_key_passphrase"));
             let host_key = yaml_str(item, "host-key")
                 .or_else(|| yaml_str(item, "host_key"))
-                .or_else(|| {
-                    yaml_seq_strings(item.get("host-key"))
-                        .into_iter()
-                        .next()
-                });
+                .or_else(|| yaml_seq_strings(item.get("host-key")).into_iter().next());
             ProtocolConfig::Ssh(SshConfig {
                 user,
                 password,
                 private_key,
+                private_key_passphrase,
                 host_key,
             })
         }
@@ -720,9 +941,22 @@ fn parse_clash_proxy_item(item: &serde_yaml::Value) -> Result<StandaloneNode> {
             let psk = yaml_str(item, "psk")
                 .or_else(|| yaml_str(item, "password"))
                 .ok_or_else(|| IrError::InvalidShareLink("Clash Snell 缺少 psk".to_string()))?;
-            let version = yaml_u16(item, "version")
-                .and_then(|v| u8::try_from(v).ok())
-                .unwrap_or(4);
+            let version = match item.get("version") {
+                Some(_) => {
+                    let v = yaml_u16(item, "version")
+                        .and_then(|x| u8::try_from(x).ok())
+                        .ok_or_else(|| {
+                            IrError::InvalidShareLink("Clash Snell version 无效".to_string())
+                        })?;
+                    if !(3..=5).contains(&v) {
+                        return Err(IrError::InvalidShareLink(format!(
+                            "Clash Snell 仅支持 v3–v5，不支持 v{v}"
+                        )));
+                    }
+                    v
+                }
+                None => 4,
+            };
             let obfs_opts = item.get("obfs-opts");
             let obfs_mode = obfs_opts.and_then(|o| yaml_str(o, "mode"));
             let obfs_host = obfs_opts.and_then(|o| yaml_str(o, "host"));
@@ -758,7 +992,7 @@ fn parse_clash_proxy_item(item: &serde_yaml::Value) -> Result<StandaloneNode> {
             let password = yaml_str(item, "password").unwrap_or_default();
             let transport = yaml_str(item, "transport").unwrap_or_else(|| "TCP".to_string());
             let multiplexing = yaml_str(item, "multiplexing");
-            let port_range = yaml_str(item, "port-range");
+            let port_range = mieru_port_spec;
             ProtocolConfig::Mieru(MieruConfig {
                 username,
                 password,
@@ -780,14 +1014,38 @@ fn parse_clash_proxy_item(item: &serde_yaml::Value) -> Result<StandaloneNode> {
     {
         node.dial_opts.mux_enabled = true;
         node.dial_opts.mux_protocol = yaml_str(smux, "protocol");
-        node.dial_opts.mux_max_streams = yaml_u16(smux, "max-streams")
-            .or_else(|| yaml_u16(smux, "max-connections"));
+        node.dial_opts.mux_max_streams =
+            yaml_u16(smux, "max-streams").or_else(|| yaml_u16(smux, "max-connections"));
     }
-    if yaml_bool(item, "tfo").unwrap_or(false) {
+    if yaml_bool(item, "tfo").unwrap_or(false) || yaml_bool(item, "fast-open").unwrap_or(false) {
         node.dial_opts.tfo = true;
     }
     if yaml_bool(item, "udp-over-tcp").unwrap_or(false) {
         node.dial_opts.udp_over_tcp = true;
+    }
+    if let Some(ech) = item.get("ech-opts") {
+        if yaml_bool(ech, "enable")
+            .or_else(|| yaml_bool(ech, "enabled"))
+            .unwrap_or(false)
+        {
+            node.dial_opts.ech_enabled = true;
+        }
+        if let Some(cfg) = yaml_str(ech, "config") {
+            node.dial_opts.ech_config = Some(cfg);
+            node.dial_opts.ech_enabled = true;
+        }
+    }
+    if kind != "wireguard" && kind != "ssh" {
+        if let Some(cert) =
+            yaml_str(item, "certificate").or_else(|| yaml_str(item, "client-cert"))
+        {
+            node.dial_opts.mtls_cert_pem = Some(cert);
+        }
+        if let Some(key) =
+            yaml_str(item, "private-key").or_else(|| yaml_str(item, "client-key"))
+        {
+            node.dial_opts.mtls_key_pem = Some(key);
+        }
     }
 
     Ok(node)
@@ -952,12 +1210,13 @@ fn yaml_bandwidth_mbps(item: &serde_yaml::Value, key: &str) -> Option<u32> {
 fn yaml_reserved(val: Option<&serde_yaml::Value>) -> Option<[u8; 3]> {
     let v = val?;
     if let Some(seq) = v.as_sequence()
-        && seq.len() == 3 {
-            let a = seq[0].as_u64().and_then(|n| u8::try_from(n).ok())?;
-            let b = seq[1].as_u64().and_then(|n| u8::try_from(n).ok())?;
-            let c = seq[2].as_u64().and_then(|n| u8::try_from(n).ok())?;
-            return Some([a, b, c]);
-        }
+        && seq.len() == 3
+    {
+        let a = seq[0].as_u64().and_then(|n| u8::try_from(n).ok())?;
+        let b = seq[1].as_u64().and_then(|n| u8::try_from(n).ok())?;
+        let c = seq[2].as_u64().and_then(|n| u8::try_from(n).ok())?;
+        return Some([a, b, c]);
+    }
     if let Some(s) = v.as_str() {
         let nums: Vec<u8> = s
             .split(',')
@@ -1079,6 +1338,25 @@ fn parse_singbox_outbounds(doc: &serde_json::Value) -> Result<Vec<StandaloneNode
     }
 }
 
+fn sb_str_or_joined(val: Option<&serde_json::Value>) -> Option<String> {
+    match val? {
+        serde_json::Value::String(s) if !s.trim().is_empty() => Some(s.trim().to_string()),
+        serde_json::Value::Array(arr) => {
+            let lines: Vec<&str> = arr
+                .iter()
+                .filter_map(|x| x.as_str())
+                .filter(|s| !s.is_empty())
+                .collect();
+            if lines.is_empty() {
+                None
+            } else {
+                Some(lines.join("\n"))
+            }
+        }
+        _ => None,
+    }
+}
+
 fn parse_singbox_item(item: &serde_json::Value) -> Result<StandaloneNode> {
     let kind = sb_str(item, "type")
         .ok_or_else(|| IrError::InvalidShareLink("sing-box outbound 缺少 type".to_string()))?
@@ -1168,6 +1446,7 @@ fn parse_singbox_item(item: &serde_json::Value) -> Result<StandaloneNode> {
                     password: sb_str(o, "password").unwrap_or_default(),
                 })
             });
+            let hop_interval = sb_u32(item, "hop_interval").filter(|&v| v > 0).unwrap_or(30);
             let port_hopping = item
                 .get("server_ports")
                 .and_then(|v| {
@@ -1176,7 +1455,7 @@ fn parse_singbox_item(item: &serde_json::Value) -> Result<StandaloneNode> {
                         .and_then(|s| s.as_str())
                         .or_else(|| v.as_str())
                 })
-                .and_then(parse_port_hopping_str);
+                .and_then(|s| parse_port_hopping_str(s, hop_interval));
             let tls = sb_parse_tls(item.get("tls"), true);
             ProtocolConfig::Hysteria2(Hysteria2Config {
                 password,
@@ -1199,6 +1478,11 @@ fn parse_singbox_item(item: &serde_json::Value) -> Result<StandaloneNode> {
                 .get("zero_rtt_handshake")
                 .and_then(|v| v.as_bool())
                 .unwrap_or(false);
+            let disable_sni = item
+                .get("tls")
+                .and_then(|t| t.get("disable_sni"))
+                .and_then(|v| v.as_bool())
+                .unwrap_or(false);
             let tls = sb_parse_tls(item.get("tls"), true);
             ProtocolConfig::TuicV5(TuicV5Config {
                 uuid,
@@ -1206,6 +1490,7 @@ fn parse_singbox_item(item: &serde_json::Value) -> Result<StandaloneNode> {
                 congestion_control,
                 udp_relay_mode,
                 zero_rtt,
+                disable_sni,
                 tls,
             })
         }
@@ -1258,10 +1543,14 @@ fn parse_singbox_item(item: &serde_json::Value) -> Result<StandaloneNode> {
         "socks" => {
             let username = sb_str(item, "username");
             let password = sb_str(item, "password");
+            let tls = item.get("tls").and_then(|t| {
+                let parsed = sb_parse_tls(Some(t), false);
+                if parsed.enabled { Some(parsed) } else { None }
+            });
             ProtocolConfig::Socks5(Socks5Config {
                 username,
                 password,
-                tls: None,
+                tls,
             })
         }
         "http" => {
@@ -1277,7 +1566,8 @@ fn parse_singbox_item(item: &serde_json::Value) -> Result<StandaloneNode> {
         "ssh" => {
             let user = sb_str(item, "user").unwrap_or_else(|| "root".to_string());
             let password = sb_str(item, "password");
-            let private_key = sb_str(item, "private_key");
+            let private_key = sb_str_or_joined(item.get("private_key"));
+            let private_key_passphrase = sb_str(item, "private_key_passphrase");
             let host_key = match item.get("host_key") {
                 Some(serde_json::Value::Array(arr)) => {
                     arr.first().and_then(|v| v.as_str()).map(ToOwned::to_owned)
@@ -1289,6 +1579,7 @@ fn parse_singbox_item(item: &serde_json::Value) -> Result<StandaloneNode> {
                 user,
                 password,
                 private_key,
+                private_key_passphrase,
                 host_key,
             })
         }
@@ -1337,6 +1628,31 @@ fn parse_singbox_item(item: &serde_json::Value) -> Result<StandaloneNode> {
         });
         if enabled {
             node.dial_opts.udp_over_tcp = true;
+        }
+    }
+    if let Some(tls_obj) = item.get("tls") {
+        if let Some(ech) = tls_obj.get("ech") {
+            if ech.get("enabled").and_then(|v| v.as_bool()).unwrap_or(false) {
+                node.dial_opts.ech_enabled = true;
+            }
+            if let Some(cfg) = sb_str_or_joined(ech.get("config")) {
+                node.dial_opts.ech_config = Some(cfg);
+                node.dial_opts.ech_enabled = true;
+            }
+        }
+        if let Some(cert) = sb_str_or_joined(
+            tls_obj
+                .get("client_certificate")
+                .or_else(|| tls_obj.get("certificate")),
+        ) {
+            node.dial_opts.mtls_cert_pem = Some(cert);
+        }
+        if let Some(key) = sb_str_or_joined(
+            tls_obj
+                .get("client_key")
+                .or_else(|| tls_obj.get("key")),
+        ) {
+            node.dial_opts.mtls_key_pem = Some(key);
         }
     }
 
@@ -1463,14 +1779,12 @@ fn sb_u16(v: &serde_json::Value, key: &str) -> Option<u16> {
 fn sb_u32(v: &serde_json::Value, key: &str) -> Option<u32> {
     match v.get(key)? {
         serde_json::Value::Number(n) => n.as_u64().and_then(|x| u32::try_from(x).ok()),
-        serde_json::Value::String(s) => {
-            s.trim().trim_end_matches('s').parse::<u32>().ok()
-        }
+        serde_json::Value::String(s) => s.trim().trim_end_matches('s').parse::<u32>().ok(),
         _ => None,
     }
 }
 
-fn parse_port_hopping_str(raw: &str) -> Option<PortHopping> {
+fn parse_port_hopping_str(raw: &str, hop_interval_secs: u32) -> Option<PortHopping> {
     let (a, b) = raw.split_once('-').or_else(|| raw.split_once(':'))?;
     let start_port: u16 = a.trim().parse().ok()?;
     let end_port: u16 = b.trim().parse().ok()?;
@@ -1478,7 +1792,7 @@ fn parse_port_hopping_str(raw: &str) -> Option<PortHopping> {
         Some(PortHopping {
             start_port,
             end_port,
-            hop_interval_secs: 30,
+            hop_interval_secs,
         })
     } else {
         None
@@ -1506,7 +1820,7 @@ fn parse_clash_yaml_full(text: &str) -> Result<ParsedSubscriptionBundle> {
         }));
     }
 
-    let mut node_by_name: HashMap<String, NodeId> = HashMap::new();
+    let mut node_by_name: HashMap<String, NodeId> = HashMap::with_capacity(nodes.len());
     for node in &nodes {
         node_by_name.entry(node.name.clone()).or_insert(node.id);
     }
@@ -1547,8 +1861,9 @@ fn parse_clash_yaml_full(text: &str) -> Result<ParsedSubscriptionBundle> {
                 .unwrap_or(false);
             group.filter_regex = yaml_str(g_item, "filter");
             group.exclude_regex = yaml_str(g_item, "exclude-filter");
-            group.smart_lightgbm = yaml_bool(g_item, "uselightgbm")
-                .unwrap_or(kind == ProxyGroupKind::Smart);
+            group.load_balance_strategy = yaml_str(g_item, "strategy");
+            group.smart_lightgbm =
+                yaml_bool(g_item, "uselightgbm").unwrap_or(kind == ProxyGroupKind::Smart);
             group.smart_collect_data = yaml_bool(g_item, "collectdata").unwrap_or(false);
             group.smart_policy_priority = yaml_str(g_item, "policy-priority");
 
@@ -1561,6 +1876,8 @@ fn parse_clash_yaml_full(text: &str) -> Result<ParsedSubscriptionBundle> {
 
     for (idx, names) in raw_group_member_names.into_iter().enumerate() {
         let g = &mut proxy_groups[idx];
+        let mut seen_sub_groups = HashSet::with_capacity(names.len());
+        let mut seen_members = HashSet::with_capacity(names.len());
         for nm in names {
             let trimmed = nm.trim();
             if trimmed.eq_ignore_ascii_case("DIRECT") {
@@ -1573,11 +1890,11 @@ fn parse_clash_yaml_full(text: &str) -> Result<ParsedSubscriptionBundle> {
             {
                 g.include_reject = true;
             } else if let Some(&child_gid) = group_id_by_name.get(trimmed) {
-                if child_gid != g.id && !g.sub_groups.contains(&child_gid) {
+                if child_gid != g.id && seen_sub_groups.insert(child_gid) {
                     g.sub_groups.push(child_gid);
                 }
             } else if let Some(&nid) = node_by_name.get(trimmed)
-                && !g.members.contains(&nid)
+                && seen_members.insert(nid)
             {
                 g.members.push(nid);
             }
@@ -1589,43 +1906,58 @@ fn parse_clash_yaml_full(text: &str) -> Result<ParsedSubscriptionBundle> {
         break_proxy_group_cycles(&mut proxy_groups);
     }
 
-    // Parse `rule-providers`
+    // Parse `rule-providers` (`http`, `inline`, and `file`)
     let mut rule_providers: Vec<RuleProvider> = Vec::new();
     if let Some(rp_map) = doc.get("rule-providers").and_then(|v| v.as_mapping()) {
         for (k, v) in rp_map {
             let Some(name) = k.as_str().map(str::trim).filter(|s| !s.is_empty()) else {
                 continue;
             };
-            let Some(url) = yaml_str(v, "url") else {
-                continue;
-            };
-            let url_valid = Url::parse(&url)
-                .ok()
-                .map(|u| matches!(u.scheme(), "http" | "https") && u.host_str().is_some())
-                .unwrap_or(false);
-            if !url_valid {
-                continue;
-            }
+            let ptype = yaml_str(v, "type")
+                .map(|s| s.to_ascii_lowercase())
+                .unwrap_or_else(|| "http".to_string());
             let behavior = yaml_str(v, "behavior").unwrap_or_else(|| "domain".to_string());
-            let format = yaml_str(v, "format").unwrap_or_else(|| {
-                let lower = url.to_ascii_lowercase();
-                if lower.ends_with(".mrs") {
-                    "mrs".to_string()
-                } else if lower.ends_with(".srs") {
-                    "srs".to_string()
-                } else if lower.ends_with(".txt") || lower.ends_with(".list") {
-                    "txt".to_string()
-                } else {
-                    "yaml".to_string()
+            let raw_format = yaml_str(v, "format").unwrap_or_default();
+
+            match ptype.as_str() {
+                "inline" => {
+                    let payload = yaml_seq_strings(v.get("payload"));
+                    if !payload.is_empty() {
+                        rule_providers.push(RuleProvider::new_inline(name, behavior, payload));
+                    }
                 }
-            });
-            rule_providers.push(RuleProvider::new(name, url, behavior, format));
+                "file" => {
+                    if let Some(file_path) = yaml_str(v, "path") {
+                        rule_providers.push(RuleProvider::new_file(
+                            name,
+                            file_path,
+                            behavior,
+                            raw_format,
+                        ));
+                    }
+                }
+                _ => {
+                    let Some(url) = yaml_str(v, "url") else {
+                        continue;
+                    };
+                    let url_valid = Url::parse(&url)
+                        .ok()
+                        .map(|u| matches!(u.scheme(), "http" | "https") && u.host_str().is_some())
+                        .unwrap_or(false);
+                    if !url_valid {
+                        continue;
+                    }
+                    // Pass `raw_format` (empty when omitted) directly so `RuleProvider::new` ->
+                    // `normalize_ruleset_format` strips `?query` / `#fragment` before inspecting extensions.
+                    rule_providers.push(RuleProvider::new(name, url, behavior, raw_format));
+                }
+            }
         }
     }
 
     let resolve_target_name = |raw_target: &str| -> OutboundTarget {
         let t = raw_target.trim();
-        if t.eq_ignore_ascii_case("DIRECT") || t.eq_ignore_ascii_case("PASS") {
+        if t.eq_ignore_ascii_case("DIRECT") {
             OutboundTarget::Direct
         } else if t.eq_ignore_ascii_case("REJECT") || t.eq_ignore_ascii_case("REJECT-DROP") {
             OutboundTarget::Block
@@ -1719,21 +2051,48 @@ enum ParsedClashRule {
     Traffic(TrafficRule),
 }
 
-fn strip_trailing_no_resolve(raw: &str) -> (&str, bool) {
+fn strip_trailing_rule_flags(raw: &str) -> (&str, bool, bool) {
     let mut cur = raw.trim();
     let mut no_resolve = false;
+    let mut source_match = false;
     while let Some((head, tail)) = cur.rsplit_once(',') {
         let t = tail.trim();
         if t.eq_ignore_ascii_case("no-resolve") {
             no_resolve = true;
             cur = head.trim();
         } else if t.eq_ignore_ascii_case("src") {
+            source_match = true;
             cur = head.trim();
         } else {
             break;
         }
     }
-    (cur, no_resolve)
+    (cur, no_resolve, source_match)
+}
+
+fn is_valid_compound_rule_expr(expr: &str) -> bool {
+    let trimmed = expr.trim();
+    if !trimmed.starts_with('(') || !trimmed.ends_with(')') {
+        return false;
+    }
+    let mut depth = 0i32;
+    let mut has_inner_token = false;
+    for ch in trimmed.chars() {
+        match ch {
+            '(' => depth += 1,
+            ')' => {
+                depth -= 1;
+                if depth < 0 {
+                    return false;
+                }
+            }
+            c if !c.is_whitespace() && c != ',' => {
+                has_inner_token = true;
+            }
+            _ => {}
+        }
+    }
+    depth == 0 && has_inner_token
 }
 
 fn parse_clash_rule_line<F>(line: &str, resolve_target: &F) -> Option<ParsedClashRule>
@@ -1746,27 +2105,46 @@ where
 
     if rule_type == "MATCH" || rule_type == "FINAL" {
         let tgt_name = rest.split(',').next()?.trim();
+        if tgt_name.eq_ignore_ascii_case("PASS") {
+            return None;
+        }
         return Some(ParsedClashRule::Match(resolve_target(tgt_name)));
     }
 
     // Compound rules (`AND,((NETWORK,udp),(DST-PORT,443)),REJECT[,no-resolve]`) and `DOMAIN-REGEX`
     // (`DOMAIN-REGEX,^foo{1,3}\.bar$,PROXY[,no-resolve]`) may contain commas inside the payload!
     if matches!(rule_type.as_str(), "AND" | "OR" | "NOT" | "DOMAIN-REGEX") {
-        let (body, no_resolve) = strip_trailing_no_resolve(rest);
+        let (body, no_resolve, source_match) = strip_trailing_rule_flags(rest);
         let (expr, tgt_name) = body.rsplit_once(',')?;
         let expr = expr.trim();
         let tgt_name = tgt_name.trim();
-        if expr.is_empty() || tgt_name.is_empty() {
+        if expr.is_empty() || tgt_name.is_empty() || tgt_name.eq_ignore_ascii_case("PASS") {
             return None;
         }
         let kind = match rule_type.as_str() {
-            "AND" => TrafficRuleKind::LogicalAnd,
-            "OR" => TrafficRuleKind::LogicalOr,
-            "NOT" => TrafficRuleKind::LogicalNot,
+            "AND" => {
+                if !is_valid_compound_rule_expr(expr) {
+                    return None;
+                }
+                TrafficRuleKind::LogicalAnd
+            }
+            "OR" => {
+                if !is_valid_compound_rule_expr(expr) {
+                    return None;
+                }
+                TrafficRuleKind::LogicalOr
+            }
+            "NOT" => {
+                if !is_valid_compound_rule_expr(expr) {
+                    return None;
+                }
+                TrafficRuleKind::LogicalNot
+            }
             _ => TrafficRuleKind::DomainRegex,
         };
         let mut tr = TrafficRule::new(kind, expr, resolve_target(tgt_name));
         tr.no_resolve = no_resolve;
+        tr.source_match = source_match;
         return Some(ParsedClashRule::Traffic(tr));
     }
 
@@ -1776,29 +2154,44 @@ where
     }
     let payload = parts[0];
     let target_name = parts[1];
-    let no_resolve = parts
-        .get(2..)
-        .map(|tail| tail.iter().any(|s| s.eq_ignore_ascii_case("no-resolve")))
-        .unwrap_or(false);
+    if payload.is_empty() || target_name.is_empty() || target_name.eq_ignore_ascii_case("PASS") {
+        return None;
+    }
+    let mut no_resolve = false;
+    let mut source_match = false;
+    if let Some(tail) = parts.get(2..) {
+        for flag in tail {
+            if flag.eq_ignore_ascii_case("no-resolve") {
+                no_resolve = true;
+            } else if flag.eq_ignore_ascii_case("src") {
+                source_match = true;
+            }
+        }
+    }
 
     let kind = match rule_type.as_str() {
         "DOMAIN" => TrafficRuleKind::Domain,
         "DOMAIN-SUFFIX" => TrafficRuleKind::DomainSuffix,
         "DOMAIN-KEYWORD" => TrafficRuleKind::DomainKeyword,
+        "DOMAIN-WILDCARD" => TrafficRuleKind::DomainWildcard,
         "IP-CIDR" | "IP-CIDR6" => TrafficRuleKind::IpCidr,
         "SRC-IP-CIDR" => TrafficRuleKind::SrcIpCidr,
+        "IP-SUFFIX" => TrafficRuleKind::IpSuffix,
         "GEOSITE" => TrafficRuleKind::GeoSite,
         "GEOIP" => TrafficRuleKind::GeoIp,
         "IP-ASN" => TrafficRuleKind::IpAsn,
         "DST-PORT" => TrafficRuleKind::DstPort,
         "SRC-PORT" => TrafficRuleKind::SrcPort,
         "NETWORK" => TrafficRuleKind::Network,
+        "PROCESS-NAME" => TrafficRuleKind::ProcessName,
+        "PROCESS-PATH" => TrafficRuleKind::ProcessPath,
         "RULE-SET" => TrafficRuleKind::RuleSet,
         _ => return None,
     };
 
     let mut tr = TrafficRule::new(kind, payload, resolve_target(target_name));
     tr.no_resolve = no_resolve;
+    tr.source_match = source_match;
     Some(ParsedClashRule::Traffic(tr))
 }
 
@@ -1814,13 +2207,15 @@ pub fn apply_substore_pipeline(
     apply_substore_pipeline_with_remap(nodes, pipeline).0
 }
 
-fn node_dedup_key(node: &StandaloneNode) -> (String, u16, crate::ProtocolKind, String) {
+fn node_dedup_key(node: &StandaloneNode) -> (String, u16, crate::ProtocolKind, String, String) {
     let proto_sig = serde_json::to_string(&node.protocol).unwrap_or_default();
+    let dial_sig = serde_json::to_string(&node.dial_opts).unwrap_or_default();
     (
         node.server.trim().to_ascii_lowercase(),
         node.port,
         node.protocol_kind(),
         proto_sig,
+        dial_sig,
     )
 }
 
@@ -1828,7 +2223,8 @@ fn apply_substore_pipeline_with_remap(
     nodes: Vec<StandaloneNode>,
     pipeline: &SubStorePipeline,
 ) -> (Vec<StandaloneNode>, HashMap<NodeId, NodeId>) {
-    let inc_re = if pipeline.include_regex.trim().is_empty() {
+    let has_inc_pat = !pipeline.include_regex.trim().is_empty();
+    let inc_re = if !has_inc_pat {
         None
     } else {
         RegexBuilder::new(pipeline.include_regex.trim())
@@ -1838,6 +2234,11 @@ fn apply_substore_pipeline_with_remap(
             .build()
             .ok()
     };
+
+    // Fail closed if `include_regex` was specified but failed to compile (e.g. invalid syntax / PCRE lookaround).
+    if has_inc_pat && inc_re.is_none() {
+        return (Vec::new(), HashMap::new());
+    }
 
     let exc_re = if pipeline.exclude_regex.trim().is_empty() {
         None
@@ -1860,10 +2261,13 @@ fn apply_substore_pipeline_with_remap(
             .ok()
     };
 
-    let mut seen_endpoints: HashMap<(String, u16, crate::ProtocolKind, String), NodeId> =
-        HashMap::new();
+    let mut seen_endpoints: HashMap<
+        (String, u16, crate::ProtocolKind, String, String),
+        NodeId,
+    > = HashMap::new();
     let mut dedup_remap: HashMap<NodeId, NodeId> = HashMap::new();
     let mut name_counts: HashMap<String, usize> = HashMap::new();
+    let mut used_names: HashSet<String> = HashSet::with_capacity(nodes.len());
     let mut out = Vec::with_capacity(nodes.len());
 
     for mut node in nodes {
@@ -1893,10 +2297,12 @@ fn apply_substore_pipeline_with_remap(
                 .trim()
                 .to_string();
         }
-        if pipeline.auto_region_flag && !starts_with_regional_flag(&new_name)
-            && let Some(flag) = detect_region_flag(&new_name) {
-                new_name = format!("{flag} {new_name}");
-            }
+        if pipeline.auto_region_flag
+            && !starts_with_regional_flag(&new_name)
+            && let Some(flag) = detect_region_flag(&new_name)
+        {
+            new_name = format!("{flag} {new_name}");
+        }
         if !pipeline.name_prefix.is_empty() {
             new_name = format!("{}{new_name}", pipeline.name_prefix);
         }
@@ -1908,11 +2314,19 @@ fn apply_substore_pipeline_with_remap(
         }
 
         if pipeline.deduplicate {
-            let count = name_counts.entry(new_name.clone()).or_insert(0);
-            *count += 1;
-            if *count > 1 {
-                new_name = format!("{new_name} #{count}");
+            if used_names.contains(&new_name) {
+                let base_name = new_name;
+                let count = name_counts.entry(base_name.clone()).or_insert(1);
+                loop {
+                    *count += 1;
+                    let candidate = format!("{base_name} #{count}");
+                    if !used_names.contains(&candidate) {
+                        new_name = candidate;
+                        break;
+                    }
+                }
             }
+            used_names.insert(new_name.clone());
         }
 
         node.name = new_name;
@@ -1939,17 +2353,66 @@ fn detect_region_flag(name: &str) -> Option<&'static str> {
     const TABLE: &[(&[&str], &str)] = &[
         (&["香港", "HONG KONG", "HONGKONG", "HKG", "HK"], "🇭🇰"),
         (&["台湾", "台北", "新北", "彰化", "TAIWAN", "TPE", "TW"], "🇹🇼"),
-        (&["日本", "东京", "大阪", "埼玉", "JAPAN", "TOKYO", "OSAKA", "NRT", "KIX", "JP"], "🇯🇵"),
+        (
+            &[
+                "日本", "东京", "大阪", "埼玉", "JAPAN", "TOKYO", "OSAKA", "NRT", "KIX", "JP",
+            ],
+            "🇯🇵",
+        ),
         (&["新加坡", "狮城", "SINGAPORE", "SIN", "SGP", "SG"], "🇸🇬"),
-        (&["美国", "洛杉矶", "圣何塞", "西雅图", "硅谷", "达拉斯", "芝加哥", "纽约", "UNITED STATES", "USA", "LAX", "SJC", "SEA", "US"], "🇺🇸"),
+        (
+            &[
+                "美国",
+                "洛杉矶",
+                "圣何塞",
+                "西雅图",
+                "硅谷",
+                "达拉斯",
+                "芝加哥",
+                "纽约",
+                "UNITED STATES",
+                "USA",
+                "LAX",
+                "SJC",
+                "SEA",
+                "US",
+            ],
+            "🇺🇸",
+        ),
         (&["韩国", "首尔", "春川", "KOREA", "SEOUL", "ICN", "KR"], "🇰🇷"),
-        (&["英国", "伦敦", "UNITED KINGDOM", "LONDON", "LHR", "UK", "GB"], "🇬🇧"),
-        (&["德国", "法兰克福", "GERMANY", "FRANKFURT", "FRA", "DE"], "🇩🇪"),
+        (
+            &[
+                "英国",
+                "伦敦",
+                "UNITED KINGDOM",
+                "LONDON",
+                "LHR",
+                "UK",
+                "GB",
+            ],
+            "🇬🇧",
+        ),
+        (
+            &["德国", "法兰克福", "GERMANY", "FRANKFURT", "FRA", "DE"],
+            "🇩🇪",
+        ),
         (&["法国", "巴黎", "FRANCE", "PARIS", "CDG", "FR"], "🇫🇷"),
-        (&["荷兰", "阿姆斯特丹", "NETHERLANDS", "AMSTERDAM", "AMS", "NL"], "🇳🇱"),
-        (&["加拿大", "多伦多", "温哥华", "CANADA", "YYZ", "YVR", "CA"], "🇨🇦"),
-        (&["澳大利亚", "澳洲", "悉尼", "墨尔本", "AUSTRALIA", "SYD", "AU"], "🇦🇺"),
-        (&["俄罗斯", "莫斯科", "伯力", "新西伯利亚", "RUSSIA", "MOSCOW", "RU"], "🇷🇺"),
+        (
+            &["荷兰", "阿姆斯特丹", "NETHERLANDS", "AMSTERDAM", "AMS", "NL"],
+            "🇳🇱",
+        ),
+        (
+            &["加拿大", "多伦多", "温哥华", "CANADA", "YYZ", "YVR", "CA"],
+            "🇨🇦",
+        ),
+        (
+            &["澳大利亚", "澳洲", "悉尼", "墨尔本", "AUSTRALIA", "SYD", "AU"],
+            "🇦🇺",
+        ),
+        (
+            &["俄罗斯", "莫斯科", "伯力", "新西伯利亚", "RUSSIA", "MOSCOW", "RU"],
+            "🇷🇺",
+        ),
         (&["印度", "孟买", "INDIA", "MUMBAI", "IN"], "🇮🇳"),
         (&["土耳其", "伊斯坦布尔", "TURKEY", "ISTANBUL", "TR"], "🇹🇷"),
         (&["马来西亚", "吉隆坡", "MALAYSIA", "MY"], "🇲🇾"),
@@ -1965,11 +2428,16 @@ fn detect_region_flag(name: &str) -> Option<&'static str> {
         (&["澳门", "MACAU", "MACAO", "MO"], "🇲🇴"),
     ];
 
+    let ascii_tokens: Vec<&str> = upper
+        .split(|c: char| !c.is_ascii_alphabetic())
+        .filter(|s| !s.is_empty())
+        .collect();
+
     for (keywords, flag) in TABLE {
         for kw in *keywords {
             if kw.len() <= 2 && kw.is_ascii() {
                 // Match short ASCII ISO codes only on word boundaries so "US" doesn't match "PLUS"
-                if contains_ascii_code_token(&upper, kw) {
+                if ascii_tokens.contains(kw) {
                     return Some(flag);
                 }
             } else if name.contains(kw) || upper.contains(kw) {
@@ -1978,10 +2446,4 @@ fn detect_region_flag(name: &str) -> Option<&'static str> {
         }
     }
     None
-}
-
-fn contains_ascii_code_token(upper: &str, code: &str) -> bool {
-    upper
-        .split(|c: char| !c.is_ascii_alphabetic())
-        .any(|tok| tok == code)
 }

@@ -2,15 +2,17 @@ use std::collections::{HashMap, HashSet};
 use std::net::IpAddr;
 
 use coreflow_ir::{
-    AppMatcher, CoreKind, EngineMode, GroupId, NodeId, OutboundTarget, ProtocolConfig,
-    ProxyGroupKind, RoutingMode, StandaloneNode, TrafficRuleKind, TransportSettings,
-    UnifiedIrBundle, normalize_ruleset_behavior, normalize_ruleset_format, sanitize_ruleset_stem,
+    AppMatcher, CoreKind, EngineMode, GroupId, NodeDialOptions, NodeId, OutboundTarget,
+    ProtocolConfig, ProxyGroupKind, RoutingMode, StandaloneNode, TlsSettings, TrafficRuleKind,
+    TransportSettings, UnifiedIrBundle, normalize_ruleset_behavior, normalize_ruleset_format,
+    sanitize_ruleset_stem,
 };
 use serde_yaml::{Mapping, Value};
 
+use crate::compat::{collect_blocking_referenced_nodes, is_node_compatible_with_core};
 use crate::compiler::{
-    CompileOptions, CompiledArtifact, CoreCompiler, build_dynamic_inbound_map, chain_hop_tag,
-    group_tag, node_tag, resolve_outbound_tag,
+    CompileOptions, CompiledArtifact, CoreCompiler, OutboundIndex,
+    build_dynamic_inbound_map_for_core, chain_hop_tag, group_tag, node_tag,
 };
 use crate::override_engine::{apply_js_override_to_yaml, apply_yaml_deep_merge};
 use crate::sub_sync::apply_github_mirror_url;
@@ -24,15 +26,54 @@ impl CoreCompiler for MihomoCompiler {
     }
 
     fn compile(&self, bundle: &UnifiedIrBundle, opts: &CompileOptions) -> Result<CompiledArtifact> {
+        if opts.control_api_secret.trim().is_empty() {
+            return Err(AdapterError::Compile(
+                "Mihomo 控制 API 密钥不能为空".to_string(),
+            ));
+        }
+
         let rt = &bundle.runtime;
+        let outbound_index = OutboundIndex::from_bundle(bundle);
         let nodes_by_id: HashMap<NodeId, &StandaloneNode> =
             bundle.nodes.iter().map(|n| (n.id, n)).collect();
+        let name_index: HashMap<NodeId, &str> =
+            bundle.nodes.iter().map(|n| (n.id, n.name.as_str())).collect();
         let group_ids: HashSet<GroupId> = bundle.proxy_groups.iter().map(|g| g.id).collect();
+
+        let compatible_node_ids: HashSet<NodeId> = bundle
+            .nodes
+            .iter()
+            .filter(|n| is_node_compatible_with_core(n, CoreKind::Mihomo))
+            .map(|n| n.id)
+            .collect();
+        let resolved_group_nodes: HashMap<GroupId, Vec<NodeId>> = bundle
+            .proxy_groups
+            .iter()
+            .map(|g| {
+                (
+                    g.id,
+                    g.resolve_matching_nodes_with_index(&bundle.nodes, &name_index),
+                )
+            })
+            .collect();
+        let blocking_nodes = collect_blocking_referenced_nodes(
+            bundle,
+            CoreKind::Mihomo,
+            &resolved_group_nodes,
+            &compatible_node_ids,
+        );
 
         let use_dynamic = opts.use_dynamic_inbound_mapping
             || matches!(rt.engine_mode, EngineMode::NeAppProxy | EngineMode::WinDivert);
         let dynamic_inbounds = if use_dynamic {
-            build_dynamic_inbound_map(bundle, opts.dynamic_port_base, "DIRECT", "REJECT")?
+            build_dynamic_inbound_map_for_core(
+                bundle,
+                CoreKind::Mihomo,
+                &outbound_index,
+                opts.dynamic_port_base,
+                "DIRECT",
+                "REJECT",
+            )?
         } else {
             Vec::new()
         };
@@ -45,6 +86,11 @@ impl CoreCompiler for MihomoCompiler {
         let mut root = Mapping::new();
         insert_kv(&mut root, "mixed-port", Value::Number(rt.mixed_port.into()));
         insert_kv(&mut root, "allow-lan", Value::Bool(false));
+        insert_kv(
+            &mut root,
+            "bind-address",
+            Value::String("127.0.0.1".to_string()),
+        );
         insert_kv(&mut root, "mode", Value::String(mode_str.to_string()));
         insert_kv(&mut root, "log-level", Value::String("info".to_string()));
         insert_kv(&mut root, "unified-delay", Value::Bool(true));
@@ -69,10 +115,11 @@ impl CoreCompiler for MihomoCompiler {
         );
 
         let tun_active = rt.engine_mode == EngineMode::UtunSplit && rt.tun_enabled && !use_dynamic;
-        if use_dynamic
-            && let Some(iface) = &opts.outbound_interface
+        let external_utun = rt.engine_mode == EngineMode::UtunSplit && !tun_active;
+        if (use_dynamic || external_utun)
+            && let Some(iface) = opts.outbound_interface.as_deref().filter(|s| !s.is_empty())
         {
-            insert_kv(&mut root, "interface-name", Value::String(iface.clone()));
+            insert_kv(&mut root, "interface-name", Value::String(iface.to_string()));
         }
 
         // Dynamic loopback SOCKS5 listeners (Mihomo listeners section)
@@ -175,7 +222,8 @@ impl CoreCompiler for MihomoCompiler {
             insert_kv(&mut root, "sniffer", Value::Mapping(sniffer));
         }
 
-        // DNS + `nameserver-policy`
+        // DNS + `nameserver-policy` (remote DoH/DoT as primary `nameserver`, domestic as `direct-nameserver`
+        // & `proxy-server-nameserver`, without legacy `fallback` dual-query CN leak).
         let fakeip_active =
             tun_active && rt.dns.enable_fake_ip && rt.routing_mode != RoutingMode::Direct;
         let mut dns = Mapping::new();
@@ -227,35 +275,57 @@ impl CoreCompiler for MihomoCompiler {
         );
         insert_kv(
             &mut dns,
-            "nameserver",
+            "direct-nameserver",
             Value::Sequence(vec![Value::String(rt.dns.domestic_dns.clone())]),
         );
+        let primary_ns = if rt.routing_mode == RoutingMode::Direct {
+            rt.dns.domestic_dns.clone()
+        } else {
+            rt.dns.remote_dns.clone()
+        };
         insert_kv(
             &mut dns,
-            "fallback",
-            Value::Sequence(vec![Value::String(rt.dns.remote_dns.clone())]),
+            "nameserver",
+            Value::Sequence(vec![Value::String(primary_ns)]),
         );
-        if !rt.dns.nameserver_policy.is_empty() {
-            let mut ns_policy = Mapping::new();
-            for (expr, srv) in &rt.dns.nameserver_policy {
-                if !expr.trim().is_empty() && !srv.trim().is_empty() {
-                    insert_kv(
-                        &mut ns_policy,
-                        expr.trim(),
-                        Value::String(srv.trim().to_string()),
-                    );
-                }
+
+        let mut ns_policy = Mapping::new();
+        if rt.routing_mode != RoutingMode::Direct && rt.geo_routing.bypass_cn {
+            insert_kv(
+                &mut ns_policy,
+                "geosite:cn,private",
+                Value::String(rt.dns.domestic_dns.clone()),
+            );
+        }
+        for (expr, srv) in &rt.dns.nameserver_policy {
+            if !expr.trim().is_empty() && !srv.trim().is_empty() {
+                insert_kv(
+                    &mut ns_policy,
+                    expr.trim(),
+                    Value::String(srv.trim().to_string()),
+                );
             }
-            if !ns_policy.is_empty() {
-                insert_kv(&mut dns, "nameserver-policy", Value::Mapping(ns_policy));
-            }
+        }
+        if !ns_policy.is_empty() {
+            insert_kv(&mut dns, "nameserver-policy", Value::Mapping(ns_policy));
         }
         insert_kv(&mut root, "dns", Value::Mapping(dns));
 
         // Proxies (standalone + subscription nodes + dialer-proxy chained hops)
         let mut proxies: Vec<Value> = Vec::new();
+        let mut compiled_node_ids: HashSet<NodeId> = HashSet::new();
         for node in &bundle.nodes {
-            proxies.push(compile_mihomo_proxy(node, node_tag(node.id), None));
+            match compile_mihomo_proxy(node, node_tag(node.id), None) {
+                Ok(p) => {
+                    compiled_node_ids.insert(node.id);
+                    proxies.push(p);
+                }
+                Err(err) => {
+                    if blocking_nodes.contains(&node.id) {
+                        return Err(err);
+                    }
+                }
+            }
         }
         for chain in &bundle.chains {
             for (idx, hop_id) in chain.hops.iter().enumerate() {
@@ -268,24 +338,36 @@ impl CoreCompiler for MihomoCompiler {
                 } else {
                     None
                 };
-                proxies.push(compile_mihomo_proxy(node, name, dialer_proxy));
+                proxies.push(compile_mihomo_proxy(node, name, dialer_proxy)?);
             }
         }
         insert_kv(&mut root, "proxies", Value::Sequence(proxies));
 
         // Proxy groups (`select`, `url-test`, `fallback`, `load-balance`, `smart`, + nested `sub_groups`)
-        let final_target = match rt.routing_mode {
+        let raw_final_target = match rt.routing_mode {
             RoutingMode::Direct => "DIRECT".to_string(),
-            RoutingMode::Global => {
-                resolve_outbound_tag(&rt.default_outbound, bundle, "DIRECT", "REJECT")
-            }
+            RoutingMode::Global => outbound_index.resolve_tag(
+                &rt.default_outbound,
+                &rt.default_outbound,
+                "DIRECT",
+                "REJECT",
+            ),
             RoutingMode::Rule => {
                 if rt.app_whitelist_only {
                     "DIRECT".to_string()
                 } else {
-                    resolve_outbound_tag(&rt.default_outbound, bundle, "DIRECT", "REJECT")
+                    outbound_index.resolve_tag(
+                        &rt.default_outbound,
+                        &rt.default_outbound,
+                        "DIRECT",
+                        "REJECT",
+                    )
                 }
             }
+        };
+        let final_target = match rt.default_outbound {
+            OutboundTarget::Node(nid) if !compiled_node_ids.contains(&nid) => "DIRECT".to_string(),
+            _ => raw_final_target,
         };
 
         let mut groups_seq: Vec<Value> = Vec::with_capacity(bundle.proxy_groups.len() + 1);
@@ -307,8 +389,12 @@ impl CoreCompiler for MihomoCompiler {
                     members.push(Value::String(group_tag(*child_gid)));
                 }
             }
-            for mid in group.resolve_matching_nodes(&bundle.nodes) {
-                members.push(Value::String(node_tag(mid)));
+            if let Some(resolved_ids) = resolved_group_nodes.get(&group.id) {
+                for mid in resolved_ids {
+                    if compiled_node_ids.contains(mid) {
+                        members.push(Value::String(node_tag(*mid)));
+                    }
+                }
             }
             if group.include_direct {
                 members.push(Value::String("DIRECT".to_string()));
@@ -322,7 +408,8 @@ impl CoreCompiler for MihomoCompiler {
             if group.kind == ProxyGroupKind::Select
                 && let Some(pref) = &group.selected
             {
-                let pref_tag = resolve_outbound_tag(pref, bundle, "DIRECT", "REJECT");
+                let pref_tag =
+                    outbound_index.resolve_tag(pref, &rt.default_outbound, "DIRECT", "REJECT");
                 if let Some(pos) = members
                     .iter()
                     .position(|v| v.as_str() == Some(pref_tag.as_str()))
@@ -360,11 +447,13 @@ impl CoreCompiler for MihomoCompiler {
                     );
                 }
                 if group.kind == ProxyGroupKind::LoadBalance {
-                    insert_kv(
-                        &mut gm,
-                        "strategy",
-                        Value::String("consistent-hashing".to_string()),
-                    );
+                    let strategy = group
+                        .load_balance_strategy
+                        .as_deref()
+                        .map(str::trim)
+                        .filter(|s| !s.is_empty())
+                        .unwrap_or("consistent-hashing");
+                    insert_kv(&mut gm, "strategy", Value::String(strategy.to_string()));
                 }
                 if group.kind == ProxyGroupKind::Smart {
                     insert_kv(&mut gm, "uselightgbm", Value::Bool(group.smart_lightgbm));
@@ -387,25 +476,49 @@ impl CoreCompiler for MihomoCompiler {
             groups_seq.push(Value::Mapping(gm));
         }
 
-        // In Mihomo `mode: global`, traffic flows through the built-in `GLOBAL` selector group.
-        // Define `GLOBAL` explicitly with `final_target` first so `rt.default_outbound` is honored!
-        if rt.routing_mode == RoutingMode::Global {
-            let mut global_members: Vec<String> = vec![final_target.clone()];
+        // Always emit explicit `GLOBAL` selector group (with O(1) HashSet deduplication and chains included)
+        // so both initial `mode: global` and zero-restart Clash API `PATCH /configs {"mode":"global"}`
+        // hot-switches honor `rt.default_outbound`!
+        {
+            let global_default = outbound_index.resolve_tag(
+                &rt.default_outbound,
+                &rt.default_outbound,
+                "DIRECT",
+                "REJECT",
+            );
+            let first_member = match rt.default_outbound {
+                OutboundTarget::Node(nid) if !compiled_node_ids.contains(&nid) => {
+                    "DIRECT".to_string()
+                }
+                _ => global_default,
+            };
+            let mut global_members: Vec<String> = Vec::new();
+            let mut seen_global: HashSet<String> = HashSet::new();
+            let mut push_global = |tag: String| {
+                if !tag.is_empty() && seen_global.insert(tag.clone()) {
+                    global_members.push(tag);
+                }
+            };
+            if rt.routing_mode == RoutingMode::Global {
+                push_global(final_target.clone());
+            } else {
+                push_global(first_member);
+            }
             for g in &bundle.proxy_groups {
-                let gt = group_tag(g.id);
-                if !global_members.contains(&gt) {
-                    global_members.push(gt);
+                push_global(group_tag(g.id));
+            }
+            for c in &bundle.chains {
+                if !c.hops.is_empty() {
+                    push_global(chain_hop_tag(c.id, c.hops.len() - 1));
                 }
             }
             for n in &bundle.nodes {
-                let nt = node_tag(n.id);
-                if !global_members.contains(&nt) {
-                    global_members.push(nt);
+                if compiled_node_ids.contains(&n.id) {
+                    push_global(node_tag(n.id));
                 }
             }
-            if !global_members.iter().any(|m| m == "DIRECT") {
-                global_members.push("DIRECT".to_string());
-            }
+            push_global("DIRECT".to_string());
+
             let mut global_gm = Mapping::new();
             insert_kv(&mut global_gm, "name", Value::String("GLOBAL".to_string()));
             insert_kv(&mut global_gm, "type", Value::String("select".to_string()));
@@ -417,34 +530,65 @@ impl CoreCompiler for MihomoCompiler {
             groups_seq.push(Value::Mapping(global_gm));
         }
 
-        if !groups_seq.is_empty() {
-            insert_kv(&mut root, "proxy-groups", Value::Sequence(groups_seq));
-        }
+        insert_kv(&mut root, "proxy-groups", Value::Sequence(groups_seq));
 
-        // Rule providers (with sanitized paths aligned to `./rulesets/{stem}.{fmt}` + mirror rewrite)
+        // Rule providers (`http`, `file`, and `inline` lossless support + sanitized `./rulesets/{stem}.{fmt}`)
         let enabled_providers: Vec<_> = bundle
             .rule_providers
             .iter()
-            .filter(|p| p.enabled && !p.name.trim().is_empty() && !p.url.trim().is_empty())
+            .filter(|p| {
+                p.enabled
+                    && !p.name.trim().is_empty()
+                    && (!p.inline_payload.is_empty()
+                        || p.file_path.as_deref().is_some_and(|s| !s.trim().is_empty())
+                        || !p.url.trim().is_empty())
+            })
             .collect();
         if !enabled_providers.is_empty() {
             let mut providers_map = Mapping::new();
             for p in enabled_providers {
                 let mut pm = Mapping::new();
                 let behavior = normalize_ruleset_behavior(&p.behavior);
-                let format = normalize_ruleset_format(&p.format, &p.url).unwrap_or("yaml");
-                let safe_name = sanitize_ruleset_stem(&p.name);
-                let mirrored_url = apply_github_mirror_url(&rt.github_mirror, p.url.trim());
-                insert_kv(&mut pm, "type", Value::String("http".to_string()));
-                insert_kv(&mut pm, "behavior", Value::String(behavior.to_string()));
-                insert_kv(&mut pm, "format", Value::String(format.to_string()));
-                insert_kv(&mut pm, "url", Value::String(mirrored_url));
-                insert_kv(
-                    &mut pm,
-                    "path",
-                    Value::String(format!("./rulesets/{safe_name}.{format}")),
-                );
-                insert_kv(&mut pm, "interval", Value::Number(86400.into()));
+                if p.format.eq_ignore_ascii_case("inline") || !p.inline_payload.is_empty() {
+                    insert_kv(&mut pm, "type", Value::String("inline".to_string()));
+                    insert_kv(&mut pm, "behavior", Value::String(behavior.to_string()));
+                    insert_kv(
+                        &mut pm,
+                        "payload",
+                        Value::Sequence(
+                            p.inline_payload
+                                .iter()
+                                .cloned()
+                                .map(Value::String)
+                                .collect(),
+                        ),
+                    );
+                } else if let Some(fp) = p
+                    .file_path
+                    .as_deref()
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty())
+                {
+                    let format = normalize_ruleset_format(&p.format, fp).unwrap_or("yaml");
+                    insert_kv(&mut pm, "type", Value::String("file".to_string()));
+                    insert_kv(&mut pm, "behavior", Value::String(behavior.to_string()));
+                    insert_kv(&mut pm, "format", Value::String(format.to_string()));
+                    insert_kv(&mut pm, "path", Value::String(fp.to_string()));
+                } else {
+                    let format = normalize_ruleset_format(&p.format, &p.url).unwrap_or("yaml");
+                    let safe_name = sanitize_ruleset_stem(&p.name);
+                    let mirrored_url = apply_github_mirror_url(&rt.github_mirror, p.url.trim());
+                    insert_kv(&mut pm, "type", Value::String("http".to_string()));
+                    insert_kv(&mut pm, "behavior", Value::String(behavior.to_string()));
+                    insert_kv(&mut pm, "format", Value::String(format.to_string()));
+                    insert_kv(&mut pm, "url", Value::String(mirrored_url));
+                    insert_kv(
+                        &mut pm,
+                        "path",
+                        Value::String(format!("./rulesets/{safe_name}.{format}")),
+                    );
+                    insert_kv(&mut pm, "interval", Value::Number(86400.into()));
+                }
                 insert_kv(&mut providers_map, p.name.trim(), Value::Mapping(pm));
             }
             insert_kv(&mut root, "rule-providers", Value::Mapping(providers_map));
@@ -457,7 +601,8 @@ impl CoreCompiler for MihomoCompiler {
             rules.push(Value::String("IP-CIDR,172.16.0.0/12,DIRECT,no-resolve".to_string()));
             rules.push(Value::String("IP-CIDR,192.168.0.0/16,DIRECT,no-resolve".to_string()));
             rules.push(Value::String("IP-CIDR6,fe80::/10,DIRECT,no-resolve".to_string()));
-            rules.push(Value::String("IP-CIDR6,fc00::/7,DIRECT,no-resolve".to_string()));
+            // Use fd00::/8 instead of fc00::/7 so Mihomo's fc00::/18 Fake-IPv6 range is never bypassed!
+            rules.push(Value::String("IP-CIDR6,fd00::/8,DIRECT,no-resolve".to_string()));
         }
 
         if rt.routing_mode != RoutingMode::Direct {
@@ -480,34 +625,32 @@ impl CoreCompiler for MihomoCompiler {
                     bundle.app_rules.iter().filter(|r| r.enabled).collect();
                 sorted_rules.sort_by_key(|r| r.priority);
                 for rule in sorted_rules {
-                    let target = resolve_outbound_tag(&rule.target, bundle, "DIRECT", "REJECT");
+                    let target = outbound_index.resolve_tag(
+                        &rule.target,
+                        &rt.default_outbound,
+                        "DIRECT",
+                        "REJECT",
+                    );
                     match &rule.matcher {
                         AppMatcher::ProcessName(name) => {
-                            rules.push(Value::String(format!("PROCESS-NAME,{name},{target}")));
+                            rules.push(Value::String(format_mihomo_process_name_rule(name, &target)));
                         }
                         AppMatcher::ExecutablePath(path) => {
-                            if path.contains('*') {
-                                let pattern = wildcard_path_to_regex(path);
-                                rules.push(Value::String(format!(
-                                    "PROCESS-PATH-REGEX,{pattern},{target}"
-                                )));
-                            } else {
-                                rules.push(Value::String(format!("PROCESS-PATH,{path},{target}")));
-                            }
+                            rules.push(Value::String(format_mihomo_process_path_rule(path, &target)));
                         }
                         AppMatcher::BundleId(bundle_id) => {
                             let key = bundle_id.to_ascii_lowercase();
                             if let Some(paths) = opts.resolved_bundle_paths.get(&key) {
                                 for path in paths {
-                                    rules.push(Value::String(format!(
-                                        "PROCESS-PATH,{path},{target}"
+                                    rules.push(Value::String(format_mihomo_process_path_rule(
+                                        path, &target,
                                     )));
                                 }
                             } else {
                                 let hint = bundle_id.rsplit('.').next().unwrap_or(bundle_id);
                                 rules.push(Value::String(format!(
                                     "PROCESS-PATH-REGEX,(?i)/{}\\.app/Contents/MacOS/.*,{target}",
-                                    regex_escape(hint)
+                                    regex_escape_no_comma(hint)
                                 )));
                             }
                         }
@@ -524,7 +667,27 @@ impl CoreCompiler for MihomoCompiler {
                     if raw_payload.is_empty() {
                         continue;
                     }
-                    let target = resolve_outbound_tag(&tr.target, bundle, "DIRECT", "REJECT");
+                    let target = outbound_index.resolve_tag(
+                        &tr.target,
+                        &rt.default_outbound,
+                        "DIRECT",
+                        "REJECT",
+                    );
+                    if tr.kind == TrafficRuleKind::ProcessName {
+                        rules.push(Value::String(format_mihomo_process_name_rule(
+                            raw_payload,
+                            &target,
+                        )));
+                        continue;
+                    }
+                    if tr.kind == TrafficRuleKind::ProcessPath {
+                        rules.push(Value::String(format_mihomo_process_path_rule(
+                            raw_payload,
+                            &target,
+                        )));
+                        continue;
+                    }
+
                     let payload = match tr.kind {
                         TrafficRuleKind::GeoSite => raw_payload
                             .strip_prefix("geosite-")
@@ -541,21 +704,38 @@ impl CoreCompiler for MihomoCompiler {
                         }
                         _ => raw_payload.to_string(),
                     };
-                    let type_name = tr.kind.clash_type_name();
-                    let line = if tr.no_resolve
+                    let effective_kind = if tr.kind == TrafficRuleKind::IpCidr && tr.source_match {
+                        TrafficRuleKind::SrcIpCidr
+                    } else {
+                        tr.kind
+                    };
+                    let type_name = effective_kind.clash_type_name();
+                    let mut opts_suffix = String::new();
+                    if tr.source_match
                         && matches!(
-                            tr.kind,
-                            TrafficRuleKind::IpCidr
-                                | TrafficRuleKind::SrcIpCidr
+                            effective_kind,
+                            TrafficRuleKind::IpSuffix
                                 | TrafficRuleKind::GeoIp
                                 | TrafficRuleKind::IpAsn
                         )
                     {
-                        format!("{type_name},{payload},{target},no-resolve")
-                    } else {
-                        format!("{type_name},{payload},{target}")
-                    };
-                    rules.push(Value::String(line));
+                        opts_suffix.push_str(",src");
+                    }
+                    if tr.no_resolve
+                        && matches!(
+                            effective_kind,
+                            TrafficRuleKind::IpCidr
+                                | TrafficRuleKind::SrcIpCidr
+                                | TrafficRuleKind::IpSuffix
+                                | TrafficRuleKind::GeoIp
+                                | TrafficRuleKind::IpAsn
+                        )
+                    {
+                        opts_suffix.push_str(",no-resolve");
+                    }
+                    rules.push(Value::String(format!(
+                        "{type_name},{payload},{target}{opts_suffix}"
+                    )));
                 }
 
                 if rt.geo_routing.block_ads {
@@ -589,52 +769,104 @@ impl CoreCompiler for MihomoCompiler {
         rules.push(Value::String(format!("MATCH,{final_target}")));
         insert_kv(&mut root, "rules", Value::Sequence(rules));
 
-        let proxy_alias = (final_target != "DIRECT" && final_target != "REJECT")
-            .then_some(final_target.as_str());
+        // Bidirectional human-readable name remapping around YAML & JS overrides so real-world
+        // Clash Verge / Sub-Store scripts (`js-auto-region-groups`, regex filters on `p.name` / `g.name`)
+        // match actual node/group names while preserving internal `node-<uuid>` / `group-<uuid>` REST tags!
+        let has_any_override = (rt.config_override.enabled
+            && (!rt.config_override.yaml_append.trim().is_empty()
+                || bundle
+                    .subscriptions
+                    .iter()
+                    .any(|s| s.enabled && !s.profile_override_yaml.trim().is_empty())))
+            || (rt.config_override.js_enabled
+                && (!rt.config_override.js_script.trim().is_empty()
+                    || (opts.allow_remote_sub_js
+                        && bundle
+                            .subscriptions
+                            .iter()
+                            .any(|s| s.enabled && !s.profile_override_script.trim().is_empty()))));
 
-        // 1. Per-subscription YAML & JS overrides (strictly gated by global override switches!)
-        for sub in bundle.subscriptions.iter().filter(|s| s.enabled) {
-            if rt.config_override.enabled && !sub.profile_override_yaml.trim().is_empty() {
-                apply_yaml_deep_merge(&mut root, &sub.profile_override_yaml, proxy_alias)?;
+        if has_any_override {
+            let (tag_to_human, human_to_tag) =
+                build_mihomo_human_alias_maps(bundle, &compiled_node_ids);
+            remap_mihomo_identifiers(&mut root, &tag_to_human);
+            let human_final_target = tag_to_human
+                .get(&final_target)
+                .cloned()
+                .unwrap_or_else(|| final_target.clone());
+            let proxy_alias = (human_final_target != "DIRECT" && human_final_target != "REJECT")
+                .then_some(human_final_target.as_str());
+
+            // 1. Per-subscription YAML & JS overrides (remote JS strictly opt-in via `allow_remote_sub_js`)
+            for sub in bundle.subscriptions.iter().filter(|s| s.enabled) {
+                if rt.config_override.enabled && !sub.profile_override_yaml.trim().is_empty() {
+                    apply_yaml_deep_merge(&mut root, &sub.profile_override_yaml, proxy_alias)?;
+                }
+                if rt.config_override.js_enabled
+                    && opts.allow_remote_sub_js
+                    && !sub.profile_override_script.trim().is_empty()
+                {
+                    apply_js_override_to_yaml(&mut root, &sub.profile_override_script, &sub.name)?;
+                }
             }
-            if rt.config_override.js_enabled && !sub.profile_override_script.trim().is_empty() {
-                apply_js_override_to_yaml(&mut root, &sub.profile_override_script, &sub.name)?;
+
+            // 2. Global Structured YAML Deep Merge & JavaScript `main(config)` Override
+            if rt.config_override.enabled && !rt.config_override.yaml_append.trim().is_empty() {
+                apply_yaml_deep_merge(&mut root, &rt.config_override.yaml_append, proxy_alias)?;
             }
+            if rt.config_override.js_enabled && !rt.config_override.js_script.trim().is_empty() {
+                apply_js_override_to_yaml(&mut root, &rt.config_override.js_script, "CoreFlow")?;
+            }
+
+            remap_mihomo_identifiers(&mut root, &human_to_tag);
         }
 
-        // 2. Global Structured YAML Deep Merge & JavaScript `main(config)` Override
-        if rt.config_override.enabled && !rt.config_override.yaml_append.trim().is_empty() {
-            apply_yaml_deep_merge(&mut root, &rt.config_override.yaml_append, proxy_alias)?;
+        // Security invariant: overrides must NEVER hijack `external-controller` port/address,
+        // replace `secret` with an attacker token, enable `external-controller-unix`/`pipe`/`tls`
+        // or `external-ui-url` remote zip download, or expose `listeners` / `allow-lan` beyond loopback.
+        for forbidden_key in [
+            "external-controller-tls",
+            "external-controller-unix",
+            "external-controller-pipe",
+            "external-controller-cors",
+            "external-ui",
+            "external-ui-url",
+            "external-ui-name",
+        ] {
+            root.remove(Value::String(forbidden_key.to_string()));
         }
-        if rt.config_override.js_enabled && !rt.config_override.js_script.trim().is_empty() {
-            apply_js_override_to_yaml(&mut root, &rt.config_override.js_script, "CoreFlow")?;
-        }
-
-        // Security invariant: overrides must never expose external-controller beyond loopback,
-        // strip the auth secret, or enable allow-lan without explicit intent.
-        let ctrl_ok = root
-            .get(Value::String("external-controller".to_string()))
-            .and_then(|v| v.as_str())
-            .is_some_and(|s| s.starts_with("127.0.0.1:") || s.starts_with("[::1]:"));
-        if !ctrl_ok {
-            insert_kv(
-                &mut root,
-                "external-controller",
-                Value::String(control_api_addr.clone()),
-            );
-        }
-        let secret_ok = root
-            .get(Value::String("secret".to_string()))
-            .and_then(|v| v.as_str())
-            .is_some_and(|s| !s.trim().is_empty());
-        if !secret_ok {
-            insert_kv(
-                &mut root,
-                "secret",
-                Value::String(opts.control_api_secret.clone()),
-            );
-        }
+        insert_kv(
+            &mut root,
+            "external-controller",
+            Value::String(control_api_addr.clone()),
+        );
+        insert_kv(
+            &mut root,
+            "secret",
+            Value::String(opts.control_api_secret.clone()),
+        );
         insert_kv(&mut root, "allow-lan", Value::Bool(false));
+        insert_kv(
+            &mut root,
+            "bind-address",
+            Value::String("127.0.0.1".to_string()),
+        );
+        if let Some(listeners) = root
+            .get_mut(Value::String("listeners".to_string()))
+            .and_then(|v| v.as_sequence_mut())
+        {
+            for item in listeners {
+                if let Some(lm) = item.as_mapping_mut() {
+                    let listen_ok = lm
+                        .get(Value::String("listen".to_string()))
+                        .and_then(|v| v.as_str())
+                        .is_some_and(|s| s == "127.0.0.1" || s == "::1");
+                    if !listen_ok {
+                        insert_kv(lm, "listen", Value::String("127.0.0.1".to_string()));
+                    }
+                }
+            }
+        }
 
         let config_content = serde_yaml::to_string(&Value::Mapping(root))
             .map_err(|e| AdapterError::Compile(e.to_string()))?;
@@ -651,11 +883,188 @@ impl CoreCompiler for MihomoCompiler {
     }
 }
 
+fn build_mihomo_human_alias_maps(
+    bundle: &UnifiedIrBundle,
+    compiled_node_ids: &HashSet<NodeId>,
+) -> (HashMap<String, String>, HashMap<String, String>) {
+    let mut tag_to_human = HashMap::new();
+    let mut human_to_tag = HashMap::new();
+    let mut used_names: HashSet<String> = [
+        "DIRECT",
+        "REJECT",
+        "REJECT-DROP",
+        "PASS",
+        "COMPATIBLE",
+        "GLOBAL",
+        "PROXY",
+    ]
+    .into_iter()
+    .map(str::to_string)
+    .collect();
+
+    let mut register = |internal_tag: String, raw_human: &str| {
+        let base = raw_human.trim();
+        let candidate_base = if base.is_empty() || base.contains(',') {
+            internal_tag.clone()
+        } else {
+            base.to_string()
+        };
+        let mut chosen = candidate_base.clone();
+        let mut suffix = 2usize;
+        while !used_names.insert(chosen.clone()) {
+            chosen = format!("{candidate_base} ({suffix})");
+            suffix += 1;
+        }
+        tag_to_human.insert(internal_tag.clone(), chosen.clone());
+        human_to_tag.insert(chosen, internal_tag);
+    };
+
+    for g in &bundle.proxy_groups {
+        register(group_tag(g.id), &g.name);
+    }
+    for n in &bundle.nodes {
+        if compiled_node_ids.contains(&n.id) {
+            register(node_tag(n.id), &n.name);
+        }
+    }
+    for c in &bundle.chains {
+        for idx in 0..c.hops.len() {
+            let human = if idx + 1 == c.hops.len() {
+                c.name.clone()
+            } else {
+                format!("{} [hop {}]", c.name, idx + 1)
+            };
+            register(chain_hop_tag(c.id, idx), &human);
+        }
+    }
+
+    (tag_to_human, human_to_tag)
+}
+
+fn remap_mihomo_identifiers(root: &mut Mapping, map: &HashMap<String, String>) {
+    if map.is_empty() {
+        return;
+    }
+
+    if let Some(proxies) = root
+        .get_mut(Value::String("proxies".to_string()))
+        .and_then(|v| v.as_sequence_mut())
+    {
+        for proxy in proxies {
+            if let Some(pm) = proxy.as_mapping_mut() {
+                for field in ["name", "dialer-proxy"] {
+                    let key = Value::String(field.to_string());
+                    if let Some(cur) = pm.get(&key).and_then(|v| v.as_str())
+                        && let Some(mapped) = map.get(cur)
+                    {
+                        pm.insert(key, Value::String(mapped.clone()));
+                    }
+                }
+            }
+        }
+    }
+
+    if let Some(groups) = root
+        .get_mut(Value::String("proxy-groups".to_string()))
+        .and_then(|v| v.as_sequence_mut())
+    {
+        for grp in groups {
+            if let Some(gm) = grp.as_mapping_mut() {
+                let name_key = Value::String("name".to_string());
+                if let Some(cur) = gm.get(&name_key).and_then(|v| v.as_str())
+                    && cur != "GLOBAL"
+                    && let Some(mapped) = map.get(cur)
+                {
+                    gm.insert(name_key, Value::String(mapped.clone()));
+                }
+                if let Some(members) = gm
+                    .get_mut(Value::String("proxies".to_string()))
+                    .and_then(|v| v.as_sequence_mut())
+                {
+                    for member in members {
+                        if let Some(cur) = member.as_str()
+                            && let Some(mapped) = map.get(cur)
+                        {
+                            *member = Value::String(mapped.clone());
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    if let Some(rules) = root
+        .get_mut(Value::String("rules".to_string()))
+        .and_then(|v| v.as_sequence_mut())
+    {
+        for rule in rules {
+            if let Some(line) = rule.as_str()
+                && let Some(remapped) = remap_mihomo_rule_target(line, map)
+            {
+                *rule = Value::String(remapped);
+            }
+        }
+    }
+}
+
+fn remap_mihomo_rule_target(line: &str, map: &HashMap<String, String>) -> Option<String> {
+    let trimmed = line.trim();
+    if let Some(rest) = trimmed.strip_prefix("MATCH,") {
+        let target = rest.trim();
+        return map.get(target).map(|m| format!("MATCH,{m}"));
+    }
+
+    // Handle compound rules with balanced parentheses: `AND,((...),(...)),TARGET[,OPTS]`
+    let (head_key, after_key) = trimmed.split_once(',')?;
+    if matches!(
+        head_key.trim().to_ascii_uppercase().as_str(),
+        "AND" | "OR" | "NOT"
+    ) {
+        let mut depth = 0i32;
+        let mut split_idx = None;
+        for (idx, ch) in after_key.char_indices() {
+            match ch {
+                '(' => depth += 1,
+                ')' => depth -= 1,
+                ',' if depth == 0 => {
+                    split_idx = Some(idx);
+                    break;
+                }
+                _ => {}
+            }
+        }
+        let comma_pos = split_idx?;
+        let expr_part = &after_key[..comma_pos];
+        let tail = &after_key[comma_pos + 1..];
+        let (target, suffix) = match tail.split_once(',') {
+            Some((t, rest)) => (t.trim(), Some(rest)),
+            None => (tail.trim(), None),
+        };
+        let mapped = map.get(target)?;
+        return Some(match suffix {
+            Some(rest) => format!("{head_key},{expr_part},{mapped},{rest}"),
+            None => format!("{head_key},{expr_part},{mapped}"),
+        });
+    }
+
+    // Standard rule: `TYPE,PAYLOAD,TARGET[,OPTS...]`
+    let (payload, tail) = after_key.split_once(',')?;
+    let (target, suffix) = match tail.split_once(',') {
+        Some((t, rest)) => (t.trim(), Some(rest)),
+        None => (tail.trim(), None),
+    };
+    let mapped = map.get(target)?;
+    Some(match suffix {
+        Some(rest) => format!("{head_key},{payload},{mapped},{rest}"),
+        None => format!("{head_key},{payload},{mapped}"),
+    })
+}
+
 fn compile_mihomo_proxy(
     node: &StandaloneNode,
     name: String,
     dialer_proxy: Option<String>,
-) -> Value {
+) -> Result<Value> {
     let mut m = Mapping::new();
     insert_kv(&mut m, "name", Value::String(name));
     insert_kv(&mut m, "server", Value::String(node.server.clone()));
@@ -712,11 +1121,8 @@ fn compile_mihomo_proxy(
             {
                 insert_kv(&mut m, "flow", Value::String(flow.clone()));
             }
-            insert_kv(
-                &mut m,
-                "tls",
-                Value::Bool(cfg.tls.enabled || cfg.tls.reality.is_some()),
-            );
+            let tls_on = cfg.tls.enabled || cfg.tls.reality.is_some();
+            insert_kv(&mut m, "tls", Value::Bool(tls_on));
             insert_kv(&mut m, "skip-cert-verify", Value::Bool(cfg.tls.insecure));
             if let Some(sni) = &cfg.tls.server_name
                 && !sni.is_empty()
@@ -752,7 +1158,10 @@ fn compile_mihomo_proxy(
                 insert_kv(&mut ro, "short-id", Value::String(reality.short_id.clone()));
                 insert_kv(&mut m, "reality-opts", Value::Mapping(ro));
             }
-            apply_mihomo_transport(&mut m, &cfg.transport);
+            if tls_on {
+                apply_mihomo_tls_dial_opts(&mut m, &cfg.tls, &node.dial_opts);
+            }
+            apply_mihomo_transport(&mut m, &cfg.transport, &node.name)?;
         }
         ProtocolConfig::Hysteria2(cfg) => {
             insert_kv(&mut m, "type", Value::String("hysteria2".to_string()));
@@ -781,6 +1190,7 @@ fn compile_mihomo_proxy(
                 insert_kv(&mut m, "fingerprint", Value::String(pin.clone()));
             }
             insert_kv(&mut m, "skip-cert-verify", Value::Bool(cfg.tls.insecure));
+            apply_mihomo_tls_dial_opts(&mut m, &cfg.tls, &node.dial_opts);
             if let Some(obfs) = &cfg.obfs {
                 insert_kv(&mut m, "obfs", Value::String(obfs.obfs_type.clone()));
                 insert_kv(
@@ -819,7 +1229,9 @@ fn compile_mihomo_proxy(
             if cfg.zero_rtt {
                 insert_kv(&mut m, "reduce-rtt", Value::Bool(true));
             }
-            if let Some(sni) = &cfg.tls.server_name
+            if cfg.disable_sni {
+                insert_kv(&mut m, "disable-sni", Value::Bool(true));
+            } else if let Some(sni) = &cfg.tls.server_name
                 && !sni.is_empty()
             {
                 insert_kv(&mut m, "sni", Value::String(sni.clone()));
@@ -837,6 +1249,7 @@ fn compile_mihomo_proxy(
                 insert_kv(&mut m, "fingerprint", Value::String(pin.clone()));
             }
             insert_kv(&mut m, "skip-cert-verify", Value::Bool(cfg.tls.insecure));
+            apply_mihomo_tls_dial_opts(&mut m, &cfg.tls, &node.dial_opts);
         }
         ProtocolConfig::AnyTls(cfg) => {
             insert_kv(&mut m, "type", Value::String("anytls".to_string()));
@@ -864,6 +1277,7 @@ fn compile_mihomo_proxy(
                     Value::Sequence(cfg.tls.alpn.iter().cloned().map(Value::String).collect()),
                 );
             }
+            apply_mihomo_tls_dial_opts(&mut m, &cfg.tls, &node.dial_opts);
             if let Some(check) = cfg.idle_session_check_interval_secs {
                 insert_kv(
                     &mut m,
@@ -886,6 +1300,9 @@ fn compile_mihomo_proxy(
             insert_kv(&mut m, "type", Value::String("ss".to_string()));
             insert_kv(&mut m, "cipher", Value::String(cfg.method.clone()));
             insert_kv(&mut m, "password", Value::String(cfg.password.clone()));
+            if node.dial_opts.udp_over_tcp {
+                insert_kv(&mut m, "udp-over-tcp", Value::Bool(true));
+            }
             if let Some(plugin) = &cfg.plugin
                 && !plugin.trim().is_empty()
             {
@@ -982,6 +1399,12 @@ fn compile_mihomo_proxy(
                 && !fp.is_empty()
             {
                 insert_kv(&mut m, "client-fingerprint", Value::String(fp.clone()));
+            } else if cfg.tls.reality.is_some() {
+                insert_kv(
+                    &mut m,
+                    "client-fingerprint",
+                    Value::String("chrome".to_string()),
+                );
             }
             if let Some(pin) = &cfg.tls.cert_sha256_pin
                 && !pin.is_empty()
@@ -995,10 +1418,14 @@ fn compile_mihomo_proxy(
                 insert_kv(&mut m, "reality-opts", Value::Mapping(ro));
             }
             insert_kv(&mut m, "skip-cert-verify", Value::Bool(cfg.tls.insecure));
-            apply_mihomo_transport(&mut m, &cfg.transport);
+            apply_mihomo_tls_dial_opts(&mut m, &cfg.tls, &node.dial_opts);
+            apply_mihomo_transport(&mut m, &cfg.transport, &node.name)?;
         }
         ProtocolConfig::Socks5(cfg) => {
             insert_kv(&mut m, "type", Value::String("socks5".to_string()));
+            if node.dial_opts.udp_over_tcp {
+                insert_kv(&mut m, "udp-over-tcp", Value::Bool(true));
+            }
             if let Some(u) = &cfg.username
                 && !u.is_empty()
             {
@@ -1019,6 +1446,12 @@ fn compile_mihomo_proxy(
                 {
                     insert_kv(&mut m, "sni", Value::String(sni.clone()));
                 }
+                if let Some(pin) = &tls.cert_sha256_pin
+                    && !pin.is_empty()
+                {
+                    insert_kv(&mut m, "fingerprint", Value::String(pin.clone()));
+                }
+                apply_mihomo_tls_dial_opts(&mut m, tls, &node.dial_opts);
             }
         }
         ProtocolConfig::Vmess(cfg) => {
@@ -1027,15 +1460,12 @@ fn compile_mihomo_proxy(
             } else {
                 cfg.security.trim()
             };
+            let tls_on = cfg.tls.enabled || cfg.tls.reality.is_some();
             insert_kv(&mut m, "type", Value::String("vmess".to_string()));
             insert_kv(&mut m, "uuid", Value::String(cfg.uuid.clone()));
             insert_kv(&mut m, "alterId", Value::Number(cfg.alter_id.into()));
             insert_kv(&mut m, "cipher", Value::String(cipher.to_string()));
-            insert_kv(
-                &mut m,
-                "tls",
-                Value::Bool(cfg.tls.enabled || cfg.tls.reality.is_some()),
-            );
+            insert_kv(&mut m, "tls", Value::Bool(tls_on));
             insert_kv(&mut m, "skip-cert-verify", Value::Bool(cfg.tls.insecure));
             if let Some(sni) = &cfg.tls.server_name
                 && !sni.is_empty()
@@ -1046,6 +1476,23 @@ fn compile_mihomo_proxy(
                 && !fp.is_empty()
             {
                 insert_kv(&mut m, "client-fingerprint", Value::String(fp.clone()));
+            } else if cfg.tls.reality.is_some() {
+                insert_kv(
+                    &mut m,
+                    "client-fingerprint",
+                    Value::String("chrome".to_string()),
+                );
+            }
+            if let Some(pin) = &cfg.tls.cert_sha256_pin
+                && !pin.is_empty()
+            {
+                insert_kv(&mut m, "fingerprint", Value::String(pin.clone()));
+            }
+            if let Some(reality) = &cfg.tls.reality {
+                let mut ro = Mapping::new();
+                insert_kv(&mut ro, "public-key", Value::String(reality.public_key.clone()));
+                insert_kv(&mut ro, "short-id", Value::String(reality.short_id.clone()));
+                insert_kv(&mut m, "reality-opts", Value::Mapping(ro));
             }
             if !cfg.tls.alpn.is_empty() {
                 insert_kv(
@@ -1054,7 +1501,10 @@ fn compile_mihomo_proxy(
                     Value::Sequence(cfg.tls.alpn.iter().cloned().map(Value::String).collect()),
                 );
             }
-            apply_mihomo_transport(&mut m, &cfg.transport);
+            if tls_on {
+                apply_mihomo_tls_dial_opts(&mut m, &cfg.tls, &node.dial_opts);
+            }
+            apply_mihomo_transport(&mut m, &cfg.transport, &node.name)?;
         }
         ProtocolConfig::HttpProxy(cfg) => {
             insert_kv(&mut m, "type", Value::String("http".to_string()));
@@ -1076,6 +1526,12 @@ fn compile_mihomo_proxy(
                 {
                     insert_kv(&mut m, "sni", Value::String(sni.clone()));
                 }
+                if let Some(pin) = &cfg.tls.cert_sha256_pin
+                    && !pin.is_empty()
+                {
+                    insert_kv(&mut m, "fingerprint", Value::String(pin.clone()));
+                }
+                apply_mihomo_tls_dial_opts(&mut m, &cfg.tls, &node.dial_opts);
             }
         }
         ProtocolConfig::Ssh(cfg) => {
@@ -1095,6 +1551,11 @@ fn compile_mihomo_proxy(
                 && !pk.trim().is_empty()
             {
                 insert_kv(&mut m, "private-key", Value::String(pk.clone()));
+            }
+            if let Some(pp) = &cfg.private_key_passphrase
+                && !pp.is_empty()
+            {
+                insert_kv(&mut m, "private-key-passphrase", Value::String(pp.clone()));
             }
             if let Some(hk) = &cfg.host_key
                 && !hk.trim().is_empty()
@@ -1160,7 +1621,13 @@ fn compile_mihomo_proxy(
             {
                 insert_kv(&mut m, "sni", Value::String(sni.clone()));
             }
+            if let Some(pin) = &cfg.tls.cert_sha256_pin
+                && !pin.is_empty()
+            {
+                insert_kv(&mut m, "fingerprint", Value::String(pin.clone()));
+            }
             insert_kv(&mut m, "skip-cert-verify", Value::Bool(cfg.tls.insecure));
+            apply_mihomo_tls_dial_opts(&mut m, &cfg.tls, &node.dial_opts);
         }
         ProtocolConfig::Mieru(cfg) => {
             insert_kv(&mut m, "type", Value::String("mieru".to_string()));
@@ -1184,10 +1651,60 @@ fn compile_mihomo_proxy(
         insert_kv(&mut m, "dialer-proxy", Value::String(dp));
     }
 
-    Value::Mapping(m)
+    Ok(Value::Mapping(m))
 }
 
-fn apply_mihomo_transport(m: &mut Mapping, transport: &TransportSettings) {
+fn apply_mihomo_tls_dial_opts(m: &mut Mapping, tls: &TlsSettings, dial_opts: &NodeDialOptions) {
+    // Prevent unverified TLS if user configured a pin alongside `insecure: true`:
+    // Mihomo enforces `fingerprint` even when `skip-cert-verify: true` ONLY if `fingerprint` is valid;
+    // force `skip-cert-verify: false` if a pin was requested with invalid length.
+    if let Some(pin) = tls.cert_sha256_pin.as_deref()
+        && !pin.trim().is_empty()
+    {
+        let hex_clean: String = pin.chars().filter(|c| *c != ':').collect();
+        let valid_hex = hex_clean.len() == 64 && hex_clean.chars().all(|c| c.is_ascii_hexdigit());
+        let valid_b64 = pin.trim().len() >= 43 && pin.trim().len() <= 45;
+        if !valid_hex && !valid_b64 {
+            insert_kv(m, "skip-cert-verify", Value::Bool(false));
+        }
+    }
+
+    if let (Some(cert_pem), Some(key_pem)) = (
+        dial_opts
+            .mtls_cert_pem
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty()),
+        dial_opts
+            .mtls_key_pem
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty()),
+    ) {
+        insert_kv(m, "certificate", Value::String(cert_pem.to_string()));
+        insert_kv(m, "private-key", Value::String(key_pem.to_string()));
+    }
+
+    if dial_opts.ech_enabled {
+        let mut ech = Mapping::new();
+        insert_kv(&mut ech, "enable", Value::Bool(true));
+        if let Some(cfg) = dial_opts
+            .ech_config
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+        {
+            insert_kv(&mut ech, "config", Value::String(cfg.to_string()));
+        }
+        insert_kv(m, "ech-opts", Value::Mapping(ech));
+    }
+}
+
+fn apply_mihomo_transport(
+    m: &mut Mapping,
+    transport: &TransportSettings,
+    node_name: &str,
+) -> Result<()> {
     match transport {
         TransportSettings::Tcp => {}
         TransportSettings::Ws { path, host } => {
@@ -1223,34 +1740,53 @@ fn apply_mihomo_transport(m: &mut Mapping, transport: &TransportSettings) {
             }
             insert_kv(m, "ws-opts", Value::Mapping(ws));
         }
-        TransportSettings::Xhttp { path, host, .. } => {
-            insert_kv(m, "network", Value::String("ws".to_string()));
-            let mut ws = Mapping::new();
-            insert_kv(&mut ws, "path", Value::String(path.clone()));
-            if let Some(h) = host {
-                let mut headers = Mapping::new();
-                insert_kv(&mut headers, "Host", Value::String(h.clone()));
-                insert_kv(&mut ws, "headers", Value::Mapping(headers));
-            }
-            insert_kv(m, "ws-opts", Value::Mapping(ws));
+        TransportSettings::Xhttp { .. } => {
+            return Err(AdapterError::Incompatible(format!(
+                "Mihomo 不支持节点「{node_name}」使用的 XHTTP (SplitHTTP) 传输层，请切换至 Xray-core"
+            )));
         }
     }
+    Ok(())
 }
 
 fn insert_kv(map: &mut Mapping, key: &str, val: Value) {
     map.insert(Value::String(key.to_string()), val);
 }
 
-fn regex_escape(input: &str) -> String {
+fn format_mihomo_process_name_rule(name: &str, target: &str) -> String {
+    if name.contains(',') {
+        format!(
+            "PROCESS-NAME-REGEX,^{}$,{target}",
+            regex_escape_no_comma(name)
+        )
+    } else {
+        format!("PROCESS-NAME,{name},{target}")
+    }
+}
+
+fn format_mihomo_process_path_rule(path: &str, target: &str) -> String {
+    if path.contains('*') || path.contains(',') {
+        let pattern = wildcard_path_to_regex(path);
+        format!("PROCESS-PATH-REGEX,{pattern},{target}")
+    } else {
+        format!("PROCESS-PATH,{path},{target}")
+    }
+}
+
+fn regex_escape_no_comma(input: &str) -> String {
     let mut out = String::with_capacity(input.len() + 8);
     for ch in input.chars() {
-        if matches!(
+        if ch == ',' {
+            out.push_str("\\x2c");
+        } else if matches!(
             ch,
             '.' | '+' | '*' | '?' | '^' | '$' | '(' | ')' | '[' | ']' | '{' | '}' | '|' | '\\'
         ) {
             out.push('\\');
+            out.push(ch);
+        } else {
+            out.push(ch);
         }
-        out.push(ch);
     }
     out
 }
@@ -1260,6 +1796,8 @@ fn wildcard_path_to_regex(path: &str) -> String {
     for ch in path.chars() {
         if ch == '*' {
             out.push_str(".*");
+        } else if ch == ',' {
+            out.push_str("\\x2c");
         } else if matches!(
             ch,
             '.' | '+' | '?' | '^' | '$' | '(' | ')' | '[' | ']' | '{' | '}' | '|' | '\\'
