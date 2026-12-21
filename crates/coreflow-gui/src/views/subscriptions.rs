@@ -3,7 +3,8 @@ use std::ops::Range;
 use std::rc::Rc;
 
 use chrono::{Local, TimeZone};
-use coreflow_ir::{GroupId, NodeId, OutboundTarget, ProxyGroupKind};
+use coreflow_adapter::is_node_compatible_with_core;
+use coreflow_ir::{ChainId, GroupId, NodeId, OutboundTarget, ProxyGroupKind};
 use gpui_kit::base::Scrollbar;
 use gpui_kit::component::button::{Button, ButtonVariants as _};
 use gpui_kit::component::input::Input;
@@ -17,10 +18,10 @@ use gpui_kit::*;
 use crate::app::CoreFlowApp;
 use crate::i18n::{UiLang, import_mode_label, proxy_group_kind_label, tr};
 use crate::kubai::{KubaiHoverExt as _, KubaiIconName};
-use crate::store::format_bytes;
+use crate::store::{AppStore, format_bytes};
 use crate::views::{
-    MONO_FONT, btn_icon_muted, btn_icon_primary, contains_ascii_case_insensitive, empty_state_row,
-    list_container, list_row, live_dot, mono_tag, section_bar_with_icon, status_pill,
+    MONO_FONT, btn_icon_muted, btn_icon_primary, empty_state_row, list_container, list_row,
+    live_dot, mono_tag, section_bar_with_icon, status_pill,
 };
 
 const GROUP_PICKER_COLS: usize = 3;
@@ -264,6 +265,12 @@ pub fn render_subscriptions_subview(
                                                     .text_color(theme.foreground)
                                                     .child(sub.name.clone()),
                                             )
+                                            .when(!sub.enabled, |el| {
+                                                el.child(status_pill(
+                                                    tr(lang, "已禁用", "Disabled"),
+                                                    theme.warning,
+                                                ))
+                                            })
                                             .child(mono_tag(
                                                 match lang {
                                                     UiLang::ZhCn => {
@@ -1031,7 +1038,10 @@ pub fn render_groups_subview(app: &CoreFlowApp, cx: &mut Context<CoreFlowApp>) -
                                     .bundle
                                     .proxy_groups
                                     .iter()
-                                    .filter(|sg| editing_gid != Some(sg.id))
+                                    .filter(|sg| {
+                                        editing_gid != Some(sg.id)
+                                            && !store.is_group_in_disabled_sub(sg.id)
+                                    })
                                     .map(|sg| {
                                         let sgid = sg.id;
                                         let picked = store.selected_group_subgroups.contains(&sgid);
@@ -1153,15 +1163,33 @@ pub fn render_groups_subview(app: &CoreFlowApp, cx: &mut Context<CoreFlowApp>) -
                 .value()
                 .trim()
                 .to_string();
-            let matching_indices: Rc<Vec<usize>> =
-                Rc::new(if filter_raw.is_empty() && exclude_raw.is_empty() {
-                    (0..store.bundle.nodes.len()).collect()
-                } else {
-                    let matched_ids: HashSet<NodeId> = store
-                        .preview_group_regex_matches(&filter_raw, &exclude_raw)
-                        .into_iter()
-                        .collect();
-                    if !matched_ids.is_empty() || !exclude_raw.is_empty() {
+            let regex_err =
+                AppStore::validate_group_regex_pair(&filter_raw, &exclude_raw, lang).err();
+            if let Some(err_msg) = regex_err {
+                div()
+                    .w_full()
+                    .px_4()
+                    .py_3()
+                    .text_xs()
+                    .text_color(theme.danger)
+                    .child(err_msg)
+                    .into_any_element()
+            } else {
+                let matching_indices: Rc<Vec<usize>> =
+                    Rc::new(if filter_raw.is_empty() && exclude_raw.is_empty() {
+                        store
+                            .bundle
+                            .nodes
+                            .iter()
+                            .enumerate()
+                            .filter(|(_, n)| !store.is_node_in_disabled_sub(n.id))
+                            .map(|(i, _)| i)
+                            .collect()
+                    } else {
+                        let matched_ids: HashSet<NodeId> = store
+                            .preview_group_regex_matches(&filter_raw, &exclude_raw)
+                            .into_iter()
+                            .collect();
                         store
                             .bundle
                             .nodes
@@ -1170,113 +1198,109 @@ pub fn render_groups_subview(app: &CoreFlowApp, cx: &mut Context<CoreFlowApp>) -
                             .filter(|(_, n)| matched_ids.contains(&n.id))
                             .map(|(i, _)| i)
                             .collect()
-                    } else {
-                        store
-                            .bundle
-                            .nodes
-                            .iter()
-                            .enumerate()
-                            .filter(|(_, n)| contains_ascii_case_insensitive(&n.name, &filter_raw))
-                            .map(|(i, _)| i)
-                            .collect()
-                    }
-                });
+                    });
 
-            if matching_indices.is_empty() {
-                div()
-                    .w_full()
-                    .px_4()
-                    .py_3()
-                    .text_xs()
-                    .text_color(theme.muted_foreground)
-                    .child(tr(
-                        lang,
-                        "当前筛选/排除正则未匹配到任何节点",
-                        "No nodes match the current filter/exclude regex",
-                    ))
-                    .into_any_element()
-            } else {
-                let row_count = matching_indices.len().div_ceil(GROUP_PICKER_COLS);
-                let list_h = px((GROUP_PICKER_ROW_HEIGHT * row_count as f32).min(180.0) + 16.0);
-                let picker_scroll = app.group_picker_scroll_handle.clone();
-                let indices_for_picker = matching_indices.clone();
+                if matching_indices.is_empty() {
+                    div()
+                        .w_full()
+                        .px_4()
+                        .py_3()
+                        .text_xs()
+                        .text_color(theme.muted_foreground)
+                        .child(tr(
+                            lang,
+                            "当前筛选/排除正则未匹配到任何节点",
+                            "No nodes match the current filter/exclude regex",
+                        ))
+                        .into_any_element()
+                } else {
+                    let row_count = matching_indices.len().div_ceil(GROUP_PICKER_COLS);
+                    let list_h = px((GROUP_PICKER_ROW_HEIGHT * row_count as f32).min(180.0) + 16.0);
+                    let picker_scroll = app.group_picker_scroll_handle.clone();
+                    let indices_for_picker = matching_indices.clone();
 
-                div()
-                    .relative()
-                    .w_full()
-                    .h(list_h)
-                    .child(
-                        uniform_list(
-                            "group-member-picker-list",
-                            row_count,
-                            cx.processor(move |this, range: Range<usize>, _, cx| {
-                                let picked_set: HashSet<NodeId> =
-                                    this.store.selected_group_members.iter().copied().collect();
-                                let mut rows = Vec::with_capacity(range.end - range.start);
-                                for row_ix in range {
-                                    let start = row_ix * GROUP_PICKER_COLS;
-                                    let end =
-                                        (start + GROUP_PICKER_COLS).min(indices_for_picker.len());
-                                    let mut row_el = h_flex()
-                                        .w_full()
-                                        .h(px(GROUP_PICKER_ROW_HEIGHT))
-                                        .min_w_0()
-                                        .px_4()
-                                        .items_center()
-                                        .gap_2();
-                                    for slot in start..end {
-                                        let Some(&node_idx) = indices_for_picker.get(slot) else {
-                                            continue;
-                                        };
-                                        let Some(node) = this.store.bundle.nodes.get(node_idx)
-                                        else {
-                                            continue;
-                                        };
-                                        let nid = node.id;
-                                        let picked = picked_set.contains(&nid);
-                                        let label = if picked {
-                                            format!(
-                                                "✓ {} [{}]",
-                                                node.name,
-                                                node.protocol_kind().short_badge()
-                                            )
-                                        } else {
-                                            format!(
-                                                "+ {} [{}]",
-                                                node.name,
-                                                node.protocol_kind().short_badge()
-                                            )
-                                        };
-                                        let btn = Button::new(SharedString::from(format!(
-                                            "grp-member-chip-{nid}"
-                                        )))
-                                        .xsmall()
-                                        .w_full()
-                                        .label(label)
-                                        .on_click(cx.listener(move |this, _, _, cx| {
-                                            this.store.toggle_group_member_draft(nid);
-                                            cx.notify();
-                                        }));
-                                        row_el = row_el.child(
-                                            div().flex_1().min_w_0().overflow_hidden().child(
-                                                if picked { btn.primary() } else { btn.outline() },
-                                            ),
-                                        );
+                    div()
+                        .relative()
+                        .w_full()
+                        .h(list_h)
+                        .child(
+                            uniform_list(
+                                "group-member-picker-list",
+                                row_count,
+                                cx.processor(move |this, range: Range<usize>, _, cx| {
+                                    let picked_set: HashSet<NodeId> =
+                                        this.store.selected_group_members.iter().copied().collect();
+                                    let mut rows = Vec::with_capacity(range.end - range.start);
+                                    for row_ix in range {
+                                        let start = row_ix * GROUP_PICKER_COLS;
+                                        let end = (start + GROUP_PICKER_COLS)
+                                            .min(indices_for_picker.len());
+                                        let mut row_el = h_flex()
+                                            .w_full()
+                                            .h(px(GROUP_PICKER_ROW_HEIGHT))
+                                            .min_w_0()
+                                            .px_4()
+                                            .items_center()
+                                            .gap_2();
+                                        for slot in start..end {
+                                            let Some(&node_idx) = indices_for_picker.get(slot)
+                                            else {
+                                                continue;
+                                            };
+                                            let Some(node) = this.store.bundle.nodes.get(node_idx)
+                                            else {
+                                                continue;
+                                            };
+                                            let nid = node.id;
+                                            let picked = picked_set.contains(&nid);
+                                            let label = if picked {
+                                                format!(
+                                                    "✓ {} [{}]",
+                                                    node.name,
+                                                    node.protocol_kind().short_badge()
+                                                )
+                                            } else {
+                                                format!(
+                                                    "+ {} [{}]",
+                                                    node.name,
+                                                    node.protocol_kind().short_badge()
+                                                )
+                                            };
+                                            let btn = Button::new(SharedString::from(format!(
+                                                "grp-member-chip-{nid}"
+                                            )))
+                                            .xsmall()
+                                            .w_full()
+                                            .label(label)
+                                            .on_click(cx.listener(move |this, _, _, cx| {
+                                                this.store.toggle_group_member_draft(nid);
+                                                cx.notify();
+                                            }));
+                                            row_el = row_el.child(
+                                                div().flex_1().min_w_0().overflow_hidden().child(
+                                                    if picked {
+                                                        btn.primary()
+                                                    } else {
+                                                        btn.outline()
+                                                    },
+                                                ),
+                                            );
+                                        }
+                                        for _ in (end - start)..GROUP_PICKER_COLS {
+                                            row_el = row_el.child(div().flex_1().min_w_0());
+                                        }
+                                        rows.push(row_el);
                                     }
-                                    for _ in (end - start)..GROUP_PICKER_COLS {
-                                        row_el = row_el.child(div().flex_1().min_w_0());
-                                    }
-                                    rows.push(row_el);
-                                }
-                                rows
-                            }),
+                                    rows
+                                }),
+                            )
+                            .size_full()
+                            .py_2()
+                            .track_scroll(&picker_scroll),
                         )
-                        .size_full()
-                        .py_2()
-                        .track_scroll(&picker_scroll),
-                    )
-                    .child(Scrollbar::vertical(&picker_scroll))
-                    .into_any_element()
+                        .child(Scrollbar::vertical(&picker_scroll))
+                        .into_any_element()
+                }
             }
         });
 
@@ -1323,6 +1347,14 @@ pub fn render_groups_subview(app: &CoreFlowApp, cx: &mut Context<CoreFlowApp>) -
                                 .iter()
                                 .map(|g| (g.id, g.name.as_str()))
                                 .collect();
+                            let chain_names: HashMap<ChainId, &str> = this
+                                .store
+                                .bundle
+                                .chains
+                                .iter()
+                                .map(|c| (c.id, c.name.as_str()))
+                                .collect();
+                            let effective_exit = this.store.effective_default_outbound();
 
                             let mut rows = Vec::with_capacity(range.end - range.start);
                             for idx in range {
@@ -1330,62 +1362,72 @@ pub fn render_groups_subview(app: &CoreFlowApp, cx: &mut Context<CoreFlowApp>) -
                                     continue;
                                 };
                                 let gid = group.id;
-                                let is_default = this.store.bundle.runtime.default_outbound
-                                    == OutboundTarget::Group(gid);
+                                let is_sub_disabled = this.store.is_group_in_disabled_sub(gid);
+                                let is_default = effective_exit == OutboundTarget::Group(gid);
                                 let is_editing = cur_editing == Some(gid);
                                 let is_select = group.kind == ProxyGroupKind::Select;
                                 let group_name = group.name.clone();
                                 let kind_label = proxy_group_kind_label(lang, group.kind);
                                 let sub_group_len = group.sub_groups.len();
-                                let member_len = group.members.len();
+                                let chain_len = group.chains.len();
+                                let resolved_nodes = this.store.group_active_matching_nodes(group);
+                                let resolved_node_len = resolved_nodes.len();
                                 let filter_re_opt = group.filter_regex.clone();
                                 let exclude_re_opt = group.exclude_regex.clone();
                                 let include_all = group.include_all_nodes;
                                 let lb_strat = group.load_balance_strategy.clone();
 
-                                let sub_group_labels: Vec<String> = group
-                                    .sub_groups
-                                    .iter()
-                                    .take(4)
-                                    .map(|sgid| {
-                                        group_names
-                                            .get(sgid)
+                                let ordered_preview: Vec<String> = group
+                                    .effective_ordered_entries()
+                                    .into_iter()
+                                    .take(6)
+                                    .map(|entry| match entry {
+                                        OutboundTarget::Group(sgid) => group_names
+                                            .get(&sgid)
                                             .map(|n| format!("[{}:{n}]", tr(lang, "组", "Grp")))
                                             .unwrap_or_else(|| {
                                                 tr(lang, "[缺失子组]", "[Missing Group]")
                                                     .to_string()
-                                            })
-                                    })
-                                    .collect();
-                                let member_labels: Vec<&str> = group
-                                    .members
-                                    .iter()
-                                    .take(5)
-                                    .map(|mid| {
-                                        node_names
-                                            .get(mid)
+                                            }),
+                                        OutboundTarget::Chain(cid) => chain_names
+                                            .get(&cid)
+                                            .map(|n| format!("[{}:{n}]", tr(lang, "链", "Chain")))
+                                            .unwrap_or_else(|| {
+                                                tr(lang, "[缺失链路]", "[Missing Chain]")
+                                                    .to_string()
+                                            }),
+                                        OutboundTarget::Node(mid) => node_names
+                                            .get(&mid)
                                             .copied()
                                             .unwrap_or(tr(lang, "缺失节点", "Missing Node"))
+                                            .to_string(),
+                                        OutboundTarget::Direct => "DIRECT".to_string(),
+                                        OutboundTarget::Block => "REJECT".to_string(),
+                                        OutboundTarget::DefaultOutbound => "DEFAULT".to_string(),
                                     })
                                     .collect();
-                                let mut combined_items = sub_group_labels;
-                                combined_items.extend(member_labels.into_iter().map(String::from));
-                                if group.include_direct {
-                                    combined_items.push("DIRECT".to_string());
-                                }
-                                if group.include_reject {
-                                    combined_items.push("REJECT".to_string());
-                                }
-                                let suffix = if member_len > 5 {
+
+                                let suffix = if resolved_node_len > 5 {
                                     match lang {
-                                        UiLang::ZhCn => format!(" 等 {member_len} 个节点"),
-                                        UiLang::EnUs => format!(" ({member_len} nodes total)"),
+                                        UiLang::ZhCn => {
+                                            format!(" 等 {resolved_node_len} 个匹配节点")
+                                        }
+                                        UiLang::EnUs => {
+                                            format!(" ({resolved_node_len} matched nodes)")
+                                        }
                                     }
                                 } else {
                                     String::new()
                                 };
-                                let members_desc = if combined_items.is_empty() {
-                                    if let Some(re) = &filter_re_opt {
+                                let members_desc = if ordered_preview.is_empty() {
+                                    if resolved_node_len > 0 {
+                                        let dyn_names: Vec<&str> = resolved_nodes
+                                            .iter()
+                                            .take(5)
+                                            .filter_map(|mid| node_names.get(mid).copied())
+                                            .collect();
+                                        format!("{}{}", dyn_names.join(" / "), suffix)
+                                    } else if let Some(re) = &filter_re_opt {
                                         format!("{}: {re}", tr(lang, "动态正则匹配", "Regex match"))
                                     } else if include_all {
                                         tr(lang, "动态匹配全部节点", "Dynamic match: all nodes")
@@ -1394,13 +1436,25 @@ pub fn render_groups_subview(app: &CoreFlowApp, cx: &mut Context<CoreFlowApp>) -
                                         tr(lang, "空成员组", "Empty group").to_string()
                                     }
                                 } else {
-                                    format!("{}{}", combined_items.join(" / "), suffix)
+                                    format!("{}{}", ordered_preview.join(" / "), suffix)
                                 };
 
-                                let selected_badge = group
-                                    .selected
-                                    .as_ref()
-                                    .map(|sel| this.store.describe_target(sel));
+                                let has_explicit_sel = group.selected.is_some();
+                                let active_badge = if is_select {
+                                    this.store.resolve_group_active_target(gid).map(|tgt| {
+                                        let lbl = this.store.describe_target_short(&tgt);
+                                        if has_explicit_sel {
+                                            format!("{}: {lbl}", tr(lang, "当前", "Sel"))
+                                        } else {
+                                            format!("{}: {lbl}", tr(lang, "默认", "Default"))
+                                        }
+                                    })
+                                } else {
+                                    group
+                                        .selected
+                                        .as_ref()
+                                        .map(|sel| format!("{}: {}", tr(lang, "当前", "Sel"), this.store.describe_target_short(sel)))
+                                };
                                 let ent_sel = app_for_sel.clone();
 
                                 rows.push(
@@ -1424,7 +1478,9 @@ pub fn render_groups_subview(app: &CoreFlowApp, cx: &mut Context<CoreFlowApp>) -
                                                 .items_center()
                                                 .gap_3()
                                                 .overflow_hidden()
-                                                .child(live_dot(if is_default {
+                                                .child(live_dot(if is_sub_disabled {
+                                                    theme.warning
+                                                } else if is_default {
                                                     theme.success
                                                 } else if is_editing {
                                                     theme.primary
@@ -1456,6 +1512,16 @@ pub fn render_groups_subview(app: &CoreFlowApp, cx: &mut Context<CoreFlowApp>) -
                                                                         .child(group_name),
                                                                 )
                                                                 .child(mono_tag(kind_label, cx))
+                                                                .when(is_sub_disabled, |el| {
+                                                                    el.child(status_pill(
+                                                                        tr(
+                                                                            lang,
+                                                                            "订阅已禁用",
+                                                                            "Sub Disabled",
+                                                                        ),
+                                                                        theme.warning,
+                                                                    ))
+                                                                })
                                                                 .when(sub_group_len > 0, |el| {
                                                                     el.child(mono_tag(
                                                                         match lang {
@@ -1469,21 +1535,36 @@ pub fn render_groups_subview(app: &CoreFlowApp, cx: &mut Context<CoreFlowApp>) -
                                                                         cx,
                                                                     ))
                                                                 })
+                                                                .when(chain_len > 0, |el| {
+                                                                    el.child(mono_tag(
+                                                                        match lang {
+                                                                            UiLang::ZhCn => format!(
+                                                                                "{chain_len} 链路"
+                                                                            ),
+                                                                            UiLang::EnUs => format!(
+                                                                                "{chain_len} chains"
+                                                                            ),
+                                                                        },
+                                                                        cx,
+                                                                    ))
+                                                                })
                                                                 .child(mono_tag(
                                                                     if include_all {
-                                                                        tr(
-                                                                            lang,
-                                                                            "ALL 节点",
-                                                                            "ALL nodes",
-                                                                        )
-                                                                        .to_string()
+                                                                        match lang {
+                                                                            UiLang::ZhCn => format!(
+                                                                                "ALL · {resolved_node_len} 节点"
+                                                                            ),
+                                                                            UiLang::EnUs => format!(
+                                                                                "ALL · {resolved_node_len} nodes"
+                                                                            ),
+                                                                        }
                                                                     } else {
                                                                         match lang {
                                                                             UiLang::ZhCn => format!(
-                                                                                "{member_len} 节点"
+                                                                                "{resolved_node_len} 节点"
                                                                             ),
                                                                             UiLang::EnUs => format!(
-                                                                                "{member_len} nodes"
+                                                                                "{resolved_node_len} nodes"
                                                                             ),
                                                                         }
                                                                     },
@@ -1514,17 +1595,10 @@ pub fn render_groups_subview(app: &CoreFlowApp, cx: &mut Context<CoreFlowApp>) -
                                                                     },
                                                                 )
                                                                 .when_some(
-                                                                    selected_badge,
+                                                                    active_badge,
                                                                     |el, sel_lbl| {
                                                                         el.child(status_pill(
-                                                                            format!(
-                                                                                "{}: {sel_lbl}",
-                                                                                tr(
-                                                                                    lang,
-                                                                                    "当前",
-                                                                                    "Sel"
-                                                                                )
-                                                                            ),
+                                                                            sel_lbl,
                                                                             theme.primary,
                                                                         ))
                                                                     },
@@ -1556,7 +1630,7 @@ pub fn render_groups_subview(app: &CoreFlowApp, cx: &mut Context<CoreFlowApp>) -
                                                 .flex_shrink_0()
                                                 .items_center()
                                                 .gap_1p5()
-                                                .when(is_select, |el| {
+                                                .when(is_select && !is_sub_disabled, |el| {
                                                     el.child(
                                                         Button::new(SharedString::from(format!(
                                                             "grp-sel-{gid}"
@@ -1573,6 +1647,8 @@ pub fn render_groups_subview(app: &CoreFlowApp, cx: &mut Context<CoreFlowApp>) -
                                                             )> = {
                                                                 let store = &ent_sel.read(cx).store;
                                                                 let lang = store.ui_lang;
+                                                                let active_core =
+                                                                    store.effective_active_core();
                                                                 let Some(grp) = store
                                                                     .bundle
                                                                     .proxy_groups
@@ -1581,110 +1657,172 @@ pub fn render_groups_subview(app: &CoreFlowApp, cx: &mut Context<CoreFlowApp>) -
                                                                 else {
                                                                     return menu;
                                                                 };
-                                                                let cur_sel = grp.selected.as_ref();
+                                                                let explicit_none =
+                                                                    grp.selected.is_none();
+                                                                let active_tgt = store
+                                                                    .resolve_group_active_target(
+                                                                        gid,
+                                                                    );
                                                                 let node_map: HashMap<
                                                                     NodeId,
-                                                                    (&str, &'static str),
+                                                                    &coreflow_ir::StandaloneNode,
                                                                 > = store
                                                                     .bundle
                                                                     .nodes
                                                                     .iter()
-                                                                    .map(|n| {
-                                                                        (
-                                                                            n.id,
-                                                                            (
-                                                                                n.name.as_str(),
-                                                                                n.protocol_kind()
-                                                                                    .short_badge(),
-                                                                            ),
-                                                                        )
-                                                                    })
+                                                                    .map(|n| (n.id, n))
                                                                     .collect();
+                                                                let group_map: HashMap<
+                                                                    GroupId,
+                                                                    &str,
+                                                                > = store
+                                                                    .bundle
+                                                                    .proxy_groups
+                                                                    .iter()
+                                                                    .map(|g| (g.id, g.name.as_str()))
+                                                                    .collect();
+                                                                let chain_map: HashMap<
+                                                                    ChainId,
+                                                                    &coreflow_ir::ProxyChain,
+                                                                > = store
+                                                                    .bundle
+                                                                    .chains
+                                                                    .iter()
+                                                                    .map(|c| (c.id, c))
+                                                                    .collect();
+
+                                                                let all_cands = store
+                                                                    .group_effective_candidates(
+                                                                        grp,
+                                                                    );
                                                                 let mut out = Vec::new();
-                                                                for sgid in &grp.sub_groups {
-                                                                    if let Some(sg) = store
-                                                                        .bundle
-                                                                        .proxy_groups
-                                                                        .iter()
-                                                                        .find(|g| g.id == *sgid)
-                                                                    {
-                                                                        let tgt =
-                                                                            OutboundTarget::Group(
-                                                                                *sgid,
-                                                                            );
-                                                                        let checked = cur_sel
-                                                                            == Some(&tgt);
-                                                                        out.push((
-                                                                            tgt,
+                                                                let mut node_emitted = 0usize;
+                                                                for tgt in all_cands {
+                                                                    let checked = active_tgt
+                                                                        .as_ref()
+                                                                        == Some(&tgt);
+                                                                    if matches!(
+                                                                        tgt,
+                                                                        OutboundTarget::Node(_)
+                                                                    ) {
+                                                                        if node_emitted >= 180
+                                                                            && !checked
+                                                                        {
+                                                                            continue;
+                                                                        }
+                                                                        node_emitted += 1;
+                                                                    }
+                                                                    let mut label = match &tgt {
+                                                                        OutboundTarget::Group(
+                                                                            sgid,
+                                                                        ) => {
+                                                                            let Some(&sname) =
+                                                                                group_map.get(sgid)
+                                                                            else {
+                                                                                continue;
+                                                                            };
                                                                             format!(
-                                                                                "[{}] {}",
+                                                                                "[{}] {sname}",
                                                                                 tr(
                                                                                     lang,
                                                                                     "策略组",
                                                                                     "Group"
+                                                                                )
+                                                                            )
+                                                                        }
+                                                                        OutboundTarget::Chain(
+                                                                            cid,
+                                                                        ) => {
+                                                                            let Some(&ch) =
+                                                                                chain_map.get(cid)
+                                                                            else {
+                                                                                continue;
+                                                                            };
+                                                                            let incompat = ch
+                                                                                .referenced_node_ids()
+                                                                                .iter()
+                                                                                .any(|nid| {
+                                                                                    node_map
+                                                                                        .get(nid)
+                                                                                        .is_some_and(|n| {
+                                                                                            !is_node_compatible_with_core(
+                                                                                                n,
+                                                                                                active_core,
+                                                                                            )
+                                                                                        })
+                                                                                });
+                                                                            let mut s = format!(
+                                                                                "[{}] {}",
+                                                                                tr(
+                                                                                    lang,
+                                                                                    "链式",
+                                                                                    "Chain"
                                                                                 ),
-                                                                                sg.name
-                                                                            ),
-                                                                            checked,
-                                                                        ));
-                                                                    }
-                                                                }
-                                                                for mid in grp
-                                                                    .resolve_matching_nodes(
-                                                                        &store.bundle.nodes,
-                                                                    )
-                                                                    .into_iter()
-                                                                    .take(150)
-                                                                {
-                                                                    if let Some(&(name, badge)) =
-                                                                        node_map.get(&mid)
-                                                                    {
-                                                                        let tgt =
-                                                                            OutboundTarget::Node(
-                                                                                mid,
+                                                                                ch.name
                                                                             );
-                                                                        let checked = cur_sel
-                                                                            == Some(&tgt);
-                                                                        out.push((
-                                                                            tgt,
-                                                                            format!(
-                                                                                "{name} ({badge})"
-                                                                            ),
-                                                                            checked,
+                                                                            if incompat {
+                                                                                s.push_str(tr(
+                                                                                    lang,
+                                                                                    " [内核不兼容]",
+                                                                                    " [Incompatible]",
+                                                                                ));
+                                                                            }
+                                                                            s
+                                                                        }
+                                                                        OutboundTarget::Node(
+                                                                            mid,
+                                                                        ) => {
+                                                                            let Some(&n) =
+                                                                                node_map.get(mid)
+                                                                            else {
+                                                                                continue;
+                                                                            };
+                                                                            let mut s = format!(
+                                                                                "{} ({})",
+                                                                                n.name,
+                                                                                n.protocol_kind()
+                                                                                    .short_badge()
+                                                                            );
+                                                                            if !is_node_compatible_with_core(
+                                                                                n,
+                                                                                active_core,
+                                                                            ) {
+                                                                                s.push_str(tr(
+                                                                                    lang,
+                                                                                    " [内核不兼容]",
+                                                                                    " [Incompatible]",
+                                                                                ));
+                                                                            }
+                                                                            s
+                                                                        }
+                                                                        OutboundTarget::Direct => {
+                                                                            tr(
+                                                                                lang,
+                                                                                "物理网卡直连 (DIRECT)",
+                                                                                "Direct (DIRECT)",
+                                                                            )
+                                                                            .to_string()
+                                                                        }
+                                                                        OutboundTarget::Block => {
+                                                                            tr(
+                                                                                lang,
+                                                                                "拦截阻断 (REJECT)",
+                                                                                "Block (REJECT)",
+                                                                            )
+                                                                            .to_string()
+                                                                        }
+                                                                        OutboundTarget::DefaultOutbound => {
+                                                                            continue;
+                                                                        }
+                                                                    };
+                                                                    if explicit_none && checked {
+                                                                        label.push_str(tr(
+                                                                            lang,
+                                                                            " · 默认首位",
+                                                                            " · Default",
                                                                         ));
                                                                     }
-                                                                }
-                                                                if grp.include_direct {
-                                                                    let tgt =
-                                                                        OutboundTarget::Direct;
-                                                                    let checked =
-                                                                        cur_sel == Some(&tgt);
-                                                                    out.push((
-                                                                        tgt,
-                                                                        tr(
-                                                                            lang,
-                                                                            "物理网卡直连 (DIRECT)",
-                                                                            "Direct (DIRECT)",
-                                                                        )
-                                                                        .to_string(),
-                                                                        checked,
-                                                                    ));
-                                                                }
-                                                                if grp.include_reject {
-                                                                    let tgt =
-                                                                        OutboundTarget::Block;
-                                                                    let checked =
-                                                                        cur_sel == Some(&tgt);
-                                                                    out.push((
-                                                                        tgt,
-                                                                        tr(
-                                                                            lang,
-                                                                            "拦截阻断 (REJECT)",
-                                                                            "Block (REJECT)",
-                                                                        )
-                                                                        .to_string(),
-                                                                        checked,
-                                                                    ));
+                                                                    out.push((tgt, label, checked));
                                                                 }
                                                                 out
                                                             };
@@ -1800,7 +1938,7 @@ pub fn render_groups_subview(app: &CoreFlowApp, cx: &mut Context<CoreFlowApp>) -
                                                     ))
                                                     .with_kubai_hover(),
                                                 )
-                                                .when(!is_default, |el| {
+                                                .when(!is_default && !is_sub_disabled, |el| {
                                                     el.child(
                                                         Button::new(SharedString::from(format!(
                                                             "grp-default-{gid}"

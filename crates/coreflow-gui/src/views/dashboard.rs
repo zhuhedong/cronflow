@@ -9,13 +9,13 @@ use gpui_kit::*;
 
 use crate::app::CoreFlowApp;
 use crate::bridge::GuiCommand;
-use crate::i18n::{strings, tr};
+use crate::i18n::{UiLang, strings, tr};
 use crate::kubai::{KubaiHoverExt as _, KubaiIcon, KubaiIconName};
-use crate::store::{ActivePage, format_bytes, format_rate};
+use crate::store::{ActivePage, RulesTab, format_bytes, format_rate};
 use crate::views::ip_panel::render_ip_intel_panel;
 use crate::views::{
-    MONO_FONT, btn_icon, btn_icon_muted, btn_icon_primary, list_container, list_row, live_dot,
-    mono_tag, page_header_with_icon, section_bar_with_icon, status_pill, surface_card,
+    MONO_FONT, alert_banner, btn_icon, btn_icon_muted, btn_icon_primary, list_container, list_row,
+    live_dot, mono_tag, page_header_with_icon, section_bar_with_icon, status_pill, surface_card,
 };
 
 #[derive(Clone)]
@@ -31,8 +31,12 @@ pub fn render_dashboard(app: &CoreFlowApp, cx: &mut Context<CoreFlowApp>) -> imp
     let store = &app.store;
     let lang = store.ui_lang;
     let dict = strings(lang);
-    let active_core = store.bundle.runtime.active_core;
-    let engine_mode = store.bundle.runtime.engine_mode;
+    let active_core = store.effective_active_core();
+    let engine_mode = store.effective_engine_mode();
+    let effective_port = store.effective_mixed_port();
+    let effective_outbound = store.effective_default_outbound();
+    let mismatch_banner = store.runtime_mismatch_banner();
+    let whitelist_only = store.bundle.runtime.app_whitelist_only;
 
     let latest_tick = store.traffic_history.back();
     let down_rate = latest_tick.map(|t| t.down_bytes_per_sec).unwrap_or(0);
@@ -138,7 +142,7 @@ pub fn render_dashboard(app: &CoreFlowApp, cx: &mut Context<CoreFlowApp>) -> imp
             theme.primary,
             tr(lang, "活跃连接", "Active Sockets"),
             active_conns.to_string(),
-            format!("127.0.0.1:{}", store.bundle.runtime.mixed_port),
+            format!("127.0.0.1:{effective_port}"),
             cx,
         ))
         .child(stat_cell(
@@ -339,7 +343,7 @@ pub fn render_dashboard(app: &CoreFlowApp, cx: &mut Context<CoreFlowApp>) -> imp
 
     // Active outbound quick summary inside the right-hand instrument panel
     let mask = store.bundle.runtime.privacy_mask_hosts;
-    let exit_summary = match &store.bundle.runtime.default_outbound {
+    let exit_summary = match &effective_outbound {
         OutboundTarget::Node(nid) => store.bundle.nodes.iter().find(|n| n.id == *nid).map(|n| {
             let addr = if mask {
                 format!("{}:{}", mask_host(&n.server), n.port)
@@ -365,17 +369,32 @@ pub fn render_dashboard(app: &CoreFlowApp, cx: &mut Context<CoreFlowApp>) -> imp
                 .iter()
                 .find(|g| g.id == *gid)
                 .map(|g| {
-                    (
-                        g.name.clone(),
-                        Some(format!("{} 节点", g.members.len())),
-                        g.kind.display_name().to_string(),
-                    )
+                    let node_cnt = store.group_active_matching_nodes(g).len();
+                    let badge = match lang {
+                        UiLang::ZhCn => format!("{node_cnt} 节点"),
+                        UiLang::EnUs => format!("{node_cnt} nodes"),
+                    };
+                    let sub = match store.resolve_group_active_target(*gid) {
+                        Some(act) => format!(
+                            "{}  ·  {}: {}",
+                            g.kind.display_name(),
+                            tr(lang, "当前", "Active"),
+                            store.describe_target_short(&act)
+                        ),
+                        None => g.kind.display_name().to_string(),
+                    };
+                    (g.name.clone(), Some(badge), sub)
                 })
         }
         OutboundTarget::Chain(cid) => store.bundle.chains.iter().find(|c| c.id == *cid).map(|c| {
+            let hops = c.hop_len();
+            let badge = match lang {
+                UiLang::ZhCn => format!("{hops} 跳"),
+                UiLang::EnUs => format!("{hops} hops"),
+            };
             (
                 c.name.clone(),
-                Some(format!("{} 跳", c.hops.len())),
+                Some(badge),
                 tr(lang, "多跳串联代理链路", "Multi-hop proxy chain").to_string(),
             )
         }),
@@ -554,11 +573,60 @@ pub fn render_dashboard(app: &CoreFlowApp, cx: &mut Context<CoreFlowApp>) -> imp
 
     let ip_intel_section = render_ip_intel_panel(app, cx).into_any_element();
 
-    let needs_tun_privilege = matches!(engine_mode, EngineMode::UtunSplit | EngineMode::WinDivert)
-        && !store.capabilities.as_ref().is_some_and(|c| c.is_privileged);
+    let needs_tun_privilege =
+        (matches!(engine_mode, EngineMode::UtunSplit | EngineMode::WinDivert)
+            || store.unprivileged_mode_fallback)
+            && !store.capabilities.as_ref().is_some_and(|c| c.is_privileged);
     let missing_active_core = !store.cores.iter().any(|c| c.kind == active_core);
 
     let mut root = v_flex().gap_6().w_full().min_w_0().child(header);
+
+    if let Some(banner) = mismatch_banner {
+        root = root.child(alert_banner(banner, theme.danger, cx));
+    }
+
+    if whitelist_only {
+        root = root.child(
+            list_container(cx).child(
+                list_row(0, cx)
+                    .child(
+                        h_flex()
+                            .flex_1()
+                            .min_w(px(220.))
+                            .items_center()
+                            .gap_2p5()
+                            .child(status_pill(
+                                tr(lang, "应用白名单模式", "App Whitelist Active"),
+                                theme.warning,
+                            ))
+                            .child(
+                                div()
+                                    .flex_1()
+                                    .min_w_0()
+                                    .text_xs()
+                                    .text_color(theme.foreground)
+                                    .child(tr(
+                                        lang,
+                                        "当前已开启「仅代理白名单应用」：不在应用分流列表内的浏览器或其他进程将全部走物理网卡直连。",
+                                        "App Whitelist Mode is enabled: processes not explicitly listed in App Rules bypass the proxy via Direct.",
+                                    )),
+                            ),
+                    )
+                    .child(
+                        Button::new("dash-jump-app-whitelist")
+                            .xsmall()
+                            .outline()
+                            .label(tr(lang, "查看应用规则", "App Rules"))
+                            .on_click(cx.listener(|this, _, _, cx| {
+                                this.store.active_page = ActivePage::Rules;
+                                this.store.rules_tab = RulesTab::Apps;
+                                cx.notify();
+                            }))
+                            .with_kubai_hover(),
+                    ),
+            ),
+        );
+    }
 
     if needs_tun_privilege || missing_active_core {
         let mut setup_rows = list_container(cx);

@@ -1,7 +1,7 @@
 use std::collections::HashMap;
 use std::ops::Range;
 
-use coreflow_ir::{CoreKind, NodeId, OutboundTarget};
+use coreflow_ir::{CoreKind, GroupId, NodeId, OutboundTarget};
 use gpui_kit::base::Scrollbar;
 use gpui_kit::component::button::{Button, ButtonVariants as _};
 use gpui_kit::component::input::Input;
@@ -289,11 +289,21 @@ pub fn render_chains(app: &CoreFlowApp, cx: &mut Context<CoreFlowApp>) -> impl I
                                     let node = &this.store.bundle.nodes[idx];
                                     let nid = node.id;
                                     let already = this.store.selected_chain_draft.contains(&nid);
-                                    let label = format!(
-                                        "+ {} [{}]",
-                                        node.name,
-                                        node.protocol_kind().short_badge()
-                                    );
+                                    let sub_dis = this.store.is_node_in_disabled_sub(nid);
+                                    let label = if sub_dis {
+                                        format!(
+                                            "{} [{} · {}]",
+                                            node.name,
+                                            node.protocol_kind().short_badge(),
+                                            tr(this.store.ui_lang, "已禁用", "Disabled")
+                                        )
+                                    } else {
+                                        format!(
+                                            "+ {} [{}]",
+                                            node.name,
+                                            node.protocol_kind().short_badge()
+                                        )
+                                    };
                                     row_el = row_el.child(
                                         div().flex_1().min_w_0().overflow_hidden().child(
                                             Button::new(SharedString::from(format!(
@@ -303,9 +313,11 @@ pub fn render_chains(app: &CoreFlowApp, cx: &mut Context<CoreFlowApp>) -> impl I
                                             .outline()
                                             .w_full()
                                             .label(label)
-                                            .disabled(already)
+                                            .disabled(already || sub_dis)
                                             .on_click(cx.listener(move |this, _, _, cx| {
-                                                if !this.store.selected_chain_draft.contains(&nid) {
+                                                if !this.store.selected_chain_draft.contains(&nid)
+                                                    && !this.store.is_node_in_disabled_sub(nid)
+                                                {
                                                     this.store.selected_chain_draft.push(nid);
                                                     cx.notify();
                                                 }
@@ -336,6 +348,13 @@ pub fn render_chains(app: &CoreFlowApp, cx: &mut Context<CoreFlowApp>) -> impl I
         .iter()
         .map(|n| (n.id, n.name.as_str()))
         .collect();
+    let group_names: HashMap<GroupId, &str> = store
+        .bundle
+        .proxy_groups
+        .iter()
+        .map(|g| (g.id, g.name.as_str()))
+        .collect();
+    let effective_exit = store.effective_default_outbound();
     let mut chains_list = list_container(cx);
     if store.bundle.chains.is_empty() {
         chains_list = chains_list.child(empty_state_row(
@@ -346,20 +365,33 @@ pub fn render_chains(app: &CoreFlowApp, cx: &mut Context<CoreFlowApp>) -> impl I
         chains_list =
             chains_list.children(store.bundle.chains.iter().enumerate().map(|(idx, chain)| {
                 let cid = chain.id;
-                let is_default =
-                    store.bundle.runtime.default_outbound == OutboundTarget::Chain(cid);
+                let is_disabled_chain = store.is_chain_disabled(cid);
+                let is_default = effective_exit == OutboundTarget::Chain(cid);
                 let is_this_editing = store.editing_chain_id == Some(cid);
                 let chain_ms = store.chain_latencies.get(&cid).copied().flatten();
                 let missing_lbl = tr(lang, "缺失节点", "Missing Node");
+                let missing_grp_lbl = tr(lang, "[缺失策略组]", "[Missing Group]");
                 let hop_path = chain
-                    .hops
-                    .iter()
-                    .map(|hid| node_names.get(hid).copied().unwrap_or(missing_lbl))
+                    .effective_hop_targets()
+                    .into_iter()
+                    .map(|hop| match hop {
+                        OutboundTarget::Node(hid) => node_names
+                            .get(&hid)
+                            .copied()
+                            .unwrap_or(missing_lbl)
+                            .to_string(),
+                        OutboundTarget::Group(gid) => group_names
+                            .get(&gid)
+                            .map(|gn| format!("[{}] {gn}", tr(lang, "策略组", "Group")))
+                            .unwrap_or_else(|| missing_grp_lbl.to_string()),
+                        other => store.describe_target_short(&other),
+                    })
                     .collect::<Vec<_>>()
                     .join("  →  ");
+                let hop_count = chain.hop_len();
                 let hop_badge = match lang {
-                    UiLang::ZhCn => format!("{} 跳", chain.hops.len()),
-                    UiLang::EnUs => format!("{} hops", chain.hops.len()),
+                    UiLang::ZhCn => format!("{hop_count} 跳"),
+                    UiLang::EnUs => format!("{hop_count} hops"),
                 };
 
                 list_row(idx, cx)
@@ -369,7 +401,9 @@ pub fn render_chains(app: &CoreFlowApp, cx: &mut Context<CoreFlowApp>) -> impl I
                             .flex_1()
                             .items_center()
                             .gap_3()
-                            .child(live_dot(if is_default {
+                            .child(live_dot(if is_disabled_chain {
+                                theme.warning
+                            } else if is_default {
                                 theme.success
                             } else {
                                 theme.border
@@ -392,6 +426,12 @@ pub fn render_chains(app: &CoreFlowApp, cx: &mut Context<CoreFlowApp>) -> impl I
                                                     .child(chain.name.clone()),
                                             )
                                             .child(mono_tag(hop_badge, cx))
+                                            .when(is_disabled_chain, |el| {
+                                                el.child(status_pill(
+                                                    tr(lang, "含已禁用订阅", "Sub Disabled"),
+                                                    theme.warning,
+                                                ))
+                                            })
                                             .child(latency_text(chain_ms, cx))
                                             .when(is_this_editing, |el| {
                                                 el.child(status_pill(
@@ -455,7 +495,7 @@ pub fn render_chains(app: &CoreFlowApp, cx: &mut Context<CoreFlowApp>) -> impl I
                                     }))
                                     .with_kubai_hover(),
                             )
-                            .when(!is_default, |el| {
+                            .when(!is_default && !is_disabled_chain, |el| {
                                 el.child(
                                     Button::new(SharedString::from(format!("chain-default-{cid}")))
                                         .xsmall()

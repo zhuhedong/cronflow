@@ -71,31 +71,63 @@ where
 
             let (groups, nodes, chains) = {
                 let store = &app_entity.read(cx).store;
+                let dis_suffix = tr(lang, " [订阅已禁用]", " [Sub Disabled]");
                 let groups: Vec<_> = store
                     .bundle
                     .proxy_groups
                     .iter()
+                    .filter(|g| {
+                        !store.is_group_in_disabled_sub(g.id)
+                            || cur_target == OutboundTarget::Group(g.id)
+                    })
                     .map(|g| {
+                        let resolved_cnt = store.group_active_matching_nodes(g).len()
+                            + g.sub_groups.len()
+                            + g.chains.len();
+                        let mut name = g.name.clone();
+                        if store.is_group_in_disabled_sub(g.id) {
+                            name.push_str(dis_suffix);
+                        }
                         (
                             g.id,
-                            g.name.clone(),
+                            name,
                             proxy_group_kind_label(lang, g.kind),
-                            g.members.len() + g.sub_groups.len(),
+                            resolved_cnt,
                         )
                     })
                     .collect();
-                let nodes: Vec<_> = store
+                let mut nodes: Vec<_> = store
                     .bundle
                     .nodes
                     .iter()
+                    .filter(|n| !store.is_node_in_disabled_sub(n.id))
                     .take(200)
                     .map(|n| (n.id, n.name.clone(), n.protocol_kind().short_badge()))
                     .collect();
+                if let OutboundTarget::Node(cur_nid) = cur_target
+                    && !nodes.iter().any(|(id, _, _)| *id == cur_nid)
+                    && let Some(n) = store.bundle.nodes.iter().find(|n| n.id == cur_nid)
+                {
+                    let mut name = n.name.clone();
+                    if store.is_node_in_disabled_sub(n.id) {
+                        name.push_str(dis_suffix);
+                    }
+                    nodes.push((n.id, name, n.protocol_kind().short_badge()));
+                }
                 let chains: Vec<_> = store
                     .bundle
                     .chains
                     .iter()
-                    .map(|c| (c.id, c.name.clone(), c.hops.len()))
+                    .filter(|c| {
+                        !store.is_chain_disabled(c.id) || cur_target == OutboundTarget::Chain(c.id)
+                    })
+                    .map(|c| {
+                        let mut name = c.name.clone();
+                        if store.is_chain_disabled(c.id) {
+                            name.push_str(dis_suffix);
+                        }
+                        (c.id, name, c.hop_len())
+                    })
                     .collect();
                 (groups, nodes, chains)
             };

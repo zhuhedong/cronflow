@@ -12,11 +12,12 @@ use gpui_kit::*;
 
 use crate::i18n::{UiLang, strings, tr};
 use crate::kubai::{KubaiHoverExt as _, KubaiIcon, KubaiIconName};
-use crate::store::{ActivePage, AppStore, NodesTab, format_rate_compact};
+use crate::store::{ActivePage, AppStore, NodesTab, RulesTab, format_rate_compact};
 use crate::views::node_editor::{NodeEditorState, render_node_editor_drawer};
 use crate::views::{
     MONO_FONT, chains::render_chains, dashboard::render_dashboard, live_dot,
     monitor::render_monitor, nodes::render_nodes, rules::render_rules, settings::render_settings,
+    status_pill,
 };
 
 gpui_kit::actions!(
@@ -762,11 +763,12 @@ impl CoreFlowApp {
         let store = &self.store;
         let lang = store.ui_lang;
         let dict = strings(lang);
-        let is_running = store.service_status.state == ProxyRunState::Running;
+        let proxy_state = store.service_status.state;
+        let is_running = proxy_state == ProxyRunState::Running;
         let app_entity = cx.entity().clone();
         let app_entity_mode = cx.entity().clone();
 
-        let (dot_color, state_label) = match store.service_status.state {
+        let (dot_color, state_label) = match proxy_state {
             ProxyRunState::Running => (theme.success, dict.status_running),
             ProxyRunState::Starting => (theme.warning, dict.status_starting),
             ProxyRunState::Stopping => (theme.warning, tr(lang, "停止中", "Stopping")),
@@ -776,7 +778,7 @@ impl CoreFlowApp {
         };
 
         let routing_modes = RoutingMode::all();
-        let active_routing_mode = store.bundle.runtime.routing_mode;
+        let active_routing_mode = store.effective_routing_mode();
         let selected_routing_idx = routing_modes
             .iter()
             .position(|m| *m == active_routing_mode)
@@ -796,8 +798,8 @@ impl CoreFlowApp {
             .child(Tab::new().label(tr(lang, "全局", "Global")))
             .child(Tab::new().label(tr(lang, "直连", "Direct")));
 
-        let active_core = store.bundle.runtime.active_core;
-        let active_mode = store.bundle.runtime.engine_mode;
+        let active_core = store.effective_active_core();
+        let active_mode = store.effective_engine_mode();
         let mode_short = match active_mode {
             EngineMode::UtunSplit => {
                 if cfg!(target_os = "macos") {
@@ -810,8 +812,10 @@ impl CoreFlowApp {
             EngineMode::NeAppProxy => dict.engine_ne,
             EngineMode::WinDivert => tr(lang, "Wintun 进程分流", "Wintun Split"),
         };
-        let current_outbound = store.bundle.runtime.default_outbound.clone();
-        let outbound_label = store.describe_target(&current_outbound);
+        let current_outbound = store.effective_default_outbound();
+        let outbound_label = store.describe_target_with_resolution(&current_outbound);
+        let mismatch_banner = store.runtime_mismatch_banner();
+        let whitelist_only = store.bundle.runtime.app_whitelist_only;
 
         let latest_tick = store.traffic_history.back();
         let down_rate = latest_tick.map(|t| t.down_bytes_per_sec).unwrap_or(0);
@@ -866,31 +870,59 @@ impl CoreFlowApp {
 
                 let (groups_menu, nodes_menu, chains_menu) = {
                     let store = &app_entity.read(cx).store;
+                    let dis_suffix = tr(lang, " [订阅已禁用]", " [Sub Disabled]");
                     let groups_menu: Vec<_> = store
                         .bundle
                         .proxy_groups
                         .iter()
+                        .filter(|g| {
+                            !store.is_group_in_disabled_sub(g.id)
+                                || current_outbound == OutboundTarget::Group(g.id)
+                        })
                         .map(|g| {
-                            (
-                                g.id,
-                                g.name.clone(),
-                                g.kind.display_name(),
-                                g.members.len() + g.sub_groups.len(),
-                            )
+                            let resolved_cnt = store.group_active_matching_nodes(g).len()
+                                + g.sub_groups.len()
+                                + g.chains.len();
+                            let mut name = g.name.clone();
+                            if store.is_group_in_disabled_sub(g.id) {
+                                name.push_str(dis_suffix);
+                            }
+                            (g.id, name, g.kind.display_name(), resolved_cnt)
                         })
                         .collect();
-                    let nodes_menu: Vec<_> = store
+                    let mut nodes_menu: Vec<_> = store
                         .bundle
                         .nodes
                         .iter()
+                        .filter(|n| !store.is_node_in_disabled_sub(n.id))
                         .take(200)
                         .map(|n| (n.id, n.name.clone(), n.protocol_kind().short_badge()))
                         .collect();
+                    if let OutboundTarget::Node(cur_nid) = current_outbound
+                        && !nodes_menu.iter().any(|(id, _, _)| *id == cur_nid)
+                        && let Some(n) = store.bundle.nodes.iter().find(|n| n.id == cur_nid)
+                    {
+                        let mut name = n.name.clone();
+                        if store.is_node_in_disabled_sub(n.id) {
+                            name.push_str(dis_suffix);
+                        }
+                        nodes_menu.push((n.id, name, n.protocol_kind().short_badge()));
+                    }
                     let chains_menu: Vec<_> = store
                         .bundle
                         .chains
                         .iter()
-                        .map(|c| (c.id, c.name.clone(), c.hops.len()))
+                        .filter(|c| {
+                            !store.is_chain_disabled(c.id)
+                                || current_outbound == OutboundTarget::Chain(c.id)
+                        })
+                        .map(|c| {
+                            let mut name = c.name.clone();
+                            if store.is_chain_disabled(c.id) {
+                                name.push_str(dis_suffix);
+                            }
+                            (c.id, name, c.hop_len())
+                        })
                         .collect();
                     (groups_menu, nodes_menu, chains_menu)
                 };
@@ -942,16 +974,18 @@ impl CoreFlowApp {
                     for (cid, name, hops) in chains_menu {
                         let selected = current_outbound == OutboundTarget::Chain(cid);
                         let ent = app_entity.clone();
-                        menu = menu.item(
-                            PopupMenuItem::new(format!("{name}  [{hops} 跳]"))
-                                .checked(selected)
-                                .on_click(move |_, _, cx| {
-                                    ent.update(cx, |this, cx| {
-                                        this.store.set_default_outbound(OutboundTarget::Chain(cid));
-                                        cx.notify();
-                                    });
-                                }),
-                        );
+                        let hop_lbl = match lang {
+                            UiLang::ZhCn => format!("{name}  [{hops} 跳]"),
+                            UiLang::EnUs => format!("{name}  [{hops} hops]"),
+                        };
+                        menu = menu.item(PopupMenuItem::new(hop_lbl).checked(selected).on_click(
+                            move |_, _, cx| {
+                                ent.update(cx, |this, cx| {
+                                    this.store.set_default_outbound(OutboundTarget::Chain(cid));
+                                    cx.notify();
+                                });
+                            },
+                        ));
                     }
                 }
                 menu
@@ -1101,7 +1135,39 @@ impl CoreFlowApp {
                     .child(div().text_xs().text_color(theme.border).child("/"))
                     .child(outbound_dropdown.with_kubai_hover())
                     .child(div().text_xs().text_color(theme.border).child("/"))
-                    .child(core_mode_dropdown.with_kubai_hover()),
+                    .child(core_mode_dropdown.with_kubai_hover())
+                    .when(whitelist_only, |el| {
+                        el.child(
+                            div()
+                                .id("strip-app-whitelist-pill")
+                                .cursor_pointer()
+                                .on_click(cx.listener(|this, _, _, cx| {
+                                    this.store.active_page = ActivePage::Rules;
+                                    this.store.rules_tab = RulesTab::Apps;
+                                    cx.notify();
+                                }))
+                                .child(status_pill(
+                                    tr(lang, "仅应用白名单", "App Whitelist"),
+                                    theme.warning,
+                                )),
+                        )
+                    })
+                    .when_some(mismatch_banner, |el, banner| {
+                        el.child(
+                            Button::new("strip-runtime-mismatch")
+                                .xsmall()
+                                .ghost()
+                                .tooltip(banner)
+                                .child(status_pill(
+                                    tr(lang, "配置未同步", "Out of Sync"),
+                                    theme.danger,
+                                ))
+                                .on_click(cx.listener(|this, _, _, cx| {
+                                    this.store.active_page = ActivePage::Dashboard;
+                                    cx.notify();
+                                })),
+                        )
+                    }),
             )
             .child(
                 h_flex()
@@ -1145,10 +1211,23 @@ impl CoreFlowApp {
                             .with_kubai_hover(),
                     )
                     .child({
-                        let icon = if is_running {
+                        let is_stopped = proxy_state == ProxyRunState::Stopped;
+                        let (btn_label, icon_color) = match proxy_state {
+                            ProxyRunState::Stopped => (dict.action_start_proxy, theme.primary),
+                            ProxyRunState::Starting => {
+                                (tr(lang, "取消启动", "Cancel Start"), theme.warning)
+                            }
+                            ProxyRunState::Stopping => {
+                                (tr(lang, "停止中...", "Stopping..."), theme.muted_foreground)
+                            }
+                            ProxyRunState::Running
+                            | ProxyRunState::Reconciling
+                            | ProxyRunState::Degraded => (dict.action_stop_proxy, theme.danger),
+                        };
+                        let icon = if !is_stopped {
                             KubaiIcon::new("ico-global-proxy-toggle", KubaiIconName::Stop)
                                 .size(px(13.5))
-                                .color(theme.danger)
+                                .color(icon_color)
                                 .surface(theme.background)
                                 .pulse_key(2)
                         } else {
@@ -1160,16 +1239,12 @@ impl CoreFlowApp {
                         let btn = Button::new("global-toggle-proxy")
                             .small()
                             .child(icon)
-                            .child(if is_running {
-                                dict.action_stop_proxy
-                            } else {
-                                dict.action_start_proxy
-                            })
+                            .child(btn_label)
                             .on_click(cx.listener(|this, _, _, cx| {
                                 this.store.toggle_proxy();
                                 cx.notify();
                             }));
-                        if is_running {
+                        if !is_stopped {
                             btn.outline().with_kubai_hover()
                         } else {
                             btn.primary().with_kubai_hover()
@@ -1362,7 +1437,7 @@ impl Render for CoreFlowApp {
                                         .text_color(theme.muted_foreground)
                                         .child(format!(
                                             "127.0.0.1:{}",
-                                            self.store.bundle.runtime.mixed_port
+                                            self.store.effective_mixed_port()
                                         )),
                                 )
                                 .child(

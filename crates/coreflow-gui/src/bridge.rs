@@ -13,14 +13,15 @@ use coreflow_ir::DEFAULT_MACOS_SOCKET_PATH;
 use coreflow_ir::DEFAULT_WINDOWS_PIPE_NAME;
 use coreflow_ir::{
     AppUpdateStatus, AuditSnapshot, ChainId, CompiledConfigPreview, CoreBinary, CoreFlowStore,
-    CoreKind, EncryptedBackupFile, FetchedSubscription, GroupId, IPC_PROTOCOL_VERSION,
-    InstalledAppInfo, IpIntelReport, IpcEvent, IpcFrame, IpcRequest, IpcResponseData, IpcResult,
-    MAX_IPC_FRAME_BYTES, MAX_PROXY_PROVIDERS, MitmCaInfo, NetworkGuardStatus, NodeId,
-    OutboundTarget, ProbeResult, RuleProvider, RunningProcessInfo, ServiceCapabilities,
-    ServiceStatus, SubId, SubStorePipeline, SubscriptionImportMode, UnifiedIrBundle, WebDavConfig,
-    WebDavSyncDirection, WebDavSyncResult, apply_substore_pipeline, finalize_subscription,
-    normalize_ruleset_format, parse_subscription_payload, parse_subscription_topology,
-    sanitize_ruleset_stem,
+    CoreKind, EncryptedBackupFile, EngineMode, FetchedSubscription, GroupId,
+    HANDLED_BY_CLIENT_CODE, IPC_PROTOCOL_VERSION, InstalledAppInfo, IpIntelReport, IpcEvent,
+    IpcFrame, IpcRequest, IpcResponseData, IpcResult, MAX_IPC_FRAME_BYTES, MAX_PROXY_PROVIDERS,
+    MitmCaInfo, NetworkGuardStatus, NodeId, OutboundTarget, ProbeResult, RuleProvider,
+    RunningProcessInfo, ServiceCapabilities, ServiceStatus, SubId, SubStorePipeline,
+    SubscriptionImportMode, UnifiedIrBundle, WebDavConfig, WebDavSyncDirection, WebDavSyncResult,
+    apply_substore_pipeline, finalize_subscription, normalize_ruleset_format,
+    parse_subscription_payload, parse_subscription_topology, sanitize_ruleset_stem,
+    select_first_usable_node,
 };
 use futures::{SinkExt, StreamExt};
 use tokio::io::{AsyncRead, AsyncWrite};
@@ -61,10 +62,20 @@ pub enum GuiCommand {
         payload_json: String,
         backup_password: Zeroizing<String>,
     },
-    StartProxy(Box<UnifiedIrBundle>),
-    ReloadProxy(Box<UnifiedIrBundle>),
-    ReloadProxyImmediate(Box<UnifiedIrBundle>),
+    StartProxy {
+        bundle_gen: u64,
+        bundle: Box<UnifiedIrBundle>,
+    },
+    ReloadProxy {
+        bundle_gen: u64,
+        bundle: Box<UnifiedIrBundle>,
+    },
+    ReloadProxyImmediate {
+        bundle_gen: u64,
+        bundle: Box<UnifiedIrBundle>,
+    },
     SelectProxyGroup {
+        bundle_gen: u64,
         group_id: GroupId,
         target: OutboundTarget,
         bundle: Option<Box<UnifiedIrBundle>>,
@@ -82,6 +93,7 @@ pub enum GuiCommand {
         bundle: Option<Box<UnifiedIrBundle>>,
         node_ids: Vec<NodeId>,
         chain_ids: Vec<ChainId>,
+        tcping_targets: Vec<(NodeId, String, u16)>,
         test_url: String,
     },
     ListCores,
@@ -159,6 +171,14 @@ pub enum BridgeMessage {
     Connected(ServiceCapabilities),
     Disconnected(String),
     StatusUpdated(ServiceStatus),
+    ProxyConfigApplied {
+        bundle_gen: u64,
+        status: ServiceStatus,
+    },
+    ProxyConfigFailed {
+        code: String,
+        message: String,
+    },
     CoresUpdated(Vec<CoreBinary>),
     CoreInstalled(CoreBinary),
     ProbeResults(Vec<ProbeResult>),
@@ -231,6 +251,25 @@ impl IpcBridgeHandle {
 
     pub fn was_user_daemon_autostarted(&self) -> bool {
         self.user_daemon_autostarted.load(Ordering::Relaxed)
+    }
+
+    #[cfg(test)]
+    pub fn new_for_test() -> (
+        Self,
+        flume::Receiver<GuiCommand>,
+        flume::Sender<BridgeMessage>,
+    ) {
+        let (cmd_tx, cmd_rx) = flume::unbounded::<GuiCommand>();
+        let (msg_tx, msg_rx) = flume::unbounded::<BridgeMessage>();
+        (
+            Self {
+                cmd_tx,
+                msg_rx,
+                user_daemon_autostarted: Arc::new(AtomicBool::new(false)),
+            },
+            cmd_rx,
+            msg_tx,
+        )
     }
 }
 
@@ -312,26 +351,53 @@ pub fn discover_offline_ruleset_paths(providers: &[RuleProvider]) -> HashMap<Str
     map
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum DaemonEndpointKind {
+    Privileged,
+    User,
+}
+
 #[cfg(unix)]
-fn candidate_socket_paths(skip_privileged: bool) -> Vec<PathBuf> {
+fn candidate_socket_paths(skip_privileged: bool) -> Vec<(PathBuf, DaemonEndpointKind)> {
     let mut paths = Vec::new();
     if !skip_privileged {
-        paths.push(PathBuf::from(DEFAULT_MACOS_SOCKET_PATH));
-        paths.push(PathBuf::from("/run/coreflow/service.sock"));
+        paths.push((
+            PathBuf::from(DEFAULT_MACOS_SOCKET_PATH),
+            DaemonEndpointKind::Privileged,
+        ));
+        paths.push((
+            PathBuf::from("/run/coreflow/service.sock"),
+            DaemonEndpointKind::Privileged,
+        ));
     }
     if let Some(data_dir) = dirs::data_dir() {
-        paths.push(data_dir.join("CoreFlow/service/run/service.sock"));
+        paths.push((
+            data_dir.join("CoreFlow/service/run/service.sock"),
+            DaemonEndpointKind::User,
+        ));
     }
     paths
 }
 
 #[cfg(unix)]
-async fn connect_daemon(skip_privileged: bool) -> Option<(UnixStream, Option<String>)> {
-    for path in candidate_socket_paths(skip_privileged) {
+fn privileged_endpoint_present() -> bool {
+    Path::new(DEFAULT_MACOS_SOCKET_PATH).exists()
+        || Path::new("/run/coreflow/service.sock").exists()
+}
+
+#[cfg(unix)]
+async fn connect_daemon(
+    skip_privileged: bool,
+    allow_user: bool,
+) -> Option<(UnixStream, Option<String>, DaemonEndpointKind)> {
+    for (path, kind) in candidate_socket_paths(skip_privileged) {
+        if !allow_user && kind == DaemonEndpointKind::User {
+            continue;
+        }
         if path.exists()
             && let Ok(stream) = UnixStream::connect(&path).await
         {
-            return Some((stream, None));
+            return Some((stream, None, kind));
         }
     }
     None
@@ -469,33 +535,53 @@ async fn open_windows_pipe_with_retries(
 }
 
 #[cfg(windows)]
+fn privileged_endpoint_present() -> bool {
+    coreflow_ir::winsec::scm_service_running_pid(coreflow_ir::WINDOWS_SCM_SERVICE_NAME).is_some()
+}
+
+#[cfg(windows)]
 async fn connect_daemon(
     skip_privileged: bool,
+    allow_user: bool,
 ) -> Option<(
     tokio::net::windows::named_pipe::NamedPipeClient,
     Option<String>,
+    DaemonEndpointKind,
 )> {
     if !skip_privileged
         && let Some(client) = open_windows_pipe_with_retries(DEFAULT_WINDOWS_PIPE_NAME).await
     {
         match windows_pipe_server_kind(&client) {
             Some(WindowsPipeServer::PrivilegedService) => {
-                return Some((client, read_windows_privileged_ipc_token()));
+                return Some((
+                    client,
+                    read_windows_privileged_ipc_token(),
+                    DaemonEndpointKind::Privileged,
+                ));
             }
-            Some(WindowsPipeServer::CurrentUser) => {
+            Some(WindowsPipeServer::CurrentUser) if allow_user => {
                 let tok = read_windows_privileged_ipc_token().or_else(read_windows_user_ipc_token);
-                return Some((client, tok));
+                return Some((client, tok, DaemonEndpointKind::User));
             }
+            Some(WindowsPipeServer::CurrentUser) => {}
             None => {
                 tracing::warn!("Refusing a CoreFlow pipe served by an untrusted process");
             }
         }
     }
 
+    if !allow_user {
+        return None;
+    }
+
     let user_pipe = coreflow_ir::winsec::windows_user_pipe_name();
     if let Some(client) = open_windows_pipe_with_retries(&user_pipe).await {
         if windows_pipe_server_kind(&client) == Some(WindowsPipeServer::CurrentUser) {
-            return Some((client, read_windows_user_ipc_token()));
+            return Some((
+                client,
+                read_windows_user_ipc_token(),
+                DaemonEndpointKind::User,
+            ));
         }
         tracing::warn!("Refusing a user-mode CoreFlow pipe served by another account");
     }
@@ -560,9 +646,12 @@ async fn bridge_loop(
     let mut backoff_secs = 1u64;
     let mut autostart_attempted = false;
     let mut was_disconnected = false;
-    // After the privileged daemon refuses this client (e.g. a rebuilt or upgraded GUI that was not
-    // re-authorized), prefer the user-mode daemon for a while instead of hammering the root socket.
-    let mut privileged_blocked_until: Option<tokio::time::Instant> = None;
+    // When a running privileged daemon refuses this client (`CLIENT_NOT_AUTHORIZED`, version
+    // mismatch, or rebuilt binary), NEVER spawn a conflicting second user-mode `coreflow-service`
+    // while the root service may still own TUN / SystemProxy / ports. Instead stay offline and
+    // instruct the user to re-authorize the privileged service.
+    let mut privileged_rejected_until: Option<tokio::time::Instant> = None;
+    let mut privileged_auth_rejected = false;
     let (reconnect_tx, mut reconnect_rx) = mpsc::channel::<()>(4);
     let setup_in_flight = Arc::new(AtomicBool::new(false));
 
@@ -573,14 +662,25 @@ async fn bridge_loop(
         if reconnect_rx.try_recv().is_ok() {
             while reconnect_rx.try_recv().is_ok() {}
             autostart_attempted = false;
-            privileged_blocked_until = None;
+            privileged_rejected_until = None;
+            privileged_auth_rejected = false;
             backoff_secs = 1;
         }
+        if privileged_auth_rejected && !privileged_endpoint_present() {
+            // Privileged service was uninstalled externally; allow user-mode fallback again.
+            privileged_auth_rejected = false;
+            privileged_rejected_until = None;
+            autostart_attempted = false;
+        }
         let skip_privileged =
-            privileged_blocked_until.is_some_and(|until| tokio::time::Instant::now() < until);
+            privileged_rejected_until.is_some_and(|until| tokio::time::Instant::now() < until);
+        let allow_user = !privileged_auth_rejected;
 
-        let mut connection = connect_daemon(skip_privileged).await;
-        if connection.is_none() && !autostart_attempted && !setup_in_flight.load(Ordering::Relaxed)
+        let mut connection = connect_daemon(skip_privileged, allow_user).await;
+        if connection.is_none()
+            && allow_user
+            && !autostart_attempted
+            && !setup_in_flight.load(Ordering::Relaxed)
         {
             autostart_attempted = true;
             let started =
@@ -590,11 +690,11 @@ async fn bridge_loop(
             if started {
                 user_daemon_autostarted.store(true, Ordering::Relaxed);
                 tokio::time::sleep(Duration::from_millis(450)).await;
-                connection = connect_daemon(skip_privileged).await;
+                connection = connect_daemon(skip_privileged, allow_user).await;
             }
         }
 
-        let Some((stream, dev_token)) = connection else {
+        let Some((stream, dev_token, endpoint_kind)) = connection else {
             if !was_disconnected {
                 was_disconnected = true;
                 let _ = msg_tx.send(BridgeMessage::Disconnected(
@@ -619,7 +719,8 @@ async fn bridge_loop(
                 OfflineWait::Shutdown => return,
                 OfflineWait::ReconnectNow => {
                     autostart_attempted = false;
-                    privileged_blocked_until = None;
+                    privileged_rejected_until = None;
+                    privileged_auth_rejected = false;
                     backoff_secs = 1;
                     continue;
                 }
@@ -631,6 +732,10 @@ async fn bridge_loop(
 
         backoff_secs = 1;
         was_disconnected = false;
+        if endpoint_kind == DaemonEndpointKind::Privileged {
+            privileged_auth_rejected = false;
+            privileged_rejected_until = None;
+        }
         match run_connected_session(
             stream,
             dev_token,
@@ -648,18 +753,25 @@ async fn bridge_loop(
                 // Allow auto-starting user-mode daemon right after uninstalling privileged daemon,
                 // and retry a freshly (re)installed privileged daemon immediately.
                 autostart_attempted = false;
-                privileged_blocked_until = None;
+                privileged_rejected_until = None;
+                privileged_auth_rejected = false;
             }
             Ok(SessionExit::Rejected(reason)) => {
-                let first_rejection = privileged_blocked_until.is_none();
-                privileged_blocked_until =
-                    Some(tokio::time::Instant::now() + Duration::from_secs(120));
-                autostart_attempted = false;
+                let first_rejection = !privileged_auth_rejected;
+                if endpoint_kind == DaemonEndpointKind::Privileged {
+                    privileged_auth_rejected = true;
+                }
+                privileged_rejected_until =
+                    Some(tokio::time::Instant::now() + Duration::from_secs(15));
                 was_disconnected = true;
-                let _ = msg_tx.send(BridgeMessage::Disconnected(reason.clone()));
+                let guidance = coreflow_ir::trf!(
+                    "{reason}（检测到系统提权守护服务已运行但未授权当前客户端，为避免双守护进程端口/路由冲突已禁止拉起普通用户守护进程；请在「设置」或「总览」重新执行一键授权）",
+                    "{reason} (The privileged system service is active and rejected this client; refusing to start a conflicting user-mode daemon — please re-authorize the service in Settings or Dashboard)"
+                );
+                let _ = msg_tx.send(BridgeMessage::Disconnected(guidance.clone()));
                 if first_rejection {
                     let _ = msg_tx.send(BridgeMessage::Notice {
-                        message: reason,
+                        message: guidance,
                         is_error: true,
                     });
                 }
@@ -731,6 +843,12 @@ async fn handle_client_side_command(
                 msg_tx,
             )
             .await;
+        }
+        GuiCommand::RefreshRuleProviders {
+            providers,
+            mirror_prefix,
+        } => {
+            refresh_rule_providers_locally(providers, mirror_prefix, proxy_port, msg_tx).await;
         }
         other => handle_offline_command(other, msg_tx).await,
     }
@@ -1142,8 +1260,17 @@ async fn handle_offline_command(cmd: GuiCommand, msg_tx: &flume::Sender<BridgeMe
         } => {
             let res = tokio::task::spawn_blocking(move || {
                 let local_ruleset_paths = discover_offline_ruleset_paths(&bundle.rule_providers);
+                let tun_enabled = bundle.runtime.tun_enabled;
+                let engine_mode = bundle.runtime.engine_mode;
+                let use_dynamic = target_core == CoreKind::Xray
+                    || (tun_enabled
+                        && ((engine_mode == EngineMode::UtunSplit
+                            && target_core == CoreKind::Xray)
+                            || engine_mode == EngineMode::WinDivert))
+                    || engine_mode == EngineMode::NeAppProxy;
                 let opts = coreflow_adapter::CompileOptions {
                     local_ruleset_paths,
+                    use_dynamic_inbound_mapping: use_dynamic,
                     ..coreflow_adapter::CompileOptions::default()
                 };
                 coreflow_adapter::compile_bundle(&bundle, target_core, &opts)
@@ -1198,15 +1325,17 @@ async fn handle_offline_command(cmd: GuiCommand, msg_tx: &flume::Sender<BridgeMe
                 is_error: true,
             });
         }
-        GuiCommand::StartProxy(_)
-        | GuiCommand::ReloadProxy(_)
-        | GuiCommand::ReloadProxyImmediate(_)
+        GuiCommand::StartProxy { .. }
+        | GuiCommand::ReloadProxy { .. }
+        | GuiCommand::ReloadProxyImmediate { .. }
         | GuiCommand::StopProxy => {
-            let _ = msg_tx.send(BridgeMessage::Notice {
-                message:
-                    "守护服务 coreflow-service 未启动，请先运行 coreflow-service 后再启停代理。"
-                        .to_string(),
-                is_error: true,
+            let _ = msg_tx.send(BridgeMessage::ProxyConfigFailed {
+                code: "DAEMON_OFFLINE".to_string(),
+                message: coreflow_ir::i18n::tr(
+                    "守护服务 coreflow-service 未启动，请先运行或授权启用守护服务后再启停代理。",
+                    "The coreflow-service daemon is not running; start or authorize it first.",
+                )
+                .to_string(),
             });
         }
         GuiCommand::DownloadCore { .. } => {
@@ -1217,6 +1346,9 @@ async fn handle_offline_command(cmd: GuiCommand, msg_tx: &flume::Sender<BridgeMe
             });
         }
         GuiCommand::SetupPrivilegedDaemon { install } => {
+            if install {
+                stop_and_retire_any_user_daemon().await;
+            }
             let res =
                 tokio::task::spawn_blocking(move || setup_privileged_daemon_and_wait(install))
                     .await
@@ -1405,61 +1537,149 @@ async fn handle_offline_command(cmd: GuiCommand, msg_tx: &flume::Sender<BridgeMe
             }));
         }
         GuiCommand::RefreshRuleProviders {
-            mut providers,
+            providers,
             mirror_prefix,
         } => {
-            let dir = CoreFlowStore::default_data_dir().join("rulesets");
-            let _ = fs::create_dir_all(&dir);
-            let Ok(canon_dir) = fs::canonicalize(&dir) else {
-                let _ = msg_tx.send(BridgeMessage::Notice {
-                    message: "创建或解析规则集缓存目录失败".to_string(),
-                    is_error: true,
-                });
-                return;
-            };
-            let mut succeeded = Vec::new();
-            let mut last_err = None;
-            for p in &mut providers {
-                if !p.enabled || p.url.trim().is_empty() {
-                    continue;
-                }
-                let Some(ext) = normalize_ruleset_format(&p.format, &p.url) else {
-                    last_err = Some(format!("规则集「{}」格式不受支持", p.name));
-                    continue;
-                };
-                let stem = sanitize_ruleset_stem(&p.name);
-                let dest = canon_dir.join(format!("{stem}.{ext}"));
-                if dest.parent() != Some(canon_dir.as_path()) {
-                    last_err = Some(format!("规则集「{}」路径非法", p.name));
-                    continue;
-                }
-                match coreflow_adapter::download_rule_or_geo_asset_with_mirror(
-                    &p.url,
-                    &dest,
-                    None,
-                    mirror_prefix.as_deref(),
-                )
-                .await
-                {
-                    Ok(_) => {
-                        p.updated_at = Some(Utc::now());
-                        succeeded.push(p.clone());
-                    }
-                    Err(err) => last_err = Some(err),
-                }
-            }
-            if !succeeded.is_empty() {
-                let _ = msg_tx.send(BridgeMessage::ProvidersUpdated(succeeded));
-            }
-            if let Some(err) = last_err {
-                let _ = msg_tx.send(BridgeMessage::Notice {
-                    message: format!("部分规则集同步失败：{err}"),
-                    is_error: true,
-                });
-            }
+            refresh_rule_providers_locally(providers, mirror_prefix, None, msg_tx).await;
         }
         _ => {}
     }
+}
+
+async fn refresh_rule_providers_locally(
+    mut providers: Vec<RuleProvider>,
+    mirror_prefix: Option<String>,
+    proxy_port: Option<u16>,
+    msg_tx: &flume::Sender<BridgeMessage>,
+) {
+    let dir = CoreFlowStore::default_data_dir().join("rulesets");
+    let _ = fs::create_dir_all(&dir);
+    let Ok(canon_dir) = fs::canonicalize(&dir) else {
+        let _ = msg_tx.send(BridgeMessage::Notice {
+            message: coreflow_ir::i18n::tr(
+                "创建或解析规则集缓存目录失败",
+                "Failed to create or resolve rule-set cache directory",
+            )
+            .to_string(),
+            is_error: true,
+        });
+        return;
+    };
+    let mut succeeded = Vec::new();
+    let mut last_err = None;
+    for p in &mut providers {
+        if !p.enabled || p.url.trim().is_empty() {
+            continue;
+        }
+        let Some(ext) = normalize_ruleset_format(&p.format, &p.url) else {
+            last_err = Some(coreflow_ir::trf!(
+                "规则集「{}」格式不受支持",
+                "Rule-set '{}' format is unsupported",
+                p.name
+            ));
+            continue;
+        };
+        let stem = sanitize_ruleset_stem(&p.name);
+        let dest = canon_dir.join(format!("{stem}.{ext}"));
+        if dest.parent() != Some(canon_dir.as_path()) {
+            last_err = Some(coreflow_ir::trf!(
+                "规则集「{}」路径非法",
+                "Rule-set '{}' path is invalid",
+                p.name
+            ));
+            continue;
+        }
+        match coreflow_adapter::download_rule_or_geo_asset_with_mirror(
+            &p.url,
+            &dest,
+            proxy_port,
+            mirror_prefix.as_deref(),
+        )
+        .await
+        {
+            Ok(_) => {
+                p.updated_at = Some(Utc::now());
+                succeeded.push(p.clone());
+            }
+            Err(err) => last_err = Some(err),
+        }
+    }
+    if !succeeded.is_empty() {
+        let _ = msg_tx.send(BridgeMessage::ProvidersUpdated(succeeded));
+    }
+    if let Some(err) = last_err {
+        let _ = msg_tx.send(BridgeMessage::Notice {
+            message: coreflow_ir::trf!(
+                "部分规则集同步失败：{err}",
+                "Some rule-sets failed to sync: {err}"
+            ),
+            is_error: true,
+        });
+    }
+}
+
+async fn fallback_probe_url_test_locally(
+    tcping_targets: Vec<(NodeId, String, u16)>,
+    node_ids: Vec<NodeId>,
+    chain_ids: Vec<ChainId>,
+    msg_tx: &flume::Sender<BridgeMessage>,
+) {
+    let mut out = if !tcping_targets.is_empty() {
+        coreflow_adapter::probe_tcping_batch(tcping_targets, 16, Duration::from_secs(3)).await
+    } else {
+        Vec::new()
+    };
+    let covered_nodes: std::collections::HashSet<NodeId> =
+        out.iter().filter_map(|r| r.node_id).collect();
+    let reason = coreflow_ir::i18n::tr(
+        "提权守护服务已将探测交由客户端执行（纯 UDP 节点与多跳链路不支持免代理解析 TCP 探测）",
+        "Handled by client process (UDP-only nodes and multi-hop chains require core API probing)",
+    );
+    for nid in node_ids {
+        if !covered_nodes.contains(&nid) {
+            out.push(ProbeResult::failure(Some(nid), None, reason));
+        }
+    }
+    for cid in chain_ids {
+        out.push(ProbeResult::failure(None, Some(cid), reason));
+    }
+    let _ = msg_tx.send(BridgeMessage::ProbeResults(out));
+}
+
+/// Best-effort stop & shutdown of any running unprivileged user-mode daemon before installing
+/// or starting the privileged system daemon from an offline/rejected bridge state.
+async fn stop_and_retire_any_user_daemon() {
+    let Some((stream, dev_token, _)) = connect_daemon(true, true).await else {
+        return;
+    };
+    let codec = LengthDelimitedCodec::builder()
+        .max_frame_length(MAX_IPC_FRAME_BYTES)
+        .new_codec();
+    let mut framed = Framed::new(stream, codec);
+    let frames = [
+        IpcRequest::AuthHello {
+            protocol_version: IPC_PROTOCOL_VERSION,
+            client_version: env!("CARGO_PKG_VERSION").to_string(),
+            dev_token,
+            ui_language: Some(current_message_lang_code().to_string()),
+        },
+        IpcRequest::ProxyStop,
+        IpcRequest::DaemonShutdown,
+    ];
+    for payload in frames {
+        let frame = IpcFrame::Request {
+            request_id: Uuid::now_v7(),
+            payload,
+        };
+        if let Ok(bytes) = serde_json::to_vec(&frame) {
+            let _ = tokio::time::timeout(
+                Duration::from_millis(800),
+                framed.send(tokio_util::bytes::Bytes::from(bytes)),
+            )
+            .await;
+        }
+    }
+    tokio::time::sleep(Duration::from_millis(300)).await;
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -1520,7 +1740,7 @@ async fn fetch_subscription_locally(
                         if pipeline.enabled {
                             nodes = apply_substore_pipeline(nodes, &pipeline);
                         }
-                        let default_target = nodes.first().map(|n| OutboundTarget::Node(n.id));
+                        let default_target = select_first_usable_node(&nodes);
                         FetchedSubscription {
                             nodes,
                             default_target,
@@ -1593,10 +1813,25 @@ where
         }
     });
 
+    #[allow(dead_code)]
+    enum ClientFallbackPayload {
+        RefreshProviders {
+            providers: Vec<RuleProvider>,
+            mirror_prefix: Option<String>,
+        },
+        ProbeUrlTest {
+            tcping_targets: Vec<(NodeId, String, u16)>,
+            node_ids: Vec<NodeId>,
+            chain_ids: Vec<ChainId>,
+        },
+    }
+
     let mut pending_subs: HashMap<Uuid, (Option<SubId>, String, String)> = HashMap::new();
     let mut pending_webdav: HashMap<Uuid, WebDavSyncDirection> = HashMap::new();
     let mut pending_stop_acks: HashMap<Uuid, flume::Sender<()>> = HashMap::new();
     let mut pending_recover_ids: std::collections::HashSet<Uuid> = std::collections::HashSet::new();
+    let mut pending_apply_gens: HashMap<Uuid, u64> = HashMap::new();
+    let mut pending_client_fallbacks: HashMap<Uuid, ClientFallbackPayload> = HashMap::new();
     let mut session_is_privileged = false;
     let mut authenticated = false;
     // Local mixed port of a running core, used to route client-side fetches through the proxy.
@@ -1621,7 +1856,7 @@ where
 
     let cmd_rx_async = cmd_rx.clone();
     let mut exit_reason = SessionExit::Reconnect;
-    let mut pending_reload: Option<UnifiedIrBundle> = None;
+    let mut pending_reload: Option<(u64, UnifiedIrBundle)> = None;
     let reload_debounce = tokio::time::sleep(Duration::from_secs(3600));
     tokio::pin!(reload_debounce);
 
@@ -1632,8 +1867,8 @@ where
                 break;
             }
             _ = &mut reload_debounce, if pending_reload.is_some() => {
-                if let Some(bundle) = pending_reload.take() {
-                    send_req(
+                if let Some((bgen, bundle)) = pending_reload.take() {
+                    let req_id = send_req(
                         &out_tx,
                         IpcRequest::ProxyReload {
                             bundle,
@@ -1641,6 +1876,7 @@ where
                         },
                     )
                     .await;
+                    pending_apply_gens.insert(req_id, bgen);
                 }
             }
             cmd = cmd_rx_async.recv_async() => {
@@ -1657,15 +1893,16 @@ where
                     | GuiCommand::SubscriptionFetch { .. }
                     | GuiCommand::IpIntelCheck { .. }
                     | GuiCommand::CheckAppUpdate { .. }
-                    | GuiCommand::ProbeTcping(_) => {
+                    | GuiCommand::ProbeTcping(_)
+                    | GuiCommand::RefreshRuleProviders { .. } => {
                         let tx = msg_tx.clone();
                         tokio::spawn(async move {
                             handle_client_side_command(cmd, proxy_port, &tx).await;
                         });
                     }
-                    GuiCommand::StartProxy(bundle) => {
+                    GuiCommand::StartProxy { bundle_gen, bundle } => {
                         pending_reload = None;
-                        send_req(
+                        let req_id = send_req(
                             &out_tx,
                             IpcRequest::ProxyStart {
                                 bundle: *bundle,
@@ -1673,16 +1910,17 @@ where
                             },
                         )
                         .await;
+                        pending_apply_gens.insert(req_id, bundle_gen);
                     }
-                    GuiCommand::ReloadProxy(bundle) => {
-                        pending_reload = Some(*bundle);
+                    GuiCommand::ReloadProxy { bundle_gen, bundle } => {
+                        pending_reload = Some((bundle_gen, *bundle));
                         reload_debounce
                             .as_mut()
                             .reset(tokio::time::Instant::now() + Duration::from_millis(350));
                     }
-                    GuiCommand::ReloadProxyImmediate(bundle) => {
+                    GuiCommand::ReloadProxyImmediate { bundle_gen, bundle } => {
                         pending_reload = None;
-                        send_req(
+                        let req_id = send_req(
                             &out_tx,
                             IpcRequest::ProxyReload {
                                 bundle: *bundle,
@@ -1690,8 +1928,10 @@ where
                             },
                         )
                         .await;
+                        pending_apply_gens.insert(req_id, bundle_gen);
                     }
                     GuiCommand::SelectProxyGroup {
+                        bundle_gen,
                         group_id,
                         target,
                         bundle,
@@ -1703,7 +1943,7 @@ where
                         } else {
                             bundle.map(|b| *b)
                         };
-                        send_req(
+                        let req_id = send_req(
                             &out_tx,
                             IpcRequest::SelectProxyGroup {
                                 group_id,
@@ -1712,9 +1952,11 @@ where
                             },
                         )
                         .await;
+                        pending_apply_gens.insert(req_id, bundle_gen);
                     }
                     GuiCommand::StopProxy => {
                         pending_reload = None;
+                        pending_apply_gens.clear();
                         send_req(&out_tx, IpcRequest::ProxyStop).await;
                     }
                     GuiCommand::ShutdownForQuit {
@@ -1723,6 +1965,7 @@ where
                         ack,
                     } => {
                         pending_reload = None;
+                        pending_apply_gens.clear();
                         if shutdown_user_daemon && !session_is_privileged {
                             let req_id = send_req(&out_tx, IpcRequest::DaemonShutdown).await;
                             pending_stop_acks.insert(req_id, ack);
@@ -1745,18 +1988,27 @@ where
                         bundle,
                         node_ids,
                         chain_ids,
+                        tcping_targets,
                         test_url,
                     } => {
-                        send_req(
+                        let req_id = send_req(
                             &out_tx,
                             IpcRequest::ProbeUrlTest {
                                 bundle: bundle.map(|b| *b),
-                                node_ids,
-                                chain_ids,
+                                node_ids: node_ids.clone(),
+                                chain_ids: chain_ids.clone(),
                                 test_url,
                             },
                         )
                         .await;
+                        pending_client_fallbacks.insert(
+                            req_id,
+                            ClientFallbackPayload::ProbeUrlTest {
+                                tcping_targets,
+                                node_ids,
+                                chain_ids,
+                            },
+                        );
                     }
                     GuiCommand::ListCores => {
                         send_req(&out_tx, IpcRequest::CoreList).await;
@@ -1807,21 +2059,9 @@ where
                     GuiCommand::MitmCaptureToggle { enabled } => {
                         send_req(&out_tx, IpcRequest::MitmCaptureToggle { enabled }).await;
                     }
-                    GuiCommand::RefreshRuleProviders {
-                        providers,
-                        mirror_prefix,
-                    } => {
-                        send_req(
-                            &out_tx,
-                            IpcRequest::RefreshRuleProviders {
-                                providers,
-                                mirror_prefix,
-                            },
-                        )
-                        .await;
-                    }
                     GuiCommand::SetupPrivilegedDaemon { install } => {
                         pending_reload = None;
+                        pending_apply_gens.clear();
                         tokio::spawn(switch_privileged_daemon(
                             install,
                             !session_is_privileged,
@@ -1883,6 +2123,8 @@ where
                             let _ = ack.send(());
                         }
                         let was_recover = pending_recover_ids.remove(&request_id);
+                        let applied_gen = pending_apply_gens.remove(&request_id);
+                        let fallback_payload = pending_client_fallbacks.remove(&request_id);
                         match result {
                             IpcResult::Ok { data } => {
                                 if let IpcResponseData::Hello(ref caps) = data {
@@ -1908,6 +2150,13 @@ where
                                 }
                                 if let IpcResponseData::Status(ref st) = data {
                                     proxy_port = running_proxy_port(st);
+                                    if let Some(bundle_gen) = applied_gen {
+                                        let _ = msg_tx.send(BridgeMessage::ProxyConfigApplied {
+                                            bundle_gen,
+                                            status: st.clone(),
+                                        });
+                                        continue;
+                                    }
                                 }
                                 dispatch_response(
                                     request_id,
@@ -1931,6 +2180,42 @@ where
                                     exit_reason = SessionExit::Rejected(message);
                                     break;
                                 }
+                                if code == HANDLED_BY_CLIENT_CODE
+                                    && let Some(payload) = fallback_payload
+                                {
+                                    let tx = msg_tx.clone();
+                                    let port = proxy_port;
+                                    tokio::spawn(async move {
+                                        match payload {
+                                            ClientFallbackPayload::RefreshProviders {
+                                                providers,
+                                                mirror_prefix,
+                                            } => {
+                                                refresh_rule_providers_locally(
+                                                    providers,
+                                                    mirror_prefix,
+                                                    port,
+                                                    &tx,
+                                                )
+                                                .await;
+                                            }
+                                            ClientFallbackPayload::ProbeUrlTest {
+                                                tcping_targets,
+                                                node_ids,
+                                                chain_ids,
+                                            } => {
+                                                fallback_probe_url_test_locally(
+                                                    tcping_targets,
+                                                    node_ids,
+                                                    chain_ids,
+                                                    &tx,
+                                                )
+                                                .await;
+                                            }
+                                        }
+                                    });
+                                    continue;
+                                }
                                 let failed_sub = pending_subs.remove(&request_id);
                                 let was_webdav = pending_webdav.remove(&request_id).is_some();
                                 if let Some((sub_id, _, _)) = failed_sub {
@@ -1938,6 +2223,17 @@ where
                                         sub_id,
                                         message,
                                     });
+                                } else if applied_gen.is_some()
+                                    || matches!(
+                                        code.as_str(),
+                                        "PROXY_START_FAILED"
+                                            | "PROXY_RELOAD_FAILED"
+                                            | "PROXY_SELECT_FAILED"
+                                    )
+                                {
+                                    send_req(&out_tx, IpcRequest::ProxyStatus).await;
+                                    let _ = msg_tx
+                                        .send(BridgeMessage::ProxyConfigFailed { code, message });
                                 } else if code == "IP_INTEL_FAILED" {
                                     let _ = msg_tx.send(BridgeMessage::IpIntelFailed(message));
                                 } else if was_webdav || code.starts_with("WEBDAV_") {
@@ -1987,6 +2283,9 @@ async fn handle_offline_command_with_setup(
     if let GuiCommand::SetupPrivilegedDaemon { install } = cmd {
         setup_in_flight.store(install, Ordering::Relaxed);
         let guard = AtomicFlagResetGuard(Arc::clone(setup_in_flight));
+        if install {
+            stop_and_retire_any_user_daemon().await;
+        }
         let res = tokio::task::spawn_blocking(move || setup_privileged_daemon_and_wait(install))
             .await
             .unwrap_or_else(|e| {

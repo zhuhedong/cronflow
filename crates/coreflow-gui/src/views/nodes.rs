@@ -1,7 +1,7 @@
 use std::ops::Range;
 use std::rc::Rc;
 
-use coreflow_ir::{OutboundTarget, ServerExportTarget, mask_host};
+use coreflow_ir::{OutboundTarget, ProxyRunState, ServerExportTarget, mask_host};
 use gpui_kit::base::Scrollbar;
 use gpui_kit::component::button::{Button, ButtonVariants as _};
 use gpui_kit::component::input::Input;
@@ -15,7 +15,7 @@ use gpui_kit::*;
 use crate::app::CoreFlowApp;
 use crate::i18n::{strings, tr};
 use crate::kubai::{KubaiHoverExt as _, KubaiIcon, KubaiIconName};
-use crate::store::NodesTab;
+use crate::store::{ActivePage, NodesTab};
 use crate::views::node_editor::NodeEditorState;
 use crate::views::subscriptions::{render_groups_subview, render_subscriptions_subview};
 use crate::views::{
@@ -213,6 +213,10 @@ pub fn render_nodes(
         .child(header)
         .child(top_tabs);
 
+    if let Some(banner) = store.runtime_mismatch_banner() {
+        root = root.child(alert_banner(banner, theme.danger, cx));
+    }
+
     match store.nodes_tab {
         NodesTab::Subscriptions => {
             return root.child(render_subscriptions_subview(app, cx));
@@ -390,6 +394,119 @@ pub fn render_nodes(
         nodes_container = nodes_container.child(filter_bar);
     }
 
+    let effective_exit = store.effective_default_outbound();
+    match &effective_exit {
+        OutboundTarget::Group(gid) => {
+            let desc = store.describe_target_with_resolution(&effective_exit);
+            let gid_val = *gid;
+            nodes_container = nodes_container.child(
+                h_flex()
+                    .w_full()
+                    .min_w_0()
+                    .justify_between()
+                    .items_center()
+                    .gap_2()
+                    .px_4()
+                    .py_2()
+                    .bg(theme.primary.opacity(0.06))
+                    .border_b_1()
+                    .border_color(theme.border.opacity(0.55))
+                    .child(
+                        h_flex()
+                            .flex_1()
+                            .min_w_0()
+                            .items_center()
+                            .gap_2()
+                            .child(status_pill(
+                                tr(lang, "策略组出口", "Group Exit"),
+                                theme.primary,
+                            ))
+                            .child(
+                                div()
+                                    .flex_1()
+                                    .min_w_0()
+                                    .truncate()
+                                    .text_xs()
+                                    .text_color(theme.foreground)
+                                    .child(match lang {
+                                        crate::i18n::UiLang::ZhCn => {
+                                            format!("当前全局出口由 {desc} 接管")
+                                        }
+                                        crate::i18n::UiLang::EnUs => {
+                                            format!("Active global exit is controlled by {desc}")
+                                        }
+                                    }),
+                            ),
+                    )
+                    .child(
+                        Button::new(SharedString::from(format!("nodes-goto-grp-{gid_val}")))
+                            .xsmall()
+                            .ghost()
+                            .label(tr(lang, "切换组内节点", "Group Selector"))
+                            .on_click(cx.listener(|this, _, _, cx| {
+                                this.store.nodes_tab = NodesTab::ProxyGroups;
+                                cx.notify();
+                            })),
+                    ),
+            );
+        }
+        OutboundTarget::Chain(cid) => {
+            let desc = store.describe_target(&effective_exit);
+            let cid_val = *cid;
+            nodes_container = nodes_container.child(
+                h_flex()
+                    .w_full()
+                    .min_w_0()
+                    .justify_between()
+                    .items_center()
+                    .gap_2()
+                    .px_4()
+                    .py_2()
+                    .bg(theme.primary.opacity(0.06))
+                    .border_b_1()
+                    .border_color(theme.border.opacity(0.55))
+                    .child(
+                        h_flex()
+                            .flex_1()
+                            .min_w_0()
+                            .items_center()
+                            .gap_2()
+                            .child(status_pill(
+                                tr(lang, "链式出口", "Chain Exit"),
+                                theme.primary,
+                            ))
+                            .child(
+                                div()
+                                    .flex_1()
+                                    .min_w_0()
+                                    .truncate()
+                                    .text_xs()
+                                    .text_color(theme.foreground)
+                                    .child(match lang {
+                                        crate::i18n::UiLang::ZhCn => {
+                                            format!("当前全局出口正在使用多跳链路：{desc}")
+                                        }
+                                        crate::i18n::UiLang::EnUs => {
+                                            format!("Active global exit is multi-hop {desc}")
+                                        }
+                                    }),
+                            ),
+                    )
+                    .child(
+                        Button::new(SharedString::from(format!("nodes-goto-chain-{cid_val}")))
+                            .xsmall()
+                            .ghost()
+                            .label(tr(lang, "查看链式编排", "View Chains"))
+                            .on_click(cx.listener(|this, _, _, cx| {
+                                this.store.active_page = ActivePage::Chains;
+                                cx.notify();
+                            })),
+                    ),
+            );
+        }
+        _ => {}
+    }
+
     if store.bundle.nodes.is_empty() {
         nodes_container = nodes_container.child(empty_state_row(
             tr(
@@ -433,8 +550,23 @@ pub fn render_nodes(
                             let theme = cx.theme().clone();
                             let lang = this.store.ui_lang;
                             let mask_hosts = this.store.bundle.runtime.privacy_mask_hosts;
-                            let default_outbound =
+                            let running_outbound = this.store.effective_default_outbound();
+                            let configured_outbound =
                                 this.store.bundle.runtime.default_outbound.clone();
+                            let is_running_state =
+                                this.store.service_status.state == ProxyRunState::Running;
+                            let out_of_sync = is_running_state
+                                && !this.store.reload_in_flight
+                                && running_outbound != configured_outbound;
+                            let active_group_leaf_nid = match &running_outbound {
+                                OutboundTarget::Group(gid) => {
+                                    match this.store.resolve_group_leaf_target(*gid) {
+                                        Some(OutboundTarget::Node(nid)) => Some(nid),
+                                        _ => None,
+                                    }
+                                }
+                                _ => None,
+                            };
                             let app_ent = cx.entity().clone();
                             let mut rows = Vec::with_capacity(range.end - range.start);
 
@@ -446,7 +578,13 @@ pub fn render_nodes(
                                     continue;
                                 };
                                 let node_id = node.id;
-                                let is_default = default_outbound == OutboundTarget::Node(node_id);
+                                let is_running_node =
+                                    running_outbound == OutboundTarget::Node(node_id);
+                                let is_configured_node =
+                                    configured_outbound == OutboundTarget::Node(node_id);
+                                let is_group_active = active_group_leaf_nid == Some(node_id);
+                                let has_dialer = node.dial_opts.dialer.is_some();
+                                let is_sub_disabled = this.store.is_node_in_disabled_sub(node_id);
                                 let has_compat_err =
                                     this.store.compat_error_nodes.contains(&node_id);
 
@@ -475,8 +613,14 @@ pub fn render_nodes(
 
                                 let dot_color = if has_compat_err {
                                     theme.danger
-                                } else if is_default {
+                                } else if is_sub_disabled {
+                                    theme.warning
+                                } else if is_running_node {
                                     theme.success
+                                } else if is_group_active {
+                                    theme.primary
+                                } else if is_configured_node {
+                                    theme.warning
                                 } else {
                                     theme.border
                                 };
@@ -619,15 +763,84 @@ pub fn render_nodes(
                                                                 )
                                                                 .child(mono_tag(badge, cx))
                                                                 .child(mono_tag(src_tag, cx))
-                                                                .when(is_default, |el| {
+                                                                .when(is_sub_disabled, |el| {
                                                                     el.child(status_pill(
-                                                                        "默认出口",
-                                                                        theme.success,
+                                                                        tr(
+                                                                            lang,
+                                                                            "订阅已禁用",
+                                                                            "Sub Disabled",
+                                                                        ),
+                                                                        theme.warning,
                                                                     ))
                                                                 })
+                                                                .when(has_dialer, |el| {
+                                                                    el.child(mono_tag(
+                                                                        tr(lang, "前置中转", "Dialer"),
+                                                                        cx,
+                                                                    ))
+                                                                })
+                                                                .when(
+                                                                    out_of_sync && is_running_node,
+                                                                    |el| {
+                                                                        el.child(status_pill(
+                                                                            tr(
+                                                                                lang,
+                                                                                "实际运行中",
+                                                                                "Running",
+                                                                            ),
+                                                                            theme.success,
+                                                                        ))
+                                                                    },
+                                                                )
+                                                                .when(
+                                                                    out_of_sync
+                                                                        && is_configured_node
+                                                                        && !is_running_node,
+                                                                    |el| {
+                                                                        el.child(status_pill(
+                                                                            tr(
+                                                                                lang,
+                                                                                "待生效",
+                                                                                "Pending",
+                                                                            ),
+                                                                            theme.warning,
+                                                                        ))
+                                                                    },
+                                                                )
+                                                                .when(
+                                                                    !out_of_sync && is_running_node,
+                                                                    |el| {
+                                                                        el.child(status_pill(
+                                                                            tr(
+                                                                                lang,
+                                                                                "默认出口",
+                                                                                "Default",
+                                                                            ),
+                                                                            theme.success,
+                                                                        ))
+                                                                    },
+                                                                )
+                                                                .when(
+                                                                    is_group_active
+                                                                        && !is_running_node,
+                                                                    |el| {
+                                                                        el.child(status_pill(
+                                                                            tr(
+                                                                                lang,
+                                                                                "策略组当前",
+                                                                                "Group Active",
+                                                                            ),
+                                                                            theme.primary,
+                                                                        ))
+                                                                    },
+                                                                )
                                                                 .when(has_compat_err, |el| {
                                                                     el.child(status_pill(
-                                                                        "内核不兼容",
+                                                                        tr(
+                                                                            lang,
+                                                                            "内核不兼容",
+                                                                            "Incompatible",
+                                                                        ),
                                                                         theme.danger,
                                                                     ))
                                                                 }),
@@ -682,7 +895,7 @@ pub fn render_nodes(
                                                         .mr_1()
                                                         .child(latency_text),
                                                 )
-                                                .when(!is_default, |el| {
+                                                .when(!is_running_node && !is_sub_disabled, |el| {
                                                     el.child(
                                                         Button::new(SharedString::from(format!(
                                                             "node-default-{node_id}"

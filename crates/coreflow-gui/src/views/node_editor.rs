@@ -1,7 +1,7 @@
 use chrono::Utc;
 use coreflow_ir::{
     AnyTlsConfig, CoreKind, HttpProxyConfig, Hysteria1Config, Hysteria2Config, Hysteria2Obfs,
-    MieruConfig, NodeId, PortHopping, ProtocolConfig, ProtocolKind, RealityConfig,
+    MieruConfig, NodeId, OutboundTarget, PortHopping, ProtocolConfig, ProtocolKind, RealityConfig,
     ServerReverseHints, ShadowsocksConfig, SnellConfig, Socks5Config, SshConfig, SsrConfig,
     StandaloneNode, TlsSettings, TransportSettings, TrojanConfig, TuicV5Config, VlessConfig,
     VmessConfig, WireGuardConfig, generate_reality_keypair,
@@ -159,10 +159,11 @@ pub struct NodeEditorState {
     pub mieru_multiplexing_input: Entity<InputState>,
     pub mieru_port_range_input: Entity<InputState>,
 
-    // Dialer-level enhancements (Mux / TFO / UoT)
+    // Dialer-level enhancements (Mux / TFO / UoT / Upstream Dialer)
     pub dial_mux_enabled: bool,
     pub dial_tfo: bool,
     pub dial_udp_over_tcp: bool,
+    pub dial_upstream: Option<OutboundTarget>,
 
     // VPS Server Reverse Hints (strictly excluded from client compilation & share links)
     pub show_reverse_hints: bool,
@@ -317,6 +318,7 @@ impl NodeEditorState {
             dial_mux_enabled: false,
             dial_tfo: false,
             dial_udp_over_tcp: false,
+            dial_upstream: None,
             show_reverse_hints: false,
             rev_reality_priv_key_input: make_masked_input(
                 "",
@@ -361,6 +363,7 @@ impl NodeEditorState {
         st.dial_mux_enabled = node.dial_opts.mux_enabled;
         st.dial_tfo = node.dial_opts.tfo;
         st.dial_udp_over_tcp = node.dial_opts.udp_over_tcp;
+        st.dial_upstream = node.dial_opts.dialer.clone();
 
         // Pre-fill ServerReverseHints
         let rh = &node.reverse_hints;
@@ -528,6 +531,11 @@ impl NodeEditorState {
                     make_input(cfg.username.as_deref().unwrap_or(""), "用户名", window, cx);
                 st.password_input =
                     make_masked_input(cfg.password.as_deref().unwrap_or(""), "密码", window, cx);
+                if let Some(ref tls) = cfg.tls {
+                    st.populate_tls(tls, window, cx);
+                } else {
+                    st.tls_mode = TlsModeChoice::None;
+                }
             }
             ProtocolConfig::HttpProxy(cfg) => {
                 st.username_input = make_input(
@@ -969,14 +977,13 @@ impl NodeEditorState {
                 })
             }
             ProtocolKind::Socks5 => {
-                let preserved_tls = existing.and_then(|old| match &old.protocol {
-                    ProtocolConfig::Socks5(cfg) => cfg.tls.clone(),
-                    _ => None,
-                });
+                let mut tls_parsed = self.read_tls_settings(false, cx)?;
+                tls_parsed.reality = None;
+                let tls = tls_parsed.enabled.then_some(tls_parsed);
                 ProtocolConfig::Socks5(Socks5Config {
                     username: opt_non_empty(&read_trimmed(&self.username_input, cx)),
                     password: opt_non_empty(&read_trimmed(&self.password_input, cx)),
-                    tls: preserved_tls,
+                    tls,
                 })
             }
             ProtocolKind::HttpProxy => {
@@ -1134,6 +1141,7 @@ impl NodeEditorState {
         dial_opts.mux_enabled = self.dial_mux_enabled;
         dial_opts.tfo = self.dial_tfo;
         dial_opts.udp_over_tcp = self.dial_udp_over_tcp;
+        dial_opts.dialer = self.dial_upstream.clone();
 
         let now = Utc::now();
         let node = match existing {
@@ -1679,6 +1687,7 @@ pub fn render_node_editor_drawer(
                 &editor.password_input,
                 &theme,
             ))
+            .child(render_tls_fields(editor, true, false, &theme, cx))
             .into_any_element(),
 
         ProtocolKind::HttpProxy => v_flex()
@@ -1939,46 +1948,96 @@ pub fn render_node_editor_drawer(
             .into_any_element(),
     };
 
-    let dialer_opts_bar = h_flex()
+    let upstream_dialer_desc = editor
+        .dial_upstream
+        .as_ref()
+        .map(|up| app.store.describe_target(up));
+    let dialer_opts_bar = v_flex()
         .pt_2()
         .border_t_1()
         .border_color(theme.border.opacity(0.55))
-        .flex_wrap()
-        .items_center()
-        .gap_4()
+        .gap_2()
         .child(
-            Switch::new("ed-dial-mux")
-                .checked(editor.dial_mux_enabled)
-                .label("多路复用 (smux / h2mux)")
-                .on_click(cx.listener(|this, _, _, cx| {
-                    if let Some(ed) = &mut this.node_editor {
-                        ed.dial_mux_enabled = !ed.dial_mux_enabled;
-                        cx.notify();
-                    }
-                })),
+            h_flex()
+                .flex_wrap()
+                .items_center()
+                .gap_4()
+                .child(
+                    Switch::new("ed-dial-mux")
+                        .checked(editor.dial_mux_enabled)
+                        .label("多路复用 (smux / h2mux)")
+                        .on_click(cx.listener(|this, _, _, cx| {
+                            if let Some(ed) = &mut this.node_editor {
+                                ed.dial_mux_enabled = !ed.dial_mux_enabled;
+                                cx.notify();
+                            }
+                        })),
+                )
+                .child(
+                    Switch::new("ed-dial-tfo")
+                        .checked(editor.dial_tfo)
+                        .label("TCP Fast Open")
+                        .on_click(cx.listener(|this, _, _, cx| {
+                            if let Some(ed) = &mut this.node_editor {
+                                ed.dial_tfo = !ed.dial_tfo;
+                                cx.notify();
+                            }
+                        })),
+                )
+                .child(
+                    Switch::new("ed-dial-uot")
+                        .checked(editor.dial_udp_over_tcp)
+                        .label("UDP over TCP")
+                        .on_click(cx.listener(|this, _, _, cx| {
+                            if let Some(ed) = &mut this.node_editor {
+                                ed.dial_udp_over_tcp = !ed.dial_udp_over_tcp;
+                                cx.notify();
+                            }
+                        })),
+                ),
         )
-        .child(
-            Switch::new("ed-dial-tfo")
-                .checked(editor.dial_tfo)
-                .label("TCP Fast Open")
-                .on_click(cx.listener(|this, _, _, cx| {
-                    if let Some(ed) = &mut this.node_editor {
-                        ed.dial_tfo = !ed.dial_tfo;
-                        cx.notify();
-                    }
-                })),
-        )
-        .child(
-            Switch::new("ed-dial-uot")
-                .checked(editor.dial_udp_over_tcp)
-                .label("UDP over TCP")
-                .on_click(cx.listener(|this, _, _, cx| {
-                    if let Some(ed) = &mut this.node_editor {
-                        ed.dial_udp_over_tcp = !ed.dial_udp_over_tcp;
-                        cx.notify();
-                    }
-                })),
-        );
+        .when_some(upstream_dialer_desc, |el, desc| {
+            el.child(
+                h_flex()
+                    .w_full()
+                    .min_w_0()
+                    .justify_between()
+                    .items_center()
+                    .gap_2()
+                    .px_3()
+                    .py_2()
+                    .rounded_md()
+                    .bg(theme.primary.opacity(0.08))
+                    .border_1()
+                    .border_color(theme.primary.opacity(0.3))
+                    .child(
+                        div()
+                            .flex_1()
+                            .min_w_0()
+                            .truncate()
+                            .text_xs()
+                            .text_color(theme.foreground)
+                            .child(match lang {
+                                UiLang::ZhCn => {
+                                    format!("前置代理 (dialer-proxy / detour)：{desc}")
+                                }
+                                UiLang::EnUs => format!("Upstream Dialer Proxy: {desc}"),
+                            }),
+                    )
+                    .child(
+                        Button::new("ed-clear-dialer-proxy")
+                            .xsmall()
+                            .outline()
+                            .label(tr(lang, "清除前置代理", "Clear Dialer"))
+                            .on_click(cx.listener(|this, _, _, cx| {
+                                if let Some(ed) = &mut this.node_editor {
+                                    ed.dial_upstream = None;
+                                    cx.notify();
+                                }
+                            })),
+                    ),
+            )
+        });
 
     // Segregated VPS Server Reverse Hints section
     let reverse_section = v_flex()
@@ -2332,14 +2391,14 @@ pub fn render_node_editor_drawer(
                                                         ed.tls_mode = TlsModeChoice::Tls;
                                                     }
                                                     ProtocolKind::Vmess
-                                                    | ProtocolKind::HttpProxy => {
+                                                    | ProtocolKind::HttpProxy
+                                                    | ProtocolKind::Socks5 => {
                                                         if ed.tls_mode == TlsModeChoice::Reality {
                                                             ed.tls_mode = TlsModeChoice::None;
                                                         }
                                                     }
                                                     ProtocolKind::Shadowsocks
                                                     | ProtocolKind::WireGuard
-                                                    | ProtocolKind::Socks5
                                                     | ProtocolKind::Ssh
                                                     | ProtocolKind::Ssr
                                                     | ProtocolKind::Snell

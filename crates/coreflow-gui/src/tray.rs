@@ -24,9 +24,10 @@ pub enum TrayAction {
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct TrayMenuSnapshot {
     pub lang: UiLang,
-    pub running: bool,
+    pub state: ProxyRunState,
     pub routing_mode: RoutingMode,
     pub engine_mode: EngineMode,
+    pub available_engines: Vec<EngineMode>,
     pub default_outbound: OutboundTarget,
     pub groups: Vec<(GroupId, String)>,
     pub chains: Vec<(ChainId, String, Option<u32>)>,
@@ -39,6 +40,7 @@ pub struct TrayMenuSnapshot {
 #[derive(Debug, Clone, PartialEq, Eq)]
 struct TrayTopologyKey {
     lang: UiLang,
+    engine_modes: Vec<EngineMode>,
     group_ids: Vec<GroupId>,
     chain_ids: Vec<ChainId>,
     node_ids: Vec<NodeId>,
@@ -48,6 +50,7 @@ impl TrayTopologyKey {
     fn from_snapshot(snap: &TrayMenuSnapshot) -> Self {
         Self {
             lang: snap.lang,
+            engine_modes: snap.available_engines.clone(),
             group_ids: snap.groups.iter().map(|(id, _)| *id).collect(),
             chain_ids: snap.chains.iter().map(|(id, _, _)| *id).collect(),
             node_ids: snap.nodes.iter().map(|(id, _, _, _)| *id).collect(),
@@ -83,9 +86,10 @@ impl MacTrayController {
         let mut actions_by_id = HashMap::new();
         let initial_snap = TrayMenuSnapshot {
             lang: UiLang::ZhCn,
-            running: false,
+            state: ProxyRunState::Stopped,
             routing_mode: RoutingMode::Rule,
             engine_mode: EngineMode::UtunSplit,
+            available_engines: vec![EngineMode::UtunSplit, EngineMode::SystemProxy],
             default_outbound: OutboundTarget::Direct,
             groups: Vec::new(),
             chains: Vec::new(),
@@ -193,54 +197,125 @@ impl MacTrayController {
     }
 
     pub fn capture_snapshot(store: &crate::store::AppStore) -> TrayMenuSnapshot {
+        let engine_mode = store.effective_engine_mode();
+        let default_outbound = store.effective_default_outbound();
+        let available_engines: Vec<EngineMode> = [
+            EngineMode::UtunSplit,
+            EngineMode::SystemProxy,
+            EngineMode::WinDivert,
+            EngineMode::NeAppProxy,
+        ]
+        .into_iter()
+        .filter(|&eng| eng == engine_mode || store.engine_mode_available(eng))
+        .collect();
+
+        let lang = store.ui_lang();
+        let disabled_tag = tr(lang, " [已禁用]", " [Disabled]");
+        let mut nodes: Vec<_> = store
+            .bundle
+            .nodes
+            .iter()
+            .filter(|n| !store.is_node_in_disabled_sub(n.id))
+            .take(30)
+            .map(|n| {
+                let ms = n.probe_cache.http204_ms.or(n.probe_cache.tcping_ms);
+                (n.id, n.name.clone(), n.protocol_kind().short_badge(), ms)
+            })
+            .collect();
+        if let OutboundTarget::Node(active_nid) = default_outbound
+            && !nodes.iter().any(|(id, _, _, _)| *id == active_nid)
+            && let Some(n) = store.bundle.nodes.iter().find(|n| n.id == active_nid)
+        {
+            let ms = n.probe_cache.http204_ms.or(n.probe_cache.tcping_ms);
+            let name = if store.is_node_in_disabled_sub(n.id) {
+                format!("{}{disabled_tag}", n.name)
+            } else {
+                n.name.clone()
+            };
+            nodes.push((n.id, name, n.protocol_kind().short_badge(), ms));
+        }
+
+        let groups: Vec<_> = store
+            .bundle
+            .proxy_groups
+            .iter()
+            .filter(|g| {
+                !store.is_group_in_disabled_sub(g.id)
+                    || default_outbound == OutboundTarget::Group(g.id)
+            })
+            .map(|g| {
+                let mut label = match store.resolve_group_active_target(g.id) {
+                    Some(act) => {
+                        format!("{} → {}", g.name, store.describe_target_short(&act))
+                    }
+                    None => g.name.clone(),
+                };
+                if store.is_group_in_disabled_sub(g.id) {
+                    label.push_str(disabled_tag);
+                }
+                (g.id, label)
+            })
+            .collect();
+
+        let chains: Vec<_> = store
+            .bundle
+            .chains
+            .iter()
+            .filter(|c| {
+                !store.is_chain_disabled(c.id) || default_outbound == OutboundTarget::Chain(c.id)
+            })
+            .map(|c| {
+                let ms = store.chain_latencies.get(&c.id).copied().flatten();
+                let mut name = c.name.clone();
+                if store.is_chain_disabled(c.id) {
+                    name.push_str(disabled_tag);
+                }
+                (c.id, name, ms)
+            })
+            .collect();
+
         TrayMenuSnapshot {
-            lang: store.ui_lang(),
-            running: store.service_status.state == ProxyRunState::Running,
-            routing_mode: store.bundle.runtime.routing_mode,
-            engine_mode: store.bundle.runtime.engine_mode,
-            default_outbound: store.bundle.runtime.default_outbound.clone(),
-            groups: store
-                .bundle
-                .proxy_groups
-                .iter()
-                .map(|g| (g.id, g.name.clone()))
-                .collect(),
-            chains: store
-                .bundle
-                .chains
-                .iter()
-                .map(|c| {
-                    let ms = store.chain_latencies.get(&c.id).copied().flatten();
-                    (c.id, c.name.clone(), ms)
-                })
-                .collect(),
-            nodes: store
-                .bundle
-                .nodes
-                .iter()
-                .take(30)
-                .map(|n| {
-                    let ms = n.probe_cache.http204_ms.or(n.probe_cache.tcping_ms);
-                    (n.id, n.name.clone(), n.protocol_kind().short_badge(), ms)
-                })
-                .collect(),
+            lang,
+            state: store.service_status.state,
+            routing_mode: store.effective_routing_mode(),
+            engine_mode,
+            available_engines,
+            default_outbound,
+            groups,
+            chains,
+            nodes,
         }
     }
 }
 
-fn format_toggle_label(lang: UiLang, running: bool) -> &'static str {
-    if running {
-        tr(
+fn format_toggle_label(lang: UiLang, state: ProxyRunState) -> &'static str {
+    match state {
+        ProxyRunState::Running => tr(
             lang,
             "● 代理运行中 — 点击停止",
             "● Proxy Running — Click to Stop",
-        )
-    } else {
-        tr(
+        ),
+        ProxyRunState::Starting => tr(
+            lang,
+            "◐ 代理启动中 — 点击取消",
+            "◐ Proxy Starting — Click to Cancel",
+        ),
+        ProxyRunState::Stopping => tr(lang, "◐ 代理停止中...", "◐ Proxy Stopping..."),
+        ProxyRunState::Reconciling => tr(
+            lang,
+            "◐ 切网恢复中 — 点击停止",
+            "◐ Reconciling Network — Click to Stop",
+        ),
+        ProxyRunState::Degraded => tr(
+            lang,
+            "▲ 代理降级异常 — 点击停止",
+            "▲ Proxy Degraded — Click to Stop",
+        ),
+        ProxyRunState::Stopped => tr(
             lang,
             "○ 代理已停止 — 点击启动",
             "○ Proxy Stopped — Click to Start",
-        )
+        ),
     }
 }
 
@@ -271,10 +346,19 @@ fn format_node_item_label(name: &str, badge: &str, ms: Option<u32>) -> String {
     }
 }
 
+fn format_engine_item_label(lang: UiLang, eng: EngineMode) -> &'static str {
+    match eng {
+        EngineMode::UtunSplit => tr(lang, "TUN 虚拟网卡全局分流", "TUN Virtual Interface"),
+        EngineMode::SystemProxy => tr(lang, "系统代理轻量模式", "System Proxy (Lightweight)"),
+        EngineMode::WinDivert => tr(lang, "Wintun 进程分流", "Wintun Per-Process Split"),
+        EngineMode::NeAppProxy => tr(lang, "Network Extension 透明代理", "Network Extension"),
+    }
+}
+
 fn update_handles_in_place(handles: &TrayLiveHandles, snap: &TrayMenuSnapshot) {
     handles
         .toggle_item
-        .set_text(format_toggle_label(snap.lang, snap.running));
+        .set_text(format_toggle_label(snap.lang, snap.state));
     handles
         .mode_submenu
         .set_text(format_mode_submenu_label(snap.lang, snap.routing_mode));
@@ -310,7 +394,7 @@ fn build_dynamic_menu(
     let lang = snap.lang;
     let menu = Menu::new();
 
-    let toggle_item = MenuItem::new(format_toggle_label(lang, snap.running), true, None);
+    let toggle_item = MenuItem::new(format_toggle_label(lang, snap.state), true, None);
     actions.insert(toggle_item.id().0.clone(), TrayAction::ToggleProxy);
     let _ = menu.append(&toggle_item);
     let _ = menu.append(&PredefinedMenuItem::separator());
@@ -333,17 +417,9 @@ fn build_dynamic_menu(
 
     // 2. Engine Mode Submenu
     let eng_sub = Submenu::new(tr(lang, "分流引擎模式", "Engine Mode"), true);
-    let mut engine_items = Vec::with_capacity(2);
-    for (eng, label) in [
-        (
-            EngineMode::UtunSplit,
-            tr(lang, "TUN 虚拟网卡全局分流", "TUN Virtual Interface"),
-        ),
-        (
-            EngineMode::SystemProxy,
-            tr(lang, "系统代理轻量模式", "System Proxy (Lightweight)"),
-        ),
-    ] {
+    let mut engine_items = Vec::with_capacity(snap.available_engines.len());
+    for &eng in &snap.available_engines {
+        let label = format_engine_item_label(lang, eng);
         let chk = CheckMenuItem::new(label, true, snap.engine_mode == eng, None);
         actions.insert(chk.id().0.clone(), TrayAction::SetEngineMode(eng));
         let _ = eng_sub.append(&chk);

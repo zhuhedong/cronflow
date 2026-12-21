@@ -455,7 +455,9 @@ pub fn render_settings(app: &CoreFlowApp, cx: &mut Context<CoreFlowApp>) -> impl
                             Switch::new("set-fake-ip")
                                 .checked(store.bundle.runtime.dns.enable_fake_ip)
                                 .on_click(cx.listener(|this, _, _, cx| {
-                                    this.store.toggle_fake_ip();
+                                    let fake_v4 =
+                                        this.fake_ip_v4_input.read(cx).value().to_string();
+                                    this.store.toggle_fake_ip(&fake_v4);
                                     cx.notify();
                                 })),
                         ),
@@ -1172,7 +1174,12 @@ pub fn render_settings(app: &CoreFlowApp, cx: &mut Context<CoreFlowApp>) -> impl
                 .child(btn_icon("ico-set-preview-cfg", KubaiIconName::Eye, cx))
                 .child(tr(lang, "预览当前编译配置", "Preview Compiled Config"))
                 .on_click(cx.listener(|this, _, _, cx| {
-                    this.store.request_compiled_config_preview();
+                    let jp = this.json_override_input.read(cx).value().to_string();
+                    let ya = this.yaml_override_input.read(cx).value().to_string();
+                    let js = this.js_override_input.read(cx).value().to_string();
+                    let ntp = this.ntp_server_input.read(cx).value().to_string();
+                    this.store
+                        .request_compiled_config_preview(&jp, &ya, &js, &ntp);
                     cx.notify();
                 }))
                 .with_kubai_hover(),
@@ -1233,7 +1240,12 @@ pub fn render_settings(app: &CoreFlowApp, cx: &mut Context<CoreFlowApp>) -> impl
                     Switch::new("set-override-enabled")
                         .checked(store.bundle.runtime.config_override.enabled)
                         .on_click(cx.listener(|this, _, _, cx| {
-                            this.store.toggle_config_override_enabled();
+                            let jp = this.json_override_input.read(cx).value().to_string();
+                            let ya = this.yaml_override_input.read(cx).value().to_string();
+                            let js = this.js_override_input.read(cx).value().to_string();
+                            let ntp = this.ntp_server_input.read(cx).value().to_string();
+                            this.store
+                                .toggle_config_override_enabled(&jp, &ya, &js, &ntp);
                             cx.notify();
                         })),
                 ),
@@ -1306,7 +1318,11 @@ pub fn render_settings(app: &CoreFlowApp, cx: &mut Context<CoreFlowApp>) -> impl
                                 .checked(store.bundle.runtime.config_override.js_enabled)
                                 .label(tr(lang, "启用 main(config) 脚本", "Enable main(config)"))
                                 .on_click(cx.listener(|this, _, _, cx| {
-                                    this.store.toggle_js_override_enabled();
+                                    let jp = this.json_override_input.read(cx).value().to_string();
+                                    let ya = this.yaml_override_input.read(cx).value().to_string();
+                                    let js = this.js_override_input.read(cx).value().to_string();
+                                    let ntp = this.ntp_server_input.read(cx).value().to_string();
+                                    this.store.toggle_js_override_enabled(&jp, &ya, &js, &ntp);
                                     cx.notify();
                                 })),
                         ),
