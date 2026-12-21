@@ -3,7 +3,7 @@ use std::fs;
 use std::io::Write;
 use std::net::IpAddr;
 use std::path::{Path, PathBuf};
-use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
 use std::sync::{Arc, Weak};
 use std::time::{Duration, Instant};
 
@@ -11,9 +11,9 @@ use coreflow_adapter::audit::{
     AuditRequestStatus, LiveConnectionObservation, RequestAuditor, sample_process_rss_bytes,
 };
 use coreflow_adapter::compiler::{
-    DynamicInboundEntry, apply_singbox_runtime_selections_to_json, build_tag_label_map,
-    chain_hop_tag, group_tag, node_tag, resolve_outbound_tag, singbox_hot_switch_plan_for_bundle,
-    singbox_runtime_selections,
+    DynamicInboundEntry, SINGBOX_DEFAULT_SELECTOR, apply_singbox_runtime_selections_to_json,
+    build_tag_label_map, chain_hop_tag, group_tag, mihomo_runtime_selections, node_tag,
+    resolve_outbound_tag, singbox_hot_switch_plan_for_bundle, singbox_runtime_selections,
 };
 use coreflow_adapter::ip_intel::{RawUnlockStatus, probe_ip_intel, probe_ip_intel_direct};
 use coreflow_adapter::mitm_ca::{
@@ -52,13 +52,13 @@ use coreflow_divert::{
 use coreflow_ir::{
     AuditSnapshot, CapturedHttpEntry, ChainId, CompiledConfigPreview, ConnectionSnapshot,
     CoreBinary, CoreKind, DiagnosticSeverity, DnsAuditEntry, EngineMode, FetchedSubscription,
-    GroupId, IPC_PROTOCOL_VERSION, IpIntelReport, IpcEvent, IpcFrame, IpcRequest, IpcResponseData,
-    IpcResult, LogEntry, MAX_IPC_FRAME_BYTES, MitmCaInfo, NodeId, OutboundTarget, ProbeResult,
-    ProxyChain, ProxyGroup, ProxyGroupKind, ProxyRunState, RequestAuditEntry, RoutingMode,
-    ServiceCapabilities, ServiceStatus, ServiceUnlockItem, ServiceUnlockStatus, StandaloneNode,
-    SubscriptionImportMode, UnifiedIrBundle, WebDavSyncDirection, WebDavSyncResult,
-    apply_substore_pipeline, normalize_ruleset_format, parse_subscription_full,
-    parse_subscription_payload, sanitize_ruleset_stem,
+    GroupId, HANDLED_BY_CLIENT_CODE, IPC_PROTOCOL_VERSION, IpIntelReport, IpcEvent, IpcFrame,
+    IpcRequest, IpcResponseData, IpcResult, LogEntry, MAX_IPC_FRAME_BYTES, MitmCaInfo, NodeId,
+    OutboundTarget, ProbeResult, ProxyChain, ProxyGroup, ProxyGroupKind, ProxyRunState,
+    RequestAuditEntry, RoutingMode, ServiceCapabilities, ServiceStatus, ServiceUnlockItem,
+    ServiceUnlockStatus, StandaloneNode, SubscriptionImportMode, UnifiedIrBundle,
+    WebDavSyncDirection, WebDavSyncResult, apply_substore_pipeline, normalize_ruleset_format,
+    parse_subscription_full, parse_subscription_payload, sanitize_ruleset_stem,
 };
 use futures::{SinkExt, StreamExt};
 use parking_lot::Mutex;
@@ -132,6 +132,267 @@ fn uses_userspace_divert_tun(
             || engine_mode == EngineMode::WinDivert)
 }
 
+fn default_core_tun_name() -> &'static str {
+    if cfg!(target_os = "macos") {
+        "utun88"
+    } else {
+        "CoreFlowTun"
+    }
+}
+
+fn parse_local_port(addr: &str) -> Option<u16> {
+    addr.trim()
+        .parse::<std::net::SocketAddr>()
+        .map(|sa| sa.port())
+        .ok()
+        .or_else(|| addr.trim().rsplit_once(':')?.1.parse::<u16>().ok())
+        .filter(|&p| p > 0)
+}
+
+/// Rejects TUN-mode configurations where both the TUN interface and the system proxy are disabled,
+/// so the service never reports `Running` while intercepting zero host traffic.
+fn validate_interception_configuration(bundle: &UnifiedIrBundle) -> anyhow::Result<()> {
+    if matches!(
+        bundle.runtime.engine_mode,
+        EngineMode::UtunSplit | EngineMode::WinDivert
+    ) && !bundle.runtime.tun_enabled
+        && !bundle.runtime.system_proxy_enabled
+    {
+        anyhow::bail!(coreflow_ir::i18n::tr(
+            "当前处于虚拟网卡 (TUN) 模式，但虚拟网卡与系统代理均已关闭，无法接管任何流量。请开启虚拟网卡 (TUN) 或切换为系统代理模式。",
+            "TUN mode is selected, but both the TUN interface and the system proxy are disabled, so no traffic would be intercepted. Enable TUN or switch to System Proxy mode.",
+        ));
+    }
+    Ok(())
+}
+
+/// Companion OS system proxy (`127.0.0.1:mixed_port`) must stay disabled when userspace divert TUN
+/// is active alongside per-app rules or app-whitelist mode; otherwise proxy-aware browsers connect
+/// to `127.0.0.1:mixed_port` over loopback and bypass `ProcessFlowRouter`'s per-PID routing.
+fn should_enable_companion_system_proxy(
+    engine_mode: EngineMode,
+    core_kind: CoreKind,
+    bundle: &UnifiedIrBundle,
+) -> bool {
+    if !bundle.runtime.system_proxy_enabled {
+        return false;
+    }
+    if uses_userspace_divert_tun(engine_mode, core_kind, bundle.runtime.tun_enabled)
+        && (!bundle.app_rules.is_empty() || bundle.runtime.app_whitelist_only)
+    {
+        return false;
+    }
+    true
+}
+
+fn is_tcp_and_udp_loopback_available(port: u16) -> bool {
+    std::net::TcpListener::bind(("127.0.0.1", port)).is_ok()
+        && std::net::UdpSocket::bind(("127.0.0.1", port)).is_ok()
+}
+
+/// Allocates (or reuses across hot reloads) a loopback TCP+UDP port for `SingBox` / `Mihomo`'s
+/// local DNS listener when `coreflow-divert`'s userspace TUN owns packet capture (`tun_active == false`
+/// inside the core config, so `198.18.0.1:53` is not bound by the core).
+fn resolve_local_dns_listen_port(
+    engine_mode: EngineMode,
+    core_kind: CoreKind,
+    tun_enabled: bool,
+    mixed_port: u16,
+    control_api_port: u16,
+    existing_port: Option<u16>,
+) -> anyhow::Result<Option<u16>> {
+    if !uses_userspace_divert_tun(engine_mode, core_kind, tun_enabled)
+        || core_kind == CoreKind::Xray
+    {
+        return Ok(None);
+    }
+
+    let http_port = mixed_port.saturating_add(1);
+    let is_reserved = |p: u16| p == 0 || p == mixed_port || p == http_port || p == control_api_port;
+
+    if let Some(prev) = existing_port.filter(|&p| !is_reserved(p)) {
+        return Ok(Some(prev));
+    }
+
+    for cand in 23953..=23999 {
+        if !is_reserved(cand) && is_tcp_and_udp_loopback_available(cand) {
+            return Ok(Some(cand));
+        }
+    }
+
+    for _ in 0..8 {
+        if let Ok(listener) = std::net::TcpListener::bind(("127.0.0.1", 0))
+            && let Ok(addr) = listener.local_addr()
+        {
+            let cand = addr.port();
+            drop(listener);
+            if !is_reserved(cand) && is_tcp_and_udp_loopback_available(cand) {
+                return Ok(Some(cand));
+            }
+        }
+    }
+
+    anyhow::bail!(coreflow_ir::i18n::tr(
+        "无法为本地 DNS 监听分配可用的回环端口 (127.0.0.1)",
+        "Could not allocate an available loopback port (127.0.0.1) for the local DNS listener",
+    ))
+}
+
+fn compute_dns_hijack_addr(core_kind: CoreKind, local_dns_listen_port: Option<u16>) -> String {
+    if let Some(dns_port) = local_dns_listen_port.filter(|&p| p > 0) {
+        format!("127.0.0.1:{dns_port}")
+    } else if core_kind == CoreKind::Xray {
+        "127.0.0.1:23953".to_string()
+    } else {
+        "198.18.0.1:53".to_string()
+    }
+}
+
+/// Builds the runtime selector + Clash mode reconciliation plan for a compiled core configuration
+/// so neither `sing-box` nor `Mihomo` (`cache.db` / unspecified `select` group defaults) diverges
+/// from the user's selected outbound/group state.
+fn build_runtime_selections_for_core(
+    core_kind: CoreKind,
+    bundle: &UnifiedIrBundle,
+    config_content: &str,
+) -> coreflow_adapter::RuntimeSelections {
+    match core_kind {
+        CoreKind::SingBox => singbox_runtime_selections(config_content),
+        CoreKind::Mihomo => {
+            let mode = match bundle.runtime.routing_mode {
+                RoutingMode::Rule => "rule",
+                RoutingMode::Global => "global",
+                RoutingMode::Direct => "direct",
+            };
+            coreflow_adapter::RuntimeSelections {
+                selections: mihomo_runtime_selections(bundle, config_content),
+                mode: Some(mode.to_string()),
+            }
+        }
+        CoreKind::Xray => coreflow_adapter::RuntimeSelections::default(),
+    }
+}
+
+fn resolve_select_group_target_tag(
+    core_kind: CoreKind,
+    target: &OutboundTarget,
+    bundle: &UnifiedIrBundle,
+) -> String {
+    if core_kind == CoreKind::SingBox {
+        match target {
+            OutboundTarget::Block => return "cf-block-group".to_string(),
+            OutboundTarget::DefaultOutbound => return SINGBOX_DEFAULT_SELECTOR.to_string(),
+            _ => {}
+        }
+    }
+    let (direct_tag, block_tag) = if core_kind == CoreKind::Mihomo {
+        ("DIRECT", "REJECT")
+    } else {
+        ("direct", "cf-block-group")
+    };
+    resolve_outbound_tag(target, bundle, direct_tag, block_tag)
+}
+
+/// Returns `true` when `next_bundle` (after applying `group_id.selected = Some(target)`) differs
+/// from `prev_bundle` in any field other than `group_id.selected` — including `subscriptions`
+/// (`enabled` toggles), `nodes`, `chains`, `rule_providers`, other `proxy_groups`, `app_rules`,
+/// `traffic_rules`, or `runtime.{dns, geo_routing, config_override, sniffer, ...}`.
+fn bundle_diverged_beyond_group_selection(
+    prev_bundle: &UnifiedIrBundle,
+    next_bundle_with_selection: &UnifiedIrBundle,
+    group_id: GroupId,
+    target: &OutboundTarget,
+) -> bool {
+    let mut normalized_prev = prev_bundle.clone();
+    if let Some(g) = normalized_prev
+        .proxy_groups
+        .iter_mut()
+        .find(|g| g.id == group_id)
+    {
+        g.selected = Some(target.clone());
+    }
+    normalized_prev != *next_bundle_with_selection
+}
+
+#[allow(clippy::too_many_arguments)]
+fn build_runtime_interception_plan(
+    bundle: &UnifiedIrBundle,
+    engine_mode: EngineMode,
+    core_kind: CoreKind,
+    http_port: u16,
+    local_dns_listen_port: Option<u16>,
+    dynamic_inbounds: &[DynamicInboundEntry],
+    tag_labels: &HashMap<String, String>,
+    primary_iface: Option<String>,
+    primary_gw: Option<String>,
+    primary_gw_v6: Option<String>,
+    bypass_pids: Vec<u32>,
+) -> InterceptionPlan {
+    let target_ports: Vec<TargetPortEntry> = dynamic_inbounds
+        .iter()
+        .map(|d| TargetPortEntry {
+            target: d.target.clone(),
+            listen_addr: d.listen_addr.clone(),
+            listen_port: d.listen_port,
+            socks_user: d.socks_user.clone(),
+            socks_pass: d.socks_pass.clone(),
+            outbound_label: tag_labels
+                .get(&d.target_outbound_tag)
+                .cloned()
+                .unwrap_or_else(|| d.target_outbound_tag.clone()),
+        })
+        .collect();
+    let (vps_server_ips, primary_vps_ips) = collect_active_vps_hosts(bundle);
+
+    InterceptionPlan {
+        mode: engine_mode,
+        app_rules: if bundle.runtime.routing_mode == RoutingMode::Rule {
+            bundle.app_rules.clone()
+        } else {
+            Vec::new()
+        },
+        app_whitelist_only: match bundle.runtime.routing_mode {
+            RoutingMode::Direct => true,
+            RoutingMode::Global => false,
+            RoutingMode::Rule => bundle.runtime.app_whitelist_only,
+        },
+        target_ports,
+        mixed_port: bundle.runtime.mixed_port,
+        http_port: Some(http_port),
+        dns_hijack_addr: compute_dns_hijack_addr(core_kind, local_dns_listen_port),
+        bypass_domains: bundle.runtime.system_proxy_bypass.clone(),
+        primary_interface: primary_iface,
+        primary_gateway: primary_gw,
+        primary_gateway_v6: primary_gw_v6,
+        vps_server_ips,
+        primary_vps_ips,
+        bypass_pids,
+    }
+    .with_default_outbound(bundle.runtime.default_outbound.clone())
+}
+
+/// Returns `true` for state-mutating IPC requests that must execute in strict FIFO arrival order
+/// per client connection so rapid clicks (`Node A -> Node B` or `Start -> Stop`) can never race.
+fn is_mutating_ipc_request(req: &IpcRequest) -> bool {
+    matches!(
+        req,
+        IpcRequest::SetMessageLanguage { .. }
+            | IpcRequest::ProxyStart { .. }
+            | IpcRequest::ProxyReload { .. }
+            | IpcRequest::SelectProxyGroup { .. }
+            | IpcRequest::ProxyStop
+            | IpcRequest::DaemonShutdown
+            | IpcRequest::CoreDownload { .. }
+            | IpcRequest::ConnClose { .. }
+            | IpcRequest::ConnCloseAll
+            | IpcRequest::NetworkRecover
+            | IpcRequest::WebDavSync { .. }
+            | IpcRequest::MitmStatusOrGenerateCa { .. }
+            | IpcRequest::MitmCaptureToggle { .. }
+            | IpcRequest::RefreshRuleProviders { .. }
+    )
+}
+
 #[cfg_attr(unix, allow(dead_code))]
 fn write_file_atomic_0600(dir: &Path, filename: &str, content: &[u8]) -> anyhow::Result<PathBuf> {
     fs::create_dir_all(dir)?;
@@ -161,6 +422,9 @@ fn write_file_atomic_0600(dir: &Path, filename: &str, content: &[u8]) -> anyhow:
 }
 
 type BundlePathsCache = Option<(Instant, HashMap<String, Vec<String>>)>;
+
+#[cfg(test)]
+type RequestTestDelayHook = Arc<dyn Fn(&IpcRequest) -> Option<Duration> + Send + Sync>;
 
 pub struct ServiceRuntime {
     pub base_dir: PathBuf,
@@ -192,8 +456,13 @@ pub struct ServiceRuntime {
     active_mode: Mutex<Option<EngineMode>>,
     active_secret: Mutex<String>,
     active_dynamic_inbounds: Mutex<Vec<DynamicInboundEntry>>,
+    active_dns_listen_port: Mutex<Option<u16>>,
     last_bundle: Mutex<Option<(UnifiedIrBundle, Option<String>)>>,
     running_singbox_config: Mutex<Option<String>>,
+    active_compiled_config: Mutex<Option<(CoreKind, String)>>,
+    config_revision: AtomicU64,
+    #[cfg(test)]
+    request_test_delay_hook: Mutex<Option<RequestTestDelayHook>>,
     live_log_watchers: AtomicUsize,
     live_conn_watchers: AtomicUsize,
     live_traffic_watchers: AtomicUsize,
@@ -291,8 +560,13 @@ impl ServiceRuntime {
             active_mode: Mutex::new(None),
             active_secret: Mutex::new(format!("cf-{}", Uuid::new_v4().simple())),
             active_dynamic_inbounds: Mutex::new(Vec::new()),
+            active_dns_listen_port: Mutex::new(None),
             last_bundle: Mutex::new(None),
             running_singbox_config: Mutex::new(None),
+            active_compiled_config: Mutex::new(None),
+            config_revision: AtomicU64::new(0),
+            #[cfg(test)]
+            request_test_delay_hook: Mutex::new(None),
             live_log_watchers: AtomicUsize::new(0),
             live_conn_watchers: AtomicUsize::new(0),
             live_traffic_watchers: AtomicUsize::new(0),
@@ -440,20 +714,38 @@ impl ServiceRuntime {
                                 if rt.sidecar.current_pid() != Some(pid) {
                                     continue;
                                 }
+                                rt.utun_backend.update_bypass_pids(&[std::process::id(), pid]);
+                                let restarts = rt.sidecar.restart_count();
                                 let snap_opt = {
                                     let mut st = rt.status.lock();
-                                    if matches!(st.state, ProxyRunState::Stopped | ProxyRunState::Stopping) {
+                                    if matches!(
+                                        st.state,
+                                        ProxyRunState::Stopped
+                                            | ProxyRunState::Stopping
+                                            | ProxyRunState::Starting
+                                    ) {
                                         None
                                     } else {
                                         st.state = ProxyRunState::Running;
                                         st.core_pid = Some(pid);
                                         st.active_core = Some(core_kind);
-                                        st.restart_count = rt.sidecar.restart_count();
+                                        st.restart_count = restarts;
+                                        st.config_revision = rt.current_config_revision();
                                         Some(st.clone())
                                     }
                                 };
                                 if let Some(snap) = snap_opt {
                                     let _ = rt.events_tx.send(IpcEvent::StateChanged(snap));
+                                }
+                                if restarts > 0 {
+                                    let weak_for_reconcile = Weak::clone(&weak_rt);
+                                    tokio::spawn(async move {
+                                        if let Some(rt_respawn) = weak_for_reconcile.upgrade() {
+                                            rt_respawn
+                                                .reconcile_after_crash_respawn(pid, core_kind)
+                                                .await;
+                                        }
+                                    });
                                 }
                             }
                             SidecarEvent::Restarting { attempt, backoff_secs, reason } => {
@@ -655,7 +947,9 @@ impl ServiceRuntime {
                         match mode {
                             EngineMode::UtunSplit => {
                                 let _ = rt.utun_backend.on_network_change(ev.clone()).await;
-                                let _ = rt.sys_proxy_backend.on_network_change(ev).await;
+                                if rt.guard.status_flags().1 {
+                                    let _ = rt.sys_proxy_backend.on_network_change(ev).await;
+                                }
                                 rt.sync_utun_snapshot_routes().await;
                             }
                             EngineMode::SystemProxy => {
@@ -666,7 +960,9 @@ impl ServiceRuntime {
                             }
                             EngineMode::WinDivert => {
                                 let _ = rt.utun_backend.on_network_change(ev.clone()).await;
-                                let _ = rt.sys_proxy_backend.on_network_change(ev).await;
+                                if rt.guard.status_flags().1 {
+                                    let _ = rt.sys_proxy_backend.on_network_change(ev).await;
+                                }
                                 rt.sync_utun_snapshot_routes().await;
                             }
                         }
@@ -697,29 +993,43 @@ impl ServiceRuntime {
         self.bg_tasks.lock().push(handle);
     }
 
+    fn resolve_active_utun_label(&self, use_userspace_divert: bool) -> String {
+        if !use_userspace_divert {
+            return default_core_tun_name().to_string();
+        }
+        #[cfg(target_os = "macos")]
+        {
+            self.utun_backend
+                .active_utun_name()
+                .unwrap_or_else(|| default_core_tun_name().to_string())
+        }
+        #[cfg(target_os = "linux")]
+        {
+            self.utun_backend
+                .installed_routes_snapshot()
+                .into_iter()
+                .find(|r| r.dest_cidr == "0.0.0.0/1")
+                .and_then(|r| r.via_interface)
+                .unwrap_or_else(|| default_core_tun_name().to_string())
+        }
+        #[cfg(not(any(target_os = "macos", target_os = "linux")))]
+        {
+            default_core_tun_name().to_string()
+        }
+    }
+
     async fn sync_utun_snapshot_routes(&self) {
         let installed = self.utun_backend.installed_routes_snapshot();
         if installed.is_empty() {
             return;
         }
-        #[cfg(target_os = "macos")]
-        let active_utun = self.utun_backend.active_utun_name();
-        #[cfg(target_os = "linux")]
-        let active_utun = Some("cftun0".to_string());
-        #[cfg(target_os = "windows")]
-        let active_utun = Some("CoreFlowTun".to_string());
-        #[cfg(not(any(target_os = "macos", target_os = "linux", target_os = "windows")))]
-        let active_utun: Option<String> = None;
-
-        if let Some(tun_name) = active_utun {
-            let guard_routes = Arc::clone(&self.guard);
-            let snaps: Vec<RouteSnapshot> =
-                installed.into_iter().map(RouteSnapshot::from).collect();
-            let _ = tokio::task::spawn_blocking(move || {
-                let _ = guard_routes.update_snapshot_routes(Some(tun_name), snaps);
-            })
-            .await;
-        }
+        let tun_name = self.resolve_active_utun_label(true);
+        let guard_routes = Arc::clone(&self.guard);
+        let snaps: Vec<RouteSnapshot> = installed.into_iter().map(RouteSnapshot::from).collect();
+        let _ = tokio::task::spawn_blocking(move || {
+            let _ = guard_routes.update_snapshot_routes(Some(tun_name), snaps);
+        })
+        .await;
     }
 
     /// Re-applies the system proxy when another program (or the OS) silently replaced it while
@@ -770,11 +1080,20 @@ impl ServiceRuntime {
         }
     }
 
+    fn current_config_revision(&self) -> u64 {
+        self.config_revision.load(Ordering::SeqCst)
+    }
+
+    fn next_config_revision(&self) -> u64 {
+        self.config_revision.fetch_add(1, Ordering::SeqCst) + 1
+    }
+
     pub fn current_status(&self) -> ServiceStatus {
         let mut st = self.status.lock().clone();
         st.core_pid = self.sidecar.current_pid();
         st.uptime_secs = self.sidecar.uptime_secs();
         st.restart_count = self.sidecar.restart_count();
+        st.config_revision = self.current_config_revision();
         st
     }
 
@@ -861,7 +1180,12 @@ impl ServiceRuntime {
         map
     }
 
-    async fn wait_for_inbound_ports(&self, mixed_port: u16, http_port: u16) -> anyhow::Result<()> {
+    async fn wait_for_inbound_ports(
+        &self,
+        mixed_port: u16,
+        http_port: u16,
+        control_api_port: u16,
+    ) -> anyhow::Result<()> {
         self.sidecar
             .wait_until_ready(mixed_port, Duration::from_secs(8))
             .await?;
@@ -870,7 +1194,110 @@ impl ServiceRuntime {
                 .wait_until_ready(http_port, Duration::from_secs(5))
                 .await?;
         }
+        if control_api_port > 0 && control_api_port != mixed_port && control_api_port != http_port {
+            self.sidecar
+                .wait_until_ready(control_api_port, Duration::from_secs(5))
+                .await?;
+        }
         Ok(())
+    }
+
+    pub(crate) async fn reconcile_core_runtime_selections(
+        &self,
+        core_kind: CoreKind,
+        bundle: &UnifiedIrBundle,
+        config_content: &str,
+        tc: &TelemetryClient,
+        startup_grace: Duration,
+    ) -> Result<(), coreflow_adapter::AdapterError> {
+        *self.active_compiled_config.lock() = Some((core_kind, config_content.to_string()));
+        let plan = build_runtime_selections_for_core(core_kind, bundle, config_content);
+        if plan.is_empty() {
+            if core_kind == CoreKind::SingBox {
+                *self.running_singbox_config.lock() = Some(config_content.to_string());
+            } else {
+                *self.running_singbox_config.lock() = None;
+            }
+            return Ok(());
+        }
+        match tc.apply_runtime_selections(&plan, startup_grace).await {
+            Ok(()) => {
+                if core_kind == CoreKind::SingBox {
+                    *self.running_singbox_config.lock() = Some(config_content.to_string());
+                } else {
+                    *self.running_singbox_config.lock() = None;
+                }
+                Ok(())
+            }
+            Err(err) => {
+                *self.running_singbox_config.lock() = None;
+                tracing::warn!(
+                    "Failed to reconcile {} runtime selections: {err}",
+                    core_kind.display_name()
+                );
+                Err(err)
+            }
+        }
+    }
+
+    pub(crate) async fn reconcile_after_crash_respawn(&self, pid: u32, core_kind: CoreKind) {
+        if self.sidecar.is_supervising() && self.sidecar.current_pid() != Some(pid) {
+            return;
+        }
+        let control_api_port = self.status.lock().control_api_port;
+        if control_api_port > 0 && self.sidecar.is_supervising() {
+            let _ = self
+                .sidecar
+                .wait_until_ready(control_api_port, Duration::from_secs(5))
+                .await;
+            if self.sidecar.current_pid() != Some(pid) {
+                return;
+            }
+        }
+        let bundle_opt = self.last_bundle.lock().as_ref().map(|(b, _)| b.clone());
+        let cfg_opt = self.active_compiled_config.lock().clone();
+        let tc_opt = self.telemetry_client.lock().clone();
+        if let (Some(bundle), Some((cfg_kind, cfg_text)), Some(tc)) = (bundle_opt, cfg_opt, tc_opt)
+            && cfg_kind == core_kind
+        {
+            let _ = self
+                .reconcile_core_runtime_selections(
+                    core_kind,
+                    &bundle,
+                    &cfg_text,
+                    &tc,
+                    Duration::from_secs(3),
+                )
+                .await;
+        }
+        let _ = self.utun_backend.close_all_connections().await;
+    }
+
+    fn record_running_status_and_emit(
+        &self,
+        bundle: &UnifiedIrBundle,
+        primary_iface: Option<String>,
+    ) -> ServiceStatus {
+        let rev = self.next_config_revision();
+        let snap = {
+            let mut st = self.status.lock();
+            st.state = ProxyRunState::Running;
+            st.active_core = Some(bundle.runtime.active_core);
+            st.engine_mode = Some(bundle.runtime.engine_mode);
+            st.routing_mode = Some(bundle.runtime.routing_mode);
+            st.default_outbound = Some(bundle.runtime.default_outbound.clone());
+            st.config_revision = rev;
+            st.core_pid = self.sidecar.current_pid();
+            st.uptime_secs = self.sidecar.uptime_secs();
+            st.restart_count = self.sidecar.restart_count();
+            st.mixed_port = bundle.runtime.mixed_port;
+            st.control_api_port = bundle.runtime.control_api_port;
+            st.active_interface = primary_iface;
+            st.last_error = None;
+            st.clone()
+        };
+        let _ = self.events_tx.send(IpcEvent::StateChanged(snap.clone()));
+        snap
     }
 
     pub async fn start_proxy(
@@ -895,7 +1322,13 @@ impl ServiceRuntime {
             let snap = {
                 let mut st = self.status.lock();
                 st.state = ProxyRunState::Stopped;
+                st.active_core = None;
+                st.engine_mode = None;
+                st.routing_mode = None;
+                st.default_outbound = None;
                 st.core_pid = None;
+                st.uptime_secs = 0;
+                st.config_revision = self.current_config_revision();
                 st.last_error = Some(err.to_string());
                 st.clone()
             };
@@ -921,6 +1354,8 @@ impl ServiceRuntime {
         bundle: UnifiedIrBundle,
         core_binary_override: Option<String>,
     ) -> anyhow::Result<ServiceStatus> {
+        validate_interception_configuration(&bundle)?;
+
         let is_privileged = is_privileged_process();
         let effective_override = if is_privileged {
             if core_binary_override.is_some() {
@@ -1002,6 +1437,16 @@ impl ServiceRuntime {
             || uses_userspace_divert_tun(engine_mode, core_kind, tun_enabled)
             || engine_mode == EngineMode::NeAppProxy;
         let secret = self.active_secret.lock().clone();
+        let reuse_dynamic_inbounds = self.active_dynamic_inbounds.lock().clone();
+        let prev_dns_port = *self.active_dns_listen_port.lock();
+        let local_dns_listen_port = resolve_local_dns_listen_port(
+            engine_mode,
+            core_kind,
+            tun_enabled,
+            bundle.runtime.mixed_port,
+            bundle.runtime.control_api_port,
+            prev_dns_port,
+        )?;
 
         let compile_opts = CompileOptions {
             control_api_secret: secret,
@@ -1013,7 +1458,8 @@ impl ServiceRuntime {
             allow_remote_sub_js: false,
             privileged_path_roots: self.privileged_policy_roots(),
             mihomo_smart_supported: self.mihomo_smart_supported(core_kind).await,
-            ..Default::default()
+            reuse_dynamic_inbounds,
+            local_dns_listen_port,
         };
         let bundle_for_compile = bundle.clone();
         let opts_for_compile = compile_opts.clone();
@@ -1039,56 +1485,24 @@ impl ServiceRuntime {
             bundle.runtime.mixed_port
         };
 
-        let target_ports: Vec<TargetPortEntry> = artifact
-            .dynamic_inbounds
-            .iter()
-            .map(|d| TargetPortEntry {
-                target: d.target.clone(),
-                listen_addr: d.listen_addr.clone(),
-                listen_port: d.listen_port,
-                socks_user: d.socks_user.clone(),
-                socks_pass: d.socks_pass.clone(),
-                outbound_label: tag_labels
-                    .get(&d.target_outbound_tag)
-                    .cloned()
-                    .unwrap_or_else(|| d.target_outbound_tag.clone()),
-            })
-            .collect();
-
         let mut bypass_pids = vec![std::process::id()];
         if let Some(cur_pid) = self.sidecar.current_pid() {
             bypass_pids.push(cur_pid);
         }
-        let (vps_server_ips, primary_vps_ips) = collect_active_vps_hosts(&bundle);
 
-        let plan = InterceptionPlan {
-            mode: engine_mode,
-            app_rules: if bundle.runtime.routing_mode == RoutingMode::Rule {
-                bundle.app_rules.clone()
-            } else {
-                Vec::new()
-            },
-            app_whitelist_only: match bundle.runtime.routing_mode {
-                RoutingMode::Direct => true,
-                RoutingMode::Global => false,
-                RoutingMode::Rule => bundle.runtime.app_whitelist_only,
-            },
-            target_ports,
-            mixed_port: bundle.runtime.mixed_port,
-            http_port: Some(http_port),
-            dns_hijack_addr: if core_kind == CoreKind::Xray {
-                "127.0.0.1:23953".to_string()
-            } else {
-                "198.18.0.1:53".to_string()
-            },
-            bypass_domains: bundle.runtime.system_proxy_bypass.clone(),
-            primary_interface: primary_iface.clone(),
-            primary_gateway: primary_gw,
-            primary_gateway_v6: primary_gw_v6,
-            vps_server_ips,
-            primary_vps_ips,
+        let plan = build_runtime_interception_plan(
+            &bundle,
+            engine_mode,
+            core_kind,
+            http_port,
+            local_dns_listen_port,
+            &artifact.dynamic_inbounds,
+            &tag_labels,
+            primary_iface.clone(),
+            primary_gw,
+            primary_gw_v6,
             bypass_pids,
-        };
+        );
 
         // Fast path 0: sing-box zero-restart hot-switch (`PUT /proxies/{selector}` + `PATCH /configs {"mode"}`)
         let running_cfg_opt = self.running_singbox_config.lock().clone();
@@ -1112,11 +1526,16 @@ impl ServiceRuntime {
                 && let Some(updated_running) =
                     apply_singbox_runtime_selections_to_json(&running_cfg, &hot_plan)
             {
-                *self.running_singbox_config.lock() = Some(updated_running);
+                *self.running_singbox_config.lock() = Some(updated_running.clone());
+                *self.active_compiled_config.lock() = Some((CoreKind::SingBox, updated_running));
+            } else {
+                *self.active_compiled_config.lock() =
+                    Some((CoreKind::SingBox, artifact.config_content.clone()));
             }
             let cfg_dest = self.work_dir.join(&artifact.config_filename);
             let _ = write_restricted_config(&cfg_dest, &artifact.config_content);
             *self.active_dynamic_inbounds.lock() = artifact.dynamic_inbounds;
+            *self.active_dns_listen_port.lock() = local_dns_listen_port;
             *self.last_bundle.lock() = Some((bundle.clone(), effective_override));
             self.apply_reload_interception_plan(
                 engine_mode,
@@ -1127,14 +1546,9 @@ impl ServiceRuntime {
                 http_port,
             )
             .await;
-            let snap = {
-                let mut st = self.status.lock();
-                st.active_interface = primary_iface;
-                st.last_error = None;
-                st.clone()
-            };
-            let _ = self.events_tx.send(IpcEvent::StateChanged(snap.clone()));
-            return Ok(snap);
+            let _ = self.utun_backend.close_all_connections().await;
+            let _ = tc.close_all_connections().await;
+            return Ok(self.record_running_status_and_emit(&bundle, primary_iface));
         }
 
         // Validate in an atomically created 0o600 staging file first so running proxy is NEVER disturbed
@@ -1160,8 +1574,6 @@ impl ServiceRuntime {
 
         let config_path = self.work_dir.join(&artifact.config_filename);
         fs::rename(&tmp_config, &config_path)?;
-        *self.active_dynamic_inbounds.lock() = artifact.dynamic_inbounds;
-        *self.last_bundle.lock() = Some((bundle.clone(), effective_override));
 
         // Fast path 1: Mihomo zero-restart in-process config reload via REST API
         let tc_opt = self.telemetry_client.lock().clone();
@@ -1169,6 +1581,18 @@ impl ServiceRuntime {
             && let Some(tc) = tc_opt.clone()
             && tc.reload_config(&config_path).await.is_ok()
         {
+            let _ = self
+                .reconcile_core_runtime_selections(
+                    CoreKind::Mihomo,
+                    &bundle,
+                    &artifact.config_content,
+                    &tc,
+                    Duration::from_secs(3),
+                )
+                .await;
+            *self.active_dynamic_inbounds.lock() = artifact.dynamic_inbounds;
+            *self.active_dns_listen_port.lock() = local_dns_listen_port;
+            *self.last_bundle.lock() = Some((bundle.clone(), effective_override));
             self.apply_reload_interception_plan(
                 engine_mode,
                 core_kind,
@@ -1178,17 +1602,16 @@ impl ServiceRuntime {
                 http_port,
             )
             .await;
-            let snap = {
-                let mut st = self.status.lock();
-                st.active_interface = primary_iface;
-                st.last_error = None;
-                st.clone()
-            };
-            let _ = self.events_tx.send(IpcEvent::StateChanged(snap.clone()));
-            return Ok(snap);
+            let _ = self.utun_backend.close_all_connections().await;
+            let _ = tc.close_all_connections().await;
+            return Ok(self.record_running_status_and_emit(&bundle, primary_iface));
         }
 
-        // Fast path 2: Seamlessly replace Sidecar child while preserving System Proxy & TUN
+        // Fast path 2: Seamlessly replace Sidecar child while preserving System Proxy & TUN.
+        // If starting or waiting for the new child fails after killing the old process, execute
+        // full Fail-Safe rollback so host networking is never left blackholed in a fake Running state.
+        let control_api_port =
+            parse_local_port(&artifact.control_api_addr).unwrap_or(bundle.runtime.control_api_port);
         let spec = SidecarSpec {
             core_kind,
             binary_path,
@@ -1198,23 +1621,59 @@ impl ServiceRuntime {
             expected_sha256: Some(bin_sha256),
             require_root_owned: is_privileged,
         };
-        let pid = self.sidecar.start(spec).await?;
-        self.wait_for_inbound_ports(bundle.runtime.mixed_port, http_port)
-            .await?;
-
-        if core_kind == CoreKind::SingBox {
-            *self.running_singbox_config.lock() = Some(artifact.config_content.clone());
-            let selections = singbox_runtime_selections(&artifact.config_content);
-            if !selections.is_empty()
-                && let Some(tc) = tc_opt
-            {
-                let _ = tc
-                    .apply_runtime_selections(&selections, Duration::from_secs(3))
+        let pid = match self.sidecar.start(spec).await {
+            Ok(pid) => pid,
+            Err(err) => {
+                let err_anyhow: anyhow::Error = err.into();
+                tracing::error!(
+                    "Sidecar restart failed during reload; rolling back host network: {err_anyhow}"
+                );
+                let _ = self
+                    .stop_proxy_unlocked_with_error(Some(err_anyhow.to_string()))
                     .await;
+                return Err(err_anyhow);
             }
-        } else {
-            *self.running_singbox_config.lock() = None;
+        };
+        if let Err(err) = self
+            .wait_for_inbound_ports(bundle.runtime.mixed_port, http_port, control_api_port)
+            .await
+        {
+            tracing::error!(
+                "Sidecar inbound readiness failed during reload; rolling back host network: {err}"
+            );
+            let _ = self
+                .stop_proxy_unlocked_with_error(Some(err.to_string()))
+                .await;
+            return Err(err);
         }
+
+        let tc = match tc_opt {
+            Some(existing) => existing,
+            None => {
+                let fresh = Arc::new(TelemetryClient::new(
+                    core_kind,
+                    artifact.control_api_addr.clone(),
+                    artifact.control_api_secret.clone(),
+                ));
+                fresh.set_tag_labels(tag_labels);
+                fresh.set_live_connections(self.live_conn_watchers.load(Ordering::Relaxed) > 0);
+                *self.telemetry_client.lock() = Some(Arc::clone(&fresh));
+                fresh
+            }
+        };
+        let _ = self
+            .reconcile_core_runtime_selections(
+                core_kind,
+                &bundle,
+                &artifact.config_content,
+                &tc,
+                Duration::from_secs(3),
+            )
+            .await;
+
+        *self.active_dynamic_inbounds.lock() = artifact.dynamic_inbounds;
+        *self.active_dns_listen_port.lock() = local_dns_listen_port;
+        *self.last_bundle.lock() = Some((bundle.clone(), effective_override));
 
         let mut updated_plan = plan;
         updated_plan.bypass_pids = vec![std::process::id(), pid];
@@ -1227,17 +1686,9 @@ impl ServiceRuntime {
             http_port,
         )
         .await;
+        let _ = self.utun_backend.close_all_connections().await;
 
-        let snap = {
-            let mut st = self.status.lock();
-            st.state = ProxyRunState::Running;
-            st.core_pid = Some(pid);
-            st.active_interface = primary_iface;
-            st.last_error = None;
-            st.clone()
-        };
-        let _ = self.events_tx.send(IpcEvent::StateChanged(snap.clone()));
-        Ok(snap)
+        Ok(self.record_running_status_and_emit(&bundle, primary_iface))
     }
 
     async fn effective_sysproxy_http_port(&self, raw_http_port: u16) -> u16 {
@@ -1268,7 +1719,7 @@ impl ServiceRuntime {
                     let _ = self.utun_backend.reload_rules(plan).await;
                     self.sync_utun_snapshot_routes().await;
                 }
-                if bundle.runtime.system_proxy_enabled {
+                if should_enable_companion_system_proxy(engine_mode, core_kind, bundle) {
                     let sys_plan = InterceptionPlan {
                         mode: EngineMode::SystemProxy,
                         mixed_port: bundle.runtime.mixed_port,
@@ -1277,7 +1728,17 @@ impl ServiceRuntime {
                         primary_interface: primary_iface.clone(),
                         ..Default::default()
                     };
-                    let _ = self.sys_proxy_backend.reload_rules(sys_plan).await;
+                    let ok = if self.guard.status_flags().1 {
+                        self.sys_proxy_backend.reload_rules(sys_plan).await.is_ok()
+                    } else {
+                        self.sys_proxy_backend.start(sys_plan).await.is_ok()
+                    };
+                    let cur_utun = self.guard.status_flags().0;
+                    self.guard.set_active_flags(cur_utun, ok);
+                } else if self.guard.status_flags().1 {
+                    let _ = self.sys_proxy_backend.stop().await;
+                    let cur_utun = self.guard.status_flags().0;
+                    self.guard.set_active_flags(cur_utun, false);
                 }
             }
             EngineMode::NeAppProxy => {
@@ -1297,25 +1758,36 @@ impl ServiceRuntime {
         let _guard = self.lifecycle_lock.lock().await;
         let is_running = self.status.lock().state == ProxyRunState::Running;
 
-        let mut bundle = match bundle_opt {
+        let (mut bundle, diverged_from_running, prev_override) = match bundle_opt {
             Some(mut b) => {
                 if let Some(g) = b.proxy_groups.iter_mut().find(|g| g.id == group_id) {
                     g.selected = Some(target.clone());
                 }
-                b
+                let (diverged, prev_ov) = match self.last_bundle.lock().as_ref() {
+                    Some((prev_b, prev_ov)) => (
+                        bundle_diverged_beyond_group_selection(prev_b, &b, group_id, &target),
+                        prev_ov.clone(),
+                    ),
+                    None => (true, None),
+                };
+                (b, diverged, prev_ov)
             }
             None => {
-                let mut cached = self
+                let (mut cached, prev_ov) = self
                     .last_bundle
                     .lock()
                     .as_ref()
-                    .map(|(b, _)| b.clone())
-                    .ok_or_else(|| anyhow::anyhow!(coreflow_ir::trf!("守护服务尚未缓存运行配置，请附带完整配置重试",
-"The service has no cached configuration yet; retry with the full configuration")))?;
+                    .map(|(b, ov)| (b.clone(), ov.clone()))
+                    .ok_or_else(|| {
+                        anyhow::anyhow!(coreflow_ir::trf!(
+                            "守护服务尚未缓存运行配置，请附带完整配置重试",
+                            "The service has no cached configuration yet; retry with the full configuration"
+                        ))
+                    })?;
                 if let Some(g) = cached.proxy_groups.iter_mut().find(|g| g.id == group_id) {
                     g.selected = Some(target.clone());
                 }
-                cached
+                (cached, false, prev_ov)
             }
         };
 
@@ -1326,21 +1798,71 @@ impl ServiceRuntime {
             return Ok(self.current_status());
         }
 
+        if diverged_from_running {
+            return self.reload_proxy_unlocked(bundle, prev_override).await;
+        }
+
         let core_kind = bundle.runtime.active_core;
+        let engine_mode = bundle.runtime.engine_mode;
+        let tun_enabled = bundle.runtime.tun_enabled;
         let selector_tag = group_tag(group_id);
-        let (direct_tag, block_tag) = if core_kind == CoreKind::Mihomo {
-            ("DIRECT", "REJECT")
-        } else {
-            ("direct", "block")
+        let target_tag = resolve_select_group_target_tag(core_kind, &target, &bundle);
+
+        let ((primary_iface, primary_gw), primary_gw_v6) = tokio::task::spawn_blocking(|| {
+            (
+                NetworkGuard::detect_primary_route(),
+                detect_any_primary_ipv6_gateway(),
+            )
+        })
+        .await
+        .unwrap_or(((None, None), None));
+        let resolved_bundle_paths = self.cached_bundle_paths().await;
+        let local_ruleset_paths = self.discover_local_rulesets();
+        let secret = self.active_secret.lock().clone();
+        let use_dynamic = core_kind == CoreKind::Xray
+            || uses_userspace_divert_tun(engine_mode, core_kind, tun_enabled)
+            || engine_mode == EngineMode::NeAppProxy;
+        let reuse_dynamic_inbounds = self.active_dynamic_inbounds.lock().clone();
+        let local_dns_listen_port = resolve_local_dns_listen_port(
+            engine_mode,
+            core_kind,
+            tun_enabled,
+            bundle.runtime.mixed_port,
+            bundle.runtime.control_api_port,
+            *self.active_dns_listen_port.lock(),
+        )?;
+        let opts = CompileOptions {
+            control_api_secret: secret,
+            outbound_interface: primary_iface.clone(),
+            use_dynamic_inbound_mapping: use_dynamic,
+            dynamic_port_base: 24000,
+            resolved_bundle_paths,
+            local_ruleset_paths,
+            allow_remote_sub_js: false,
+            privileged_path_roots: self.privileged_policy_roots(),
+            mihomo_smart_supported: self.mihomo_smart_supported(core_kind).await,
+            reuse_dynamic_inbounds,
+            local_dns_listen_port,
         };
-        let target_tag = resolve_outbound_tag(&target, &bundle, direct_tag, block_tag);
+        let bundle_for_compile = bundle.clone();
+        let artifact = tokio::task::spawn_blocking(move || {
+            compile_bundle(&bundle_for_compile, core_kind, &opts)
+        })
+        .await
+        .map_err(|e| {
+            anyhow::anyhow!(coreflow_ir::trf!(
+                "编译配置任务失败: {e}",
+                "Compiling the configuration failed: {e}"
+            ))
+        })??;
 
         let tc_opt = self.telemetry_client.lock().clone();
         if matches!(core_kind, CoreKind::SingBox | CoreKind::Mihomo)
             && let Some(tc) = tc_opt
             && tc.select_proxy(&selector_tag, &target_tag).await.is_ok()
         {
-            tc.set_tag_labels(build_tag_label_map(&bundle));
+            let tag_labels = build_tag_label_map(&bundle);
+            tc.set_tag_labels(tag_labels.clone());
             if core_kind == CoreKind::SingBox {
                 let delta = coreflow_adapter::RuntimeSelections {
                     selections: vec![(selector_tag, target_tag)],
@@ -1352,57 +1874,67 @@ impl ServiceRuntime {
                     .as_deref()
                     .and_then(|cfg| apply_singbox_runtime_selections_to_json(cfg, &delta));
                 if let Some(cfg) = updated {
-                    *self.running_singbox_config.lock() = Some(cfg);
+                    *self.running_singbox_config.lock() = Some(cfg.clone());
+                    *self.active_compiled_config.lock() = Some((CoreKind::SingBox, cfg));
+                } else {
+                    *self.active_compiled_config.lock() =
+                        Some((CoreKind::SingBox, artifact.config_content.clone()));
                 }
+            } else {
+                *self.active_compiled_config.lock() =
+                    Some((core_kind, artifact.config_content.clone()));
             }
-            let (primary_iface, _) =
-                tokio::task::spawn_blocking(NetworkGuard::detect_primary_route)
-                    .await
-                    .unwrap_or((None, None));
-            let resolved_bundle_paths = self.cached_bundle_paths().await;
-            let local_ruleset_paths = self.discover_local_rulesets();
-            let secret = self.active_secret.lock().clone();
-            let use_dynamic = core_kind == CoreKind::Xray
-                || uses_userspace_divert_tun(
-                    bundle.runtime.engine_mode,
-                    core_kind,
-                    bundle.runtime.tun_enabled,
-                )
-                || bundle.runtime.engine_mode == EngineMode::NeAppProxy;
-            let opts = CompileOptions {
-                control_api_secret: secret,
-                outbound_interface: primary_iface,
-                use_dynamic_inbound_mapping: use_dynamic,
-                dynamic_port_base: 24000,
-                resolved_bundle_paths,
-                local_ruleset_paths,
-                allow_remote_sub_js: false,
-                privileged_path_roots: self.privileged_policy_roots(),
-                mihomo_smart_supported: self.mihomo_smart_supported(core_kind).await,
-                ..Default::default()
+
+            let _ = write_restricted_config(
+                &self.work_dir.join(&artifact.config_filename),
+                &artifact.config_content,
+            );
+            *self.active_dynamic_inbounds.lock() = artifact.dynamic_inbounds.clone();
+            *self.active_dns_listen_port.lock() = local_dns_listen_port;
+
+            let http_port = if core_kind == CoreKind::Xray {
+                bundle.runtime.mixed_port.saturating_add(1)
+            } else {
+                bundle.runtime.mixed_port
             };
-            let work_dir = self.work_dir.clone();
-            let bundle_for_persist = bundle.clone();
-            let _ = tokio::task::spawn_blocking(move || {
-                if let Ok(art) = compile_bundle(&bundle_for_persist, core_kind, &opts) {
-                    let _ = write_restricted_config(
-                        &work_dir.join(&art.config_filename),
-                        &art.config_content,
-                    );
-                }
-            })
+            let mut bypass_pids = vec![std::process::id()];
+            if let Some(cur_pid) = self.sidecar.current_pid() {
+                bypass_pids.push(cur_pid);
+            }
+            let plan = build_runtime_interception_plan(
+                &bundle,
+                engine_mode,
+                core_kind,
+                http_port,
+                local_dns_listen_port,
+                &artifact.dynamic_inbounds,
+                &tag_labels,
+                primary_iface.clone(),
+                primary_gw,
+                primary_gw_v6,
+                bypass_pids,
+            );
+            self.apply_reload_interception_plan(
+                engine_mode,
+                core_kind,
+                &bundle,
+                plan,
+                &primary_iface,
+                http_port,
+            )
             .await;
+            let _ = self.utun_backend.close_all_connections().await;
+            let _ = tc.close_all_connections().await;
+
+            let status = self.record_running_status_and_emit(&bundle, primary_iface);
             if let Some(saved) = self.last_bundle.lock().as_mut() {
                 saved.0 = std::mem::take(&mut bundle);
+            } else {
+                *self.last_bundle.lock() = Some((bundle, prev_override));
             }
-            return Ok(self.current_status());
+            return Ok(status);
         }
 
-        let prev_override = self
-            .last_bundle
-            .lock()
-            .as_ref()
-            .and_then(|(_, b)| b.clone());
         self.reload_proxy_unlocked(bundle, prev_override).await
     }
 
@@ -1418,6 +1950,8 @@ impl ServiceRuntime {
             st.state = ProxyRunState::Starting;
             st.last_error = None;
         }
+
+        validate_interception_configuration(&bundle)?;
 
         let core_kind = bundle.runtime.active_core;
         let engine_mode = bundle.runtime.engine_mode;
@@ -1455,6 +1989,14 @@ impl ServiceRuntime {
             SidecarManager::ensure_local_port_available(http_port)?;
         }
         SidecarManager::ensure_local_port_available(bundle.runtime.control_api_port)?;
+        let local_dns_listen_port = resolve_local_dns_listen_port(
+            engine_mode,
+            core_kind,
+            tun_enabled,
+            bundle.runtime.mixed_port,
+            bundle.runtime.control_api_port,
+            None,
+        )?;
 
         let cores = Arc::clone(&self.cores);
         let ov_clone = effective_override.clone();
@@ -1462,12 +2004,16 @@ impl ServiceRuntime {
             cores.resolve_binary(core_kind, ov_clone.as_deref())
         })
         .await
-        .map_err(|e| anyhow::anyhow!(coreflow_ir::trf!("解析内核路径任务失败: {e}",
-"Resolving the core path failed: {e}")))?
+        .map_err(|e| {
+            anyhow::anyhow!(coreflow_ir::trf!(
+                "解析内核路径任务失败: {e}",
+                "Resolving the core path failed: {e}"
+            ))
+        })?
         .ok_or_else(|| {
-            anyhow::anyhow!(
-                coreflow_ir::trf!("未找到 {} 内核二进制文件，请在「内核与设置」页面下载或安装后重试",
-"{} core binary not found; download or install it on the Cores & Settings page and retry",
+            anyhow::anyhow!(coreflow_ir::trf!(
+                "未找到 {} 内核二进制文件，请在「内核与设置」页面下载或安装后重试",
+                "{} core binary not found; download or install it on the Cores & Settings page and retry",
                 core_kind.display_name()
             ))
         })?;
@@ -1511,7 +2057,8 @@ impl ServiceRuntime {
             allow_remote_sub_js: false,
             privileged_path_roots: self.privileged_policy_roots(),
             mihomo_smart_supported: self.mihomo_smart_supported(core_kind).await,
-            ..Default::default()
+            reuse_dynamic_inbounds: Vec::new(),
+            local_dns_listen_port,
         };
 
         let bundle_for_compile = bundle.clone();
@@ -1556,12 +2103,17 @@ impl ServiceRuntime {
         let will_touch_proxy = engine_mode == EngineMode::SystemProxy
             || (matches!(engine_mode, EngineMode::UtunSplit | EngineMode::WinDivert)
                 && bundle.runtime.system_proxy_enabled);
+        let initial_utun = will_touch_dns.then(|| default_core_tun_name().to_string());
 
         // Fail-safe invariant: never touch routes, DNS or system proxy without a durable snapshot to
         // roll back to after a crash.
         let guard_for_snap = Arc::clone(&self.guard);
         let snapshot_res = tokio::task::spawn_blocking(move || {
-            guard_for_snap.capture_snapshot_with_scope(None, will_touch_dns, will_touch_proxy)
+            guard_for_snap.capture_snapshot_with_scope(
+                initial_utun,
+                will_touch_dns,
+                will_touch_proxy,
+            )
         })
         .await
         .map_err(|e| anyhow::anyhow!("snapshot task failed: {e}"))
@@ -1573,6 +2125,8 @@ impl ServiceRuntime {
             )));
         }
 
+        let control_api_port =
+            parse_local_port(&artifact.control_api_addr).unwrap_or(bundle.runtime.control_api_port);
         let spec = SidecarSpec {
             core_kind,
             binary_path,
@@ -1592,7 +2146,7 @@ impl ServiceRuntime {
         };
 
         if let Err(err) = self
-            .wait_for_inbound_ports(bundle.runtime.mixed_port, http_port)
+            .wait_for_inbound_ports(bundle.runtime.mixed_port, http_port, control_api_port)
             .await
         {
             let _ = self.sidecar.stop().await;
@@ -1602,51 +2156,19 @@ impl ServiceRuntime {
         }
 
         let tag_labels = build_tag_label_map(&bundle);
-        let target_ports: Vec<TargetPortEntry> = artifact
-            .dynamic_inbounds
-            .iter()
-            .map(|d| TargetPortEntry {
-                target: d.target.clone(),
-                listen_addr: d.listen_addr.clone(),
-                listen_port: d.listen_port,
-                socks_user: d.socks_user.clone(),
-                socks_pass: d.socks_pass.clone(),
-                outbound_label: tag_labels
-                    .get(&d.target_outbound_tag)
-                    .cloned()
-                    .unwrap_or_else(|| d.target_outbound_tag.clone()),
-            })
-            .collect();
-        let (vps_server_ips, primary_vps_ips) = collect_active_vps_hosts(&bundle);
-
-        let plan = InterceptionPlan {
-            mode: engine_mode,
-            app_rules: if bundle.runtime.routing_mode == RoutingMode::Rule {
-                bundle.app_rules.clone()
-            } else {
-                Vec::new()
-            },
-            app_whitelist_only: match bundle.runtime.routing_mode {
-                RoutingMode::Direct => true,
-                RoutingMode::Global => false,
-                RoutingMode::Rule => bundle.runtime.app_whitelist_only,
-            },
-            target_ports,
-            mixed_port: bundle.runtime.mixed_port,
-            http_port: Some(http_port),
-            dns_hijack_addr: if core_kind == CoreKind::Xray {
-                "127.0.0.1:23953".to_string()
-            } else {
-                "198.18.0.1:53".to_string()
-            },
-            bypass_domains: bundle.runtime.system_proxy_bypass.clone(),
-            primary_interface: primary_iface.clone(),
-            primary_gateway: primary_gw,
-            primary_gateway_v6: primary_gw_v6,
-            vps_server_ips,
-            primary_vps_ips,
-            bypass_pids: vec![std::process::id(), pid],
-        };
+        let plan = build_runtime_interception_plan(
+            &bundle,
+            engine_mode,
+            core_kind,
+            http_port,
+            local_dns_listen_port,
+            &artifact.dynamic_inbounds,
+            &tag_labels,
+            primary_iface.clone(),
+            primary_gw,
+            primary_gw_v6,
+            vec![std::process::id(), pid],
+        );
 
         let mut sys_proxy_active = false;
         let mut active_utun = None;
@@ -1665,26 +2187,11 @@ impl ServiceRuntime {
                     if let Err(err) = self.utun_backend.start(plan).await {
                         backend_err = Some(err.into());
                     } else {
-                        #[cfg(target_os = "macos")]
-                        {
-                            active_utun = self.utun_backend.active_utun_name();
-                        }
-                        #[cfg(target_os = "linux")]
-                        {
-                            active_utun = Some("cftun0".to_string());
-                        }
-                        #[cfg(target_os = "windows")]
-                        {
-                            active_utun = Some("CoreFlowTun".to_string());
-                        }
+                        active_utun = Some(self.resolve_active_utun_label(true));
                         self.sync_utun_snapshot_routes().await;
                     }
                 } else if tun_enabled {
-                    let tun_label = if cfg!(target_os = "macos") {
-                        "utun88".to_string()
-                    } else {
-                        "CoreFlowTun".to_string()
-                    };
+                    let tun_label = default_core_tun_name().to_string();
                     active_utun = Some(tun_label.clone());
                     let guard_routes = Arc::clone(&self.guard);
                     let _ = tokio::task::spawn_blocking(move || {
@@ -1701,21 +2208,30 @@ impl ServiceRuntime {
                         .await;
                     }
                 }
-                if backend_err.is_none() && bundle.runtime.system_proxy_enabled {
-                    let sys_plan = InterceptionPlan {
-                        mode: EngineMode::SystemProxy,
-                        mixed_port: bundle.runtime.mixed_port,
-                        http_port: Some(http_port),
-                        bypass_domains: bundle.runtime.system_proxy_bypass.clone(),
-                        primary_interface: primary_iface.clone(),
-                        ..Default::default()
-                    };
-                    if let Err(err) = self.sys_proxy_backend.start(sys_plan).await {
-                        tracing::warn!(
-                            "Enabling the system proxy alongside TUN mode failed: {err}"
-                        );
+                if backend_err.is_none() {
+                    if should_enable_companion_system_proxy(engine_mode, core_kind, &bundle) {
+                        let sys_plan = InterceptionPlan {
+                            mode: EngineMode::SystemProxy,
+                            mixed_port: bundle.runtime.mixed_port,
+                            http_port: Some(http_port),
+                            bypass_domains: bundle.runtime.system_proxy_bypass.clone(),
+                            primary_interface: primary_iface.clone(),
+                            ..Default::default()
+                        };
+                        if let Err(err) = self.sys_proxy_backend.start(sys_plan).await {
+                            tracing::warn!(
+                                "Enabling the system proxy alongside TUN mode failed: {err}"
+                            );
+                        } else {
+                            sys_proxy_active = true;
+                        }
                     } else {
-                        sys_proxy_active = true;
+                        if bundle.runtime.system_proxy_enabled {
+                            tracing::info!(
+                                "Skipping companion system proxy in userspace divert mode so per-app rules are enforced"
+                            );
+                        }
+                        let _ = self.sys_proxy_backend.stop().await;
                     }
                 }
             }
@@ -1729,6 +2245,7 @@ impl ServiceRuntime {
         if let Some(err) = backend_err {
             let _ = self.utun_backend.stop().await;
             let _ = self.sys_proxy_backend.stop().await;
+            let _ = self.ne_backend.stop().await;
             let _ = self.sidecar.stop().await;
             let guard_rb = Arc::clone(&self.guard);
             let _ = tokio::task::spawn_blocking(move || guard_rb.recover_if_dirty()).await;
@@ -1738,12 +2255,8 @@ impl ServiceRuntime {
         self.guard.set_active_flags(active_utun, sys_proxy_active);
         *self.active_mode.lock() = Some(engine_mode);
         *self.active_dynamic_inbounds.lock() = artifact.dynamic_inbounds;
+        *self.active_dns_listen_port.lock() = local_dns_listen_port;
         *self.last_bundle.lock() = Some((bundle.clone(), effective_override));
-        if core_kind == CoreKind::SingBox {
-            *self.running_singbox_config.lock() = Some(artifact.config_content.clone());
-        } else {
-            *self.running_singbox_config.lock() = None;
-        }
 
         let telemetry_client = Arc::new(TelemetryClient::new(
             core_kind,
@@ -1752,14 +2265,15 @@ impl ServiceRuntime {
         ));
         telemetry_client.set_tag_labels(tag_labels);
         telemetry_client.set_live_connections(self.live_conn_watchers.load(Ordering::Relaxed) > 0);
-        if core_kind == CoreKind::SingBox {
-            let selections = singbox_runtime_selections(&artifact.config_content);
-            if !selections.is_empty() {
-                let _ = telemetry_client
-                    .apply_runtime_selections(&selections, Duration::from_secs(3))
-                    .await;
-            }
-        }
+        let _ = self
+            .reconcile_core_runtime_selections(
+                core_kind,
+                &bundle,
+                &artifact.config_content,
+                &telemetry_client,
+                Duration::from_secs(3),
+            )
+            .await;
         *self.telemetry_client.lock() = Some(Arc::clone(&telemetry_client));
 
         // Start unified telemetry aggregator gated on live watcher counts (`live_traffic_watchers`, `live_conn_watchers`)
@@ -1819,20 +2333,7 @@ impl ServiceRuntime {
         };
         *self.telemetry_task.lock() = Some(bridge_handle);
 
-        let snap = {
-            let mut st = self.status.lock();
-            st.state = ProxyRunState::Running;
-            st.active_core = Some(core_kind);
-            st.engine_mode = Some(engine_mode);
-            st.core_pid = Some(pid);
-            st.mixed_port = bundle.runtime.mixed_port;
-            st.control_api_port = bundle.runtime.control_api_port;
-            st.active_interface = primary_iface;
-            st.last_error = None;
-            st.clone()
-        };
-        let _ = self.events_tx.send(IpcEvent::StateChanged(snap.clone()));
-        Ok(snap)
+        Ok(self.record_running_status_and_emit(&bundle, primary_iface))
     }
 
     fn weak_self(&self) -> Weak<Self> {
@@ -1845,6 +2346,13 @@ impl ServiceRuntime {
     }
 
     async fn stop_proxy_unlocked(&self) -> anyhow::Result<ServiceStatus> {
+        self.stop_proxy_unlocked_with_error(None).await
+    }
+
+    async fn stop_proxy_unlocked_with_error(
+        &self,
+        last_error: Option<String>,
+    ) -> anyhow::Result<ServiceStatus> {
         if let Some(task) = self.telemetry_task.lock().take() {
             task.abort();
         }
@@ -1865,17 +2373,27 @@ impl ServiceRuntime {
         let _ = tokio::task::spawn_blocking(move || guard_rb.recover_if_dirty()).await;
         self.auditor.mark_all_closed();
         self.active_dynamic_inbounds.lock().clear();
+        *self.active_dns_listen_port.lock() = None;
         *self.active_mode.lock() = None;
         *self.last_bundle.lock() = None;
         *self.running_singbox_config.lock() = None;
+        *self.active_compiled_config.lock() = None;
         self.needs_post_wake_restart.store(false, Ordering::SeqCst);
         *self.suppressed_circuit_break.lock() = None;
 
         let snap = {
             let mut st = self.status.lock();
             st.state = ProxyRunState::Stopped;
+            st.active_core = None;
+            st.engine_mode = None;
+            st.routing_mode = None;
+            st.default_outbound = None;
             st.core_pid = None;
             st.uptime_secs = 0;
+            st.config_revision = self.current_config_revision();
+            if let Some(err) = last_error {
+                st.last_error = Some(err);
+            }
             st.clone()
         };
         let _ = self.events_tx.send(IpcEvent::StateChanged(snap.clone()));
@@ -2029,14 +2547,35 @@ impl ServiceRuntime {
     }
 
     pub async fn handle_request(&self, req: IpcRequest) -> IpcResult {
+        self.handle_request_with_privilege(req, is_privileged_process())
+            .await
+    }
+
+    pub(crate) async fn handle_request_with_privilege(
+        &self,
+        req: IpcRequest,
+        is_privileged: bool,
+    ) -> IpcResult {
+        #[cfg(test)]
+        {
+            let delay = self
+                .request_test_delay_hook
+                .lock()
+                .as_ref()
+                .and_then(|hook| hook(&req));
+            if let Some(d) = delay {
+                tokio::time::sleep(d).await;
+            }
+        }
+
         // Network fetches and parsing of remote content need no privileges: a root / LocalSystem
         // daemon leaves them to the desktop client process to keep its own attack surface small.
-        if req.runs_in_client_process() && is_privileged_process() {
+        if req.is_client_only() && is_privileged {
             return IpcResult::Err {
-                code: "HANDLED_BY_CLIENT".to_string(),
+                code: HANDLED_BY_CLIENT_CODE.to_string(),
                 message: coreflow_ir::i18n::tr(
-                    "系统提权守护服务不执行订阅拉取、WebDAV、出口检测、更新检查与任意目标测速，这些操作由桌面客户端直接完成",
-                    "The privileged service does not run subscription fetches, WebDAV, exit-IP checks, update checks or arbitrary-target probes; the desktop client performs them itself",
+                    "系统提权守护服务不执行订阅拉取、规则集下载、WebDAV、出口检测、更新检查与任意目标测速，这些操作由桌面客户端直接完成",
+                    "The privileged service does not run subscription fetches, rule-set downloads, WebDAV, exit-IP checks, update checks or arbitrary-target probes; the desktop client performs them itself",
                 )
                 .to_string(),
             };
@@ -2132,11 +2671,14 @@ impl ServiceRuntime {
                 data: IpcResponseData::Status(self.current_status()),
             },
             IpcRequest::DaemonShutdown => {
-                if is_privileged_process() {
+                if is_privileged {
                     return IpcResult::Err {
                         code: "PRIVILEGED_DAEMON_PROTECTED".to_string(),
-                        message:
-                            coreflow_ir::i18n::tr("系统级守护进程由系统服务管理器托管，不随图形界面退出而关闭", "The system service is managed by the OS service manager and does not exit with the GUI").to_string(),
+                        message: coreflow_ir::i18n::tr(
+                            "系统级守护进程由系统服务管理器托管，不随图形界面退出而关闭",
+                            "The system service is managed by the OS service manager and does not exit with the GUI",
+                        )
+                        .to_string(),
                     };
                 }
                 let _ = self.stop_proxy_internal().await;
@@ -2167,13 +2709,36 @@ impl ServiceRuntime {
                 chain_ids,
                 test_url,
             } => {
+                let (is_running, active_core, mixed_port) = {
+                    let st = self.status.lock();
+                    (
+                        st.state == ProxyRunState::Running,
+                        st.active_core,
+                        st.mixed_port,
+                    )
+                };
+                if is_privileged && !is_running {
+                    return IpcResult::Err {
+                        code: HANDLED_BY_CLIENT_CODE.to_string(),
+                        message: coreflow_ir::i18n::tr(
+                            "代理未启动时，系统提权守护服务不直接发起外部测速，由桌面客户端在用户态执行",
+                            "When the proxy is stopped, the privileged service does not probe external targets directly; the desktop client runs the probe in user space",
+                        )
+                        .to_string(),
+                    };
+                }
+
                 let effective_bundle = match bundle {
                     Some(b) => Some(b),
                     None => self.last_bundle.lock().as_ref().map(|(b, _)| b.clone()),
                 };
                 let Some(bundle) = effective_bundle else {
                     let _now = chrono::Utc::now();
-                    let msg = coreflow_ir::i18n::tr("守护服务尚未缓存运行配置，请先启动代理或附带完整配置重试", "The service has no cached configuration yet; start the proxy first or retry with the full configuration").to_string();
+                    let msg = coreflow_ir::i18n::tr(
+                        "守护服务尚未缓存运行配置，请先启动代理或附带完整配置重试",
+                        "The service has no cached configuration yet; start the proxy first or retry with the full configuration",
+                    )
+                    .to_string();
                     let mut results = Vec::with_capacity(node_ids.len() + chain_ids.len());
                     for nid in node_ids {
                         results.push(ProbeResult::failure(Some(nid), None, msg.clone()));
@@ -2186,14 +2751,6 @@ impl ServiceRuntime {
                     };
                 };
 
-                let (is_running, active_core, mixed_port) = {
-                    let st = self.status.lock();
-                    (
-                        st.state == ProxyRunState::Running,
-                        st.active_core,
-                        st.mixed_port,
-                    )
-                };
                 let tc_opt = self.telemetry_client.lock().clone();
                 let dyn_socks_map: HashMap<OutboundTarget, String> = self
                     .active_dynamic_inbounds
@@ -2202,13 +2759,52 @@ impl ServiceRuntime {
                     .map(|d| (d.target.clone(), format_dynamic_socks5_url(d)))
                     .collect();
 
+                let default_target = bundle.runtime.default_outbound.clone();
+                let routing_mode = bundle.runtime.routing_mode;
+                let has_clash_delay_api = is_running
+                    && matches!(active_core, Some(CoreKind::SingBox | CoreKind::Mihomo))
+                    && tc_opt.is_some();
+
+                if is_privileged && !has_clash_delay_api {
+                    let any_unproxied_node = node_ids.iter().any(|nid| {
+                        let has_dyn = dyn_socks_map.contains_key(&OutboundTarget::Node(*nid));
+                        let is_def = is_running
+                            && mixed_port > 0
+                            && routing_mode != RoutingMode::Direct
+                            && default_target == OutboundTarget::Node(*nid);
+                        !has_dyn && !is_def
+                    });
+                    let any_unproxied_chain = chain_ids.iter().any(|cid| {
+                        let has_dyn = dyn_socks_map.contains_key(&OutboundTarget::Chain(*cid));
+                        let is_def = is_running
+                            && mixed_port > 0
+                            && routing_mode != RoutingMode::Direct
+                            && default_target == OutboundTarget::Chain(*cid);
+                        !has_dyn && !is_def
+                    });
+                    if any_unproxied_node || any_unproxied_chain {
+                        return IpcResult::Err {
+                            code: HANDLED_BY_CLIENT_CODE.to_string(),
+                            message: coreflow_ir::i18n::tr(
+                                "系统提权守护服务不直接向外部目标发起直连 TCP 探测，该测速由桌面客户端在用户态完成",
+                                "The privileged service does not run direct outbound TCP probes; the desktop client performs this probe in user space",
+                            )
+                            .to_string(),
+                        };
+                    }
+                }
+
                 let node_map: HashMap<NodeId, StandaloneNode> =
                     bundle.nodes.iter().cloned().map(|n| (n.id, n)).collect();
+                let group_map: HashMap<GroupId, ProxyGroup> = bundle
+                    .proxy_groups
+                    .iter()
+                    .cloned()
+                    .map(|g| (g.id, g))
+                    .collect();
                 let chain_map: HashMap<ChainId, ProxyChain> =
                     bundle.chains.iter().cloned().map(|c| (c.id, c)).collect();
 
-                let default_target = bundle.runtime.default_outbound.clone();
-                let routing_mode = bundle.runtime.routing_mode;
                 let sem = Arc::new(Semaphore::new(8));
 
                 let node_tasks = node_ids.into_iter().map(|node_id| {
@@ -2230,28 +2826,52 @@ impl ServiceRuntime {
                             && matches!(active_core, Some(CoreKind::SingBox | CoreKind::Mihomo))
                             && let Some(client) = tc
                         {
-                            return ProbeResult::http204(Some(node_id), None, (client.probe_proxy_delay(&tag, &test_url, 5000).await).map_err(|e| e.to_string()));
+                            return ProbeResult::http204(
+                                Some(node_id),
+                                None,
+                                (client.probe_proxy_delay(&tag, &test_url, 5000).await)
+                                    .map_err(|e| e.to_string()),
+                            );
                         }
 
                         if is_running && let Some(socks_url) = dyn_socks {
-                            return ProbeResult::http204(Some(node_id), None, probe_http204_via_socks5(
-                                &socks_url,
-                                &test_url,
-                                Duration::from_secs(5),
-                            )
-                            .await);
+                            return ProbeResult::http204(
+                                Some(node_id),
+                                None,
+                                probe_http204_via_socks5(
+                                    &socks_url,
+                                    &test_url,
+                                    Duration::from_secs(5),
+                                )
+                                .await,
+                            );
                         }
 
                         // Strictly NEVER probe mixed_port for a non-default target! Only allow mixed_port
                         // when this exact node is the active default outbound.
                         if is_active_default {
                             let mixed_url = format!("socks5h://127.0.0.1:{mixed_port}");
-                            return ProbeResult::http204(Some(node_id), None, probe_http204_via_socks5(
-                                &mixed_url,
-                                &test_url,
-                                Duration::from_secs(5),
-                            )
-                            .await);
+                            return ProbeResult::http204(
+                                Some(node_id),
+                                None,
+                                probe_http204_via_socks5(
+                                    &mixed_url,
+                                    &test_url,
+                                    Duration::from_secs(5),
+                                )
+                                .await,
+                            );
+                        }
+
+                        if is_privileged {
+                            return ProbeResult::failure(
+                                Some(node_id),
+                                None,
+                                coreflow_ir::i18n::tr(
+                                    "系统提权守护服务不执行直连 TCP 探测",
+                                    "The privileged service does not perform direct TCP probes",
+                                ),
+                            );
                         }
 
                         // Honest offline / unmapped Xray fallback: TCPing if supported, never fake mixed_port!
@@ -2265,11 +2885,28 @@ impl ServiceRuntime {
                                 .await
                                 .into_iter()
                                 .next()
-                                .unwrap_or_else(|| ProbeResult::failure(Some(node_id), None, coreflow_ir::i18n::tr("TCPing 探测失败", "TCPing failed")))
+                                .unwrap_or_else(|| {
+                                    ProbeResult::failure(
+                                        Some(node_id),
+                                        None,
+                                        coreflow_ir::i18n::tr("TCPing 探测失败", "TCPing failed"),
+                                    )
+                                })
                             }
-                            Some(_) => ProbeResult::failure(Some(node_id), None, coreflow_ir::i18n::tr("纯 UDP/QUIC 协议不支持 TCP 握手测速，请启动 sing-box 或 Mihomo 后执行真连接 HTTP-204 测速", "UDP/QUIC-only protocols cannot be tested with a TCP handshake; start sing-box or Mihomo and run a real HTTP-204 test")
-                                        .to_string(),),
-                            None => ProbeResult::failure(Some(node_id), None, coreflow_ir::i18n::tr("未找到对应节点配置", "Node configuration not found")),
+                            Some(_) => ProbeResult::failure(
+                                Some(node_id),
+                                None,
+                                coreflow_ir::i18n::tr(
+                                    "纯 UDP/QUIC 协议不支持 TCP 握手测速，请启动 sing-box 或 Mihomo 后执行真连接 HTTP-204 测速",
+                                    "UDP/QUIC-only protocols cannot be tested with a TCP handshake; start sing-box or Mihomo and run a real HTTP-204 test",
+                                )
+                                .to_string(),
+                            ),
+                            None => ProbeResult::failure(
+                                Some(node_id),
+                                None,
+                                coreflow_ir::i18n::tr("未找到对应节点配置", "Node configuration not found"),
+                            ),
                         }
                     }
                 });
@@ -2279,10 +2916,24 @@ impl ServiceRuntime {
                     let tc = tc_opt.clone();
                     let dyn_socks = dyn_socks_map.get(&OutboundTarget::Chain(chain_id)).cloned();
                     let chain_opt = chain_map.get(&chain_id).cloned();
-                    let entry_node = chain_opt
-                        .as_ref()
-                        .and_then(|c| c.hops.first())
-                        .and_then(|nid| node_map.get(nid).cloned());
+                    let entry_node = chain_opt.as_ref().and_then(|c| {
+                        match c.effective_hop_targets().into_iter().next()? {
+                            OutboundTarget::Node(nid) => node_map.get(&nid).cloned(),
+                            OutboundTarget::Group(gid) => {
+                                let grp = group_map.get(&gid)?;
+                                if let Some(OutboundTarget::Node(nid)) = &grp.selected {
+                                    return node_map.get(nid).cloned();
+                                }
+                                grp.effective_ordered_entries()
+                                    .into_iter()
+                                    .find_map(|e| match e {
+                                        OutboundTarget::Node(nid) => node_map.get(&nid).cloned(),
+                                        _ => None,
+                                    })
+                            }
+                            _ => None,
+                        }
+                    });
                     let test_url = test_url.clone();
                     let is_active_default = is_running
                         && mixed_port > 0
@@ -2292,37 +2943,73 @@ impl ServiceRuntime {
                     async move {
                         let _permit = sem.acquire_owned().await.ok();
                         let Some(chain) = chain_opt else {
-                            return ProbeResult::failure(None, Some(chain_id), coreflow_ir::i18n::tr("未找到对应链式代理配置", "Proxy chain configuration not found"));
+                            return ProbeResult::failure(
+                                None,
+                                Some(chain_id),
+                                coreflow_ir::i18n::tr(
+                                    "未找到对应链式代理配置",
+                                    "Proxy chain configuration not found",
+                                ),
+                            );
                         };
-                        if chain.hops.is_empty() {
-                            return ProbeResult::failure(None, Some(chain_id), coreflow_ir::i18n::tr("链式代理跳数为空", "The proxy chain has no hops"));
+                        let hop_len = chain.hop_len();
+                        if hop_len == 0 {
+                            return ProbeResult::failure(
+                                None,
+                                Some(chain_id),
+                                coreflow_ir::i18n::tr("链式代理跳数为空", "The proxy chain has no hops"),
+                            );
                         }
-                        let exit_tag = chain_hop_tag(chain_id, chain.hops.len() - 1);
+                        let exit_tag = chain_hop_tag(chain_id, hop_len - 1);
 
                         if is_running
                             && matches!(active_core, Some(CoreKind::SingBox | CoreKind::Mihomo))
                             && let Some(client) = tc
                         {
-                            return ProbeResult::http204(None, Some(chain_id), (client.probe_proxy_delay(&exit_tag, &test_url, 6000).await).map_err(|e| e.to_string()));
+                            return ProbeResult::http204(
+                                None,
+                                Some(chain_id),
+                                (client.probe_proxy_delay(&exit_tag, &test_url, 6000).await)
+                                    .map_err(|e| e.to_string()),
+                            );
                         }
 
                         if is_running && let Some(socks_url) = dyn_socks {
-                            return ProbeResult::http204(None, Some(chain_id), probe_http204_via_socks5(
-                                &socks_url,
-                                &test_url,
-                                Duration::from_secs(6),
-                            )
-                            .await);
+                            return ProbeResult::http204(
+                                None,
+                                Some(chain_id),
+                                probe_http204_via_socks5(
+                                    &socks_url,
+                                    &test_url,
+                                    Duration::from_secs(6),
+                                )
+                                .await,
+                            );
                         }
 
                         if is_active_default {
                             let mixed_url = format!("socks5h://127.0.0.1:{mixed_port}");
-                            return ProbeResult::http204(None, Some(chain_id), probe_http204_via_socks5(
-                                &mixed_url,
-                                &test_url,
-                                Duration::from_secs(6),
-                            )
-                            .await);
+                            return ProbeResult::http204(
+                                None,
+                                Some(chain_id),
+                                probe_http204_via_socks5(
+                                    &mixed_url,
+                                    &test_url,
+                                    Duration::from_secs(6),
+                                )
+                                .await,
+                            );
+                        }
+
+                        if is_privileged {
+                            return ProbeResult::failure(
+                                None,
+                                Some(chain_id),
+                                coreflow_ir::i18n::tr(
+                                    "系统提权守护服务不执行直连 TCP 探测",
+                                    "The privileged service does not perform direct TCP probes",
+                                ),
+                            );
                         }
 
                         match entry_node {
@@ -2717,6 +3404,12 @@ impl ServiceRuntime {
                         bundle.runtime.tun_enabled,
                     )
                     || bundle.runtime.engine_mode == EngineMode::NeAppProxy;
+                let preview_dns_port = (uses_userspace_divert_tun(
+                    bundle.runtime.engine_mode,
+                    target_core,
+                    bundle.runtime.tun_enabled,
+                ) && target_core != CoreKind::Xray)
+                    .then(|| self.active_dns_listen_port.lock().unwrap_or(23953));
                 let opts = CompileOptions {
                     outbound_interface: primary_iface,
                     use_dynamic_inbound_mapping: use_dynamic,
@@ -2726,6 +3419,8 @@ impl ServiceRuntime {
                     allow_remote_sub_js: false,
                     privileged_path_roots: self.privileged_policy_roots(),
                     mihomo_smart_supported: self.mihomo_smart_supported(target_core).await,
+                    reuse_dynamic_inbounds: self.active_dynamic_inbounds.lock().clone(),
+                    local_dns_listen_port: preview_dns_port,
                     ..Default::default()
                 };
                 let compile_res = tokio::task::spawn_blocking(move || {
@@ -3067,13 +3762,55 @@ fn accept_vps_host(raw: &str) -> Option<String> {
     valid_hostname.then(|| trimmed.to_ascii_lowercase())
 }
 
-/// Extracts `(vps_server_ips, primary_vps_ips)` strictly scoped to actively referenced nodes,
-/// policy groups, and the entry relay hop (`hops[0]`) of referenced proxy chains, rejecting
-/// bogon/loopback/FakeIP literal addresses via `is_routable_public_vps_ip` (`DIV-SVC-03`).
-fn collect_active_vps_hosts(bundle: &UnifiedIrBundle) -> (Vec<String>, Vec<String>) {
-    if bundle.runtime.routing_mode == RoutingMode::Direct {
+fn group_effective_entries_in_order(
+    group: &ProxyGroup,
+    nodes: &[StandaloneNode],
+    name_index: &HashMap<NodeId, &str>,
+) -> Vec<OutboundTarget> {
+    let mut base = group.effective_ordered_entries();
+    let matched = group.resolve_matching_nodes_with_index(nodes, name_index);
+    if matched.is_empty() {
+        return base;
+    }
+    let mut existing_nodes: HashSet<NodeId> = base
+        .iter()
+        .filter_map(|t| match t {
+            OutboundTarget::Node(nid) => Some(*nid),
+            _ => None,
+        })
+        .collect();
+    let mut extra: Vec<OutboundTarget> = Vec::new();
+    for mid in matched {
+        if existing_nodes.insert(mid) {
+            extra.push(OutboundTarget::Node(mid));
+        }
+    }
+    if extra.is_empty() {
+        return base;
+    }
+    if group.ordered_entries.is_empty() {
+        let insert_pos = base
+            .iter()
+            .position(|t| matches!(t, OutboundTarget::Direct | OutboundTarget::Block))
+            .unwrap_or(base.len());
+        base.splice(insert_pos..insert_pos, extra);
+    } else {
+        base.extend(extra);
+    }
+    base
+}
+
+/// Extracts `(vps_server_ips, primary_vps_ips)` strictly scoped to actively referenced nodes
+/// (following `node.dial_opts.dialer` to the outermost physical entry hop), policy groups, and the
+/// entry hop (`effective_hop_targets()[0]`) of referenced proxy chains, rejecting bogon/loopback/FakeIP
+/// literal addresses via `is_routable_public_vps_ip` (`DIV-SVC-03`).
+fn collect_active_vps_hosts(raw_bundle: &UnifiedIrBundle) -> (Vec<String>, Vec<String>) {
+    if raw_bundle.runtime.routing_mode == RoutingMode::Direct {
         return (Vec::new(), Vec::new());
     }
+
+    let active = raw_bundle.without_disabled_subscriptions();
+    let bundle = &active;
 
     const MAX_BYPASS_HOSTS: usize = 64;
     const MAX_PRIMARY_HOSTS: usize = 16;
@@ -3092,7 +3829,9 @@ fn collect_active_vps_hosts(bundle: &UnifiedIrBundle) -> (Vec<String>, Vec<Strin
 
     let resolve_targets = |seeds: Vec<OutboundTarget>, cap: usize| -> Vec<String> {
         let mut queue = seeds;
+        let mut visited_nodes: HashSet<NodeId> = HashSet::new();
         let mut visited_groups: HashSet<GroupId> = HashSet::new();
+        let mut visited_chains: HashSet<ChainId> = HashSet::new();
         let mut visited_default = false;
         let mut seen_hosts: HashSet<String> = HashSet::new();
         let mut out: Vec<String> = Vec::new();
@@ -3116,23 +3855,39 @@ fn collect_active_vps_hosts(bundle: &UnifiedIrBundle) -> (Vec<String>, Vec<Strin
                     }
                 }
                 OutboundTarget::Node(nid) => {
-                    if let Some(node) = node_map.get(&nid)
-                        && let Some(host) = accept_vps_host(&node.server)
-                        && seen_hosts.insert(host.clone())
-                    {
-                        out.push(host);
+                    if !visited_nodes.insert(nid) {
+                        continue;
+                    }
+                    let Some(node) = node_map.get(&nid) else {
+                        continue;
+                    };
+                    // When `dialer-proxy` (`node.dial_opts.dialer`) is set, only the outermost
+                    // entry proxy dials directly from the physical NIC; `node` itself is tunneled.
+                    match &node.dial_opts.dialer {
+                        Some(OutboundTarget::Direct) | None => {
+                            if let Some(host) = accept_vps_host(&node.server)
+                                && seen_hosts.insert(host.clone())
+                            {
+                                out.push(host);
+                            }
+                        }
+                        Some(OutboundTarget::Block) => {}
+                        Some(dialer_target) => {
+                            queue.push(dialer_target.clone());
+                        }
                     }
                 }
                 OutboundTarget::Chain(cid) => {
-                    // Only the entry relay (`hops[0]`) dials directly from the physical NIC;
-                    // subsequent hops are tunneled inside the entry proxy connection.
+                    if !visited_chains.insert(cid) {
+                        continue;
+                    }
+                    // Only the entry relay (`effective_hop_targets()[0]`) dials directly from the
+                    // physical NIC; subsequent hops are tunneled inside the entry proxy connection.
                     if let Some(chain) = chain_map.get(&cid)
-                        && let Some(first_hop) = chain.hops.first()
-                        && let Some(node) = node_map.get(first_hop)
-                        && let Some(host) = accept_vps_host(&node.server)
-                        && seen_hosts.insert(host.clone())
+                        && let Some(first_hop_target) =
+                            chain.effective_hop_targets().into_iter().next()
                     {
-                        out.push(host);
+                        queue.push(first_hop_target);
                     }
                 }
                 OutboundTarget::Group(gid) => {
@@ -3142,26 +3897,17 @@ fn collect_active_vps_hosts(bundle: &UnifiedIrBundle) -> (Vec<String>, Vec<Strin
                     let Some(group) = group_map.get(&gid) else {
                         continue;
                     };
+                    let entries =
+                        group_effective_entries_in_order(group, &bundle.nodes, &name_index);
                     if group.kind == ProxyGroupKind::Select {
                         if let Some(sel) = &group.selected {
                             queue.push(sel.clone());
-                        } else if let Some(&first_sub) = group.sub_groups.first() {
-                            queue.push(OutboundTarget::Group(first_sub));
-                        } else if let Some(first_nid) = group
-                            .resolve_matching_nodes_with_index(&bundle.nodes, &name_index)
-                            .into_iter()
-                            .next()
-                        {
-                            queue.push(OutboundTarget::Node(first_nid));
+                        } else if let Some(first_entry) = entries.into_iter().next() {
+                            queue.push(first_entry);
                         }
                     } else {
-                        for &sub_gid in &group.sub_groups {
-                            queue.push(OutboundTarget::Group(sub_gid));
-                        }
-                        for nid in
-                            group.resolve_matching_nodes_with_index(&bundle.nodes, &name_index)
-                        {
-                            queue.push(OutboundTarget::Node(nid));
+                        for entry in entries.into_iter().rev() {
+                            queue.push(entry);
                         }
                     }
                 }
@@ -3580,6 +4326,35 @@ where
 
     let req_sem = Arc::new(Semaphore::new(MAX_INFLIGHT_REQUESTS_PER_CONN));
 
+    struct QueuedMutatingRequest {
+        request_id: Uuid,
+        payload: IpcRequest,
+        _req_permit: tokio::sync::OwnedSemaphorePermit,
+        _byte_permit: tokio::sync::OwnedSemaphorePermit,
+    }
+    let (mut_tx, mut mut_rx) =
+        mpsc::channel::<QueuedMutatingRequest>(MAX_INFLIGHT_REQUESTS_PER_CONN);
+    let rt_mut = Arc::clone(&runtime);
+    let out_tx_mut = out_tx.clone();
+    tokio::spawn(async move {
+        while let Some(job) = mut_rx.recv().await {
+            let QueuedMutatingRequest {
+                request_id,
+                payload,
+                _req_permit,
+                _byte_permit,
+            } = job;
+            let result = rt_mut.handle_request(payload).await;
+            if out_tx_mut
+                .send(IpcFrame::Response { request_id, result })
+                .await
+                .is_err()
+            {
+                break;
+            }
+        }
+    });
+
     loop {
         tokio::select! {
             Some(out_frame) = out_rx.recv() => {
@@ -3688,16 +4463,31 @@ where
                     else {
                         break;
                     };
-                    let rt = Arc::clone(&runtime);
-                    let tx = out_tx.clone();
-                    tokio::spawn(async move {
-                        let _req_permit = permit;
-                        let _byte_permit = byte_permit;
-                        let result = rt.handle_request(payload).await;
-                        let _ = tx
-                            .send(IpcFrame::Response { request_id, result })
-                            .await;
-                    });
+                    if is_mutating_ipc_request(&payload) {
+                        if mut_tx
+                            .send(QueuedMutatingRequest {
+                                request_id,
+                                payload,
+                                _req_permit: permit,
+                                _byte_permit: byte_permit,
+                            })
+                            .await
+                            .is_err()
+                        {
+                            break;
+                        }
+                    } else {
+                        let rt = Arc::clone(&runtime);
+                        let tx = out_tx.clone();
+                        tokio::spawn(async move {
+                            let _req_permit = permit;
+                            let _byte_permit = byte_permit;
+                            let result = rt.handle_request(payload).await;
+                            let _ = tx
+                                .send(IpcFrame::Response { request_id, result })
+                                .await;
+                        });
+                    }
                 }
             }
         }
@@ -4008,10 +4798,13 @@ mod tests {
         {
             IpcResult::Ok {
                 data: IpcResponseData::UpdatedProviders(updated),
-            } => {
+            } if !is_privileged_process() => {
                 assert_eq!(updated.len(), 1);
                 assert!(updated[0].updated_at.is_some());
                 assert!(rt.work_dir.join("rulesets/apple-direct.yaml").exists());
+            }
+            IpcResult::Err { code, .. } if is_privileged_process() => {
+                assert_eq!(code, HANDLED_BY_CLIENT_CODE);
             }
             other => panic!("unexpected rule provider refresh: {other:?}"),
         }
@@ -4059,10 +4852,13 @@ mod tests {
             "../../etc/evil",
         );
         match rt
-            .handle_request(IpcRequest::RefreshRuleProviders {
-                providers: vec![bad_provider],
-                mirror_prefix: None,
-            })
+            .handle_request_with_privilege(
+                IpcRequest::RefreshRuleProviders {
+                    providers: vec![bad_provider],
+                    mirror_prefix: None,
+                },
+                false,
+            )
             .await
         {
             IpcResult::Err { code, .. } => assert_eq!(code, "RULE_PROVIDER_REFRESH_FAILED"),
@@ -4493,5 +5289,834 @@ mod tests {
         ));
 
         server.abort();
+    }
+
+    async fn spawn_mock_clash_controller(
+        fail_first_n_puts: usize,
+    ) -> (
+        u16,
+        Arc<Mutex<Vec<(String, String, String)>>>,
+        tokio::task::JoinHandle<()>,
+    ) {
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+        use tokio::net::TcpListener;
+
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let port = listener.local_addr().unwrap().port();
+        let log: Arc<Mutex<Vec<(String, String, String)>>> = Arc::new(Mutex::new(Vec::new()));
+        let log_clone = Arc::clone(&log);
+
+        let handle = tokio::spawn(async move {
+            let mut put_count = 0usize;
+            while let Ok((mut sock, _)) = listener.accept().await {
+                let mut buf = Vec::with_capacity(4096);
+                let mut tmp = [0u8; 2048];
+                let mut header_end = None;
+                let mut content_len = 0usize;
+                while let Ok(n) = sock.read(&mut tmp).await {
+                    if n == 0 {
+                        break;
+                    }
+                    buf.extend_from_slice(&tmp[..n]);
+                    if header_end.is_none()
+                        && let Some(pos) = buf.windows(4).position(|w| w == b"\r\n\r\n")
+                    {
+                        let end = pos + 4;
+                        header_end = Some(end);
+                        let hdr_str = String::from_utf8_lossy(&buf[..pos]);
+                        for line in hdr_str.lines() {
+                            if let Some((k, v)) = line.split_once(':')
+                                && k.trim().eq_ignore_ascii_case("content-length")
+                            {
+                                content_len = v.trim().parse().unwrap_or(0);
+                            }
+                        }
+                    }
+                    if let Some(end) = header_end
+                        && buf.len() >= end + content_len
+                    {
+                        break;
+                    }
+                }
+
+                let text = String::from_utf8_lossy(&buf);
+                let first_line = text.lines().next().unwrap_or_default();
+                let mut parts = first_line.split_whitespace();
+                let method = parts.next().unwrap_or_default().to_string();
+                let path = parts.next().unwrap_or_default().to_string();
+                let body = header_end
+                    .map(|end| String::from_utf8_lossy(&buf[end..]).into_owned())
+                    .unwrap_or_default();
+
+                log_clone
+                    .lock()
+                    .push((method.clone(), path.clone(), body.clone()));
+
+                let status = if method == "PUT" && path.starts_with("/proxies/") {
+                    put_count += 1;
+                    if put_count <= fail_first_n_puts {
+                        "500 Internal Server Error"
+                    } else {
+                        "204 No Content"
+                    }
+                } else {
+                    "204 No Content"
+                };
+                let resp =
+                    format!("HTTP/1.1 {status}\r\nContent-Length: 0\r\nConnection: close\r\n\r\n");
+                let _ = sock.write_all(resp.as_bytes()).await;
+            }
+        });
+
+        (port, log, handle)
+    }
+
+    #[tokio::test]
+    async fn test_mutating_ipc_requests_execute_strictly_fifo_without_blocking_readonly_queries() {
+        let dir = tempdir().unwrap();
+        let rt = ServiceRuntime::new(dir.path().to_path_buf());
+
+        let (ctrl_port, api_log, ctrl_srv) = spawn_mock_clash_controller(0).await;
+        let node_a = parse_share_link("socks5://u:p@1.1.1.1:1080#NodeA").unwrap();
+        let node_b = parse_share_link("socks5://u:p@1.0.0.1:1080#NodeB").unwrap();
+        let mut group =
+            ProxyGroup::new("Manual", ProxyGroupKind::Select, vec![node_a.id, node_b.id]);
+        group.selected = Some(OutboundTarget::Node(node_a.id));
+        let group_id = group.id;
+
+        let mut bundle = UnifiedIrBundle::default();
+        bundle.runtime.active_core = CoreKind::SingBox;
+        bundle.runtime.engine_mode = EngineMode::SystemProxy;
+        bundle.runtime.routing_mode = RoutingMode::Rule;
+        bundle.runtime.control_api_port = ctrl_port;
+        bundle.runtime.default_outbound = OutboundTarget::Group(group_id);
+        bundle.nodes = vec![node_a.clone(), node_b.clone()];
+        bundle.proxy_groups.push(group);
+
+        let tc = Arc::new(TelemetryClient::new(
+            CoreKind::SingBox,
+            format!("127.0.0.1:{ctrl_port}"),
+            "test-secret".to_string(),
+        ));
+        *rt.active_secret.lock() = "test-secret".to_string();
+        *rt.telemetry_client.lock() = Some(tc);
+        *rt.last_bundle.lock() = Some((bundle.clone(), None));
+        {
+            let mut st = rt.status.lock();
+            st.state = ProxyRunState::Running;
+            st.active_core = Some(CoreKind::SingBox);
+            st.engine_mode = Some(EngineMode::SystemProxy);
+            st.routing_mode = Some(RoutingMode::Rule);
+            st.default_outbound = Some(OutboundTarget::Group(group_id));
+            st.mixed_port = bundle.runtime.mixed_port;
+            st.control_api_port = ctrl_port;
+        }
+
+        // Delay ONLY the first mutating SelectProxyGroup(Node A) by 90ms; SelectProxyGroup(Node B)
+        // and read-only ProxyStatus have 0ms delay. Without strict FIFO ordering, Node B would run
+        // first and Node A would finish second and overwrite Node B back to Node A!
+        let target_a = OutboundTarget::Node(node_a.id);
+        let target_a_for_hook = target_a.clone();
+        *rt.request_test_delay_hook.lock() = Some(Arc::new(move |req| match req {
+            IpcRequest::SelectProxyGroup { target, .. } if *target == target_a_for_hook => {
+                Some(Duration::from_millis(90))
+            }
+            _ => None,
+        }));
+
+        let (client_io, server_io) = tokio::io::duplex(128 * 1024);
+        let rt_conn = Arc::clone(&rt);
+        let conn_task =
+            tokio::spawn(async move { handle_client_connection(server_io, rt_conn).await });
+        let mut framed = Framed::new(
+            client_io,
+            LengthDelimitedCodec::builder()
+                .max_frame_length(MAX_IPC_FRAME_BYTES)
+                .new_codec(),
+        );
+
+        // Disable broadcast events so we deterministic-read exact RPC responses in arrival order.
+        let sub_off = IpcFrame::Request {
+            request_id: Uuid::now_v7(),
+            payload: IpcRequest::SubscribeTelemetry {
+                enable_logs: false,
+                enable_connections: false,
+                enable_traffic: false,
+            },
+        };
+        framed
+            .send(tokio_util::bytes::Bytes::from(
+                serde_json::to_vec(&sub_off).unwrap(),
+            ))
+            .await
+            .unwrap();
+        let _ = framed.next().await.unwrap().unwrap();
+
+        let id_mut_1 = Uuid::now_v7();
+        let id_mut_2 = Uuid::now_v7();
+        let id_ro = Uuid::now_v7();
+
+        for (req_id, payload) in [
+            (
+                id_mut_1,
+                IpcRequest::SelectProxyGroup {
+                    group_id,
+                    target: OutboundTarget::Node(node_a.id),
+                    bundle: None,
+                },
+            ),
+            (
+                id_mut_2,
+                IpcRequest::SelectProxyGroup {
+                    group_id,
+                    target: OutboundTarget::Node(node_b.id),
+                    bundle: None,
+                },
+            ),
+            (id_ro, IpcRequest::ProxyStatus),
+        ] {
+            let frame = IpcFrame::Request {
+                request_id: req_id,
+                payload,
+            };
+            framed
+                .send(tokio_util::bytes::Bytes::from(
+                    serde_json::to_vec(&frame).unwrap(),
+                ))
+                .await
+                .unwrap();
+        }
+
+        let mut response_order: Vec<(Uuid, IpcResult)> = Vec::new();
+        while response_order.len() < 3 {
+            let raw = tokio::time::timeout(Duration::from_secs(3), framed.next())
+                .await
+                .unwrap()
+                .unwrap()
+                .unwrap();
+            let frame: IpcFrame = serde_json::from_slice(&raw).unwrap();
+            if let IpcFrame::Response { request_id, result } = frame {
+                response_order.push((request_id, result));
+            }
+        }
+
+        // Read-only ProxyStatus must complete FIRST while mut_1 is sleeping 90ms!
+        assert_eq!(
+            response_order[0].0, id_ro,
+            "Read-only ProxyStatus should not be blocked behind 90ms mutating request"
+        );
+
+        let mut_ids: Vec<Uuid> = response_order
+            .iter()
+            .filter(|(id, _)| *id != id_ro)
+            .map(|(id, _)| *id)
+            .collect();
+        assert_eq!(
+            mut_ids,
+            vec![id_mut_1, id_mut_2],
+            "Mutating IPC requests must execute and respond in strict FIFO order!"
+        );
+
+        let rev1 = match &response_order[1].1 {
+            IpcResult::Ok {
+                data: IpcResponseData::Status(st),
+            } => st.config_revision,
+            other => panic!("expected Status for mut_1, got {other:?}"),
+        };
+        let rev2 = match &response_order[2].1 {
+            IpcResult::Ok {
+                data: IpcResponseData::Status(st),
+            } => {
+                assert_eq!(st.routing_mode, Some(RoutingMode::Rule));
+                assert_eq!(st.default_outbound, Some(OutboundTarget::Group(group_id)));
+                st.config_revision
+            }
+            other => panic!("expected Status for mut_2, got {other:?}"),
+        };
+        assert_eq!(rev1, 1);
+        assert_eq!(rev2, 2);
+
+        // Final selected member in last_bundle and last PUT /proxies call MUST be Node B!
+        let saved_sel = rt
+            .last_bundle
+            .lock()
+            .as_ref()
+            .and_then(|(b, _)| b.proxy_groups.iter().find(|g| g.id == group_id))
+            .and_then(|g| g.selected.clone());
+        assert_eq!(saved_sel, Some(OutboundTarget::Node(node_b.id)));
+
+        let calls = api_log.lock().clone();
+        let puts: Vec<&(String, String, String)> = calls
+            .iter()
+            .filter(|(m, p, _)| m == "PUT" && p.starts_with("/proxies/"))
+            .collect();
+        assert_eq!(puts.len(), 2);
+        assert!(puts[0].2.contains(&node_tag(node_a.id)));
+        assert!(puts[1].2.contains(&node_tag(node_b.id)));
+        // Active connections must also be closed on each live group switch (A6)!
+        let deletes = calls
+            .iter()
+            .filter(|(m, p, _)| m == "DELETE" && p == "/connections")
+            .count();
+        assert_eq!(deletes, 2);
+
+        drop(framed);
+        let _ = conn_task.await;
+        ctrl_srv.abort();
+    }
+
+    #[tokio::test]
+    async fn test_singbox_and_mihomo_runtime_selection_reconciliation_and_crash_respawn() {
+        let dir = tempdir().unwrap();
+        let rt = ServiceRuntime::new(dir.path().to_path_buf());
+
+        let node_a = parse_share_link("socks5://u:p@1.1.1.1:1080#NodeA").unwrap();
+        let node_b = parse_share_link("socks5://u:p@1.0.0.1:1080#NodeB").unwrap();
+        let grp_unsel = ProxyGroup::new(
+            "AutoFirst",
+            ProxyGroupKind::Select,
+            vec![node_a.id, node_b.id],
+        );
+        let mut grp_sel = ProxyGroup::new(
+            "ExplicitSecond",
+            ProxyGroupKind::Select,
+            vec![node_a.id, node_b.id],
+        );
+        grp_sel.selected = Some(OutboundTarget::Node(node_b.id));
+
+        let mut bundle = UnifiedIrBundle::default();
+        bundle.runtime.routing_mode = RoutingMode::Rule;
+        bundle.runtime.default_outbound = OutboundTarget::Node(node_b.id);
+        bundle.nodes = vec![node_a.clone(), node_b.clone()];
+        bundle.proxy_groups = vec![grp_unsel.clone(), grp_sel.clone()];
+
+        // 1. SingBox: failing reconciliation MUST clear `running_singbox_config` so future reloads
+        //    do not short-circuit on an empty diff; succeeding reconciliation commits it!
+        let sb_art =
+            compile_bundle(&bundle, CoreKind::SingBox, &CompileOptions::default()).unwrap();
+        let (fail_port, _, fail_srv) = spawn_mock_clash_controller(99).await;
+        let tc_fail = TelemetryClient::new(
+            CoreKind::SingBox,
+            format!("127.0.0.1:{fail_port}"),
+            "sec".to_string(),
+        );
+        *rt.running_singbox_config.lock() = Some("{\"stale\":true}".to_string());
+        let err = rt
+            .reconcile_core_runtime_selections(
+                CoreKind::SingBox,
+                &bundle,
+                &sb_art.config_content,
+                &tc_fail,
+                Duration::from_millis(120),
+            )
+            .await;
+        assert!(err.is_err());
+        assert!(
+            rt.running_singbox_config.lock().is_none(),
+            "running_singbox_config must be cleared when apply_runtime_selections fails!"
+        );
+        fail_srv.abort();
+
+        let (ok_port, ok_log, ok_srv) = spawn_mock_clash_controller(0).await;
+        let tc_sb = Arc::new(TelemetryClient::new(
+            CoreKind::SingBox,
+            format!("127.0.0.1:{ok_port}"),
+            "sec".to_string(),
+        ));
+        rt.reconcile_core_runtime_selections(
+            CoreKind::SingBox,
+            &bundle,
+            &sb_art.config_content,
+            &tc_sb,
+            Duration::from_secs(2),
+        )
+        .await
+        .expect("SingBox reconciliation should succeed against healthy controller");
+        assert_eq!(
+            rt.running_singbox_config.lock().as_deref(),
+            Some(sb_art.config_content.as_str())
+        );
+        ok_log.lock().clear();
+
+        // 2. Mihomo: reconciles GLOBAL + unselected select group (`proxies[0]`) + selected group + mode,
+        //    and re-applies cleanly on crash-recovery respawn (`reconcile_after_crash_respawn`)!
+        bundle.runtime.active_core = CoreKind::Mihomo;
+        bundle.runtime.control_api_port = ok_port;
+        let mh_art = compile_bundle(&bundle, CoreKind::Mihomo, &CompileOptions::default()).unwrap();
+        let tc_mh = Arc::new(TelemetryClient::new(
+            CoreKind::Mihomo,
+            format!("127.0.0.1:{ok_port}"),
+            "sec".to_string(),
+        ));
+        rt.reconcile_core_runtime_selections(
+            CoreKind::Mihomo,
+            &bundle,
+            &mh_art.config_content,
+            &tc_mh,
+            Duration::from_secs(2),
+        )
+        .await
+        .expect("Mihomo reconciliation should succeed");
+        assert!(rt.running_singbox_config.lock().is_none());
+
+        let mh_calls = ok_log.lock().clone();
+        assert!(mh_calls.iter().any(|(m, p, b)| {
+            m == "PUT" && p == "/proxies/GLOBAL" && b.contains(&node_tag(node_b.id))
+        }));
+        assert!(mh_calls.iter().any(|(m, p, b)| {
+            m == "PUT"
+                && p == &format!("/proxies/{}", group_tag(grp_unsel.id))
+                && b.contains(&node_tag(node_a.id))
+        }));
+        assert!(mh_calls.iter().any(|(m, p, b)| {
+            m == "PUT"
+                && p == &format!("/proxies/{}", group_tag(grp_sel.id))
+                && b.contains(&node_tag(node_b.id))
+        }));
+        assert!(mh_calls.iter().any(|(m, p, b)| {
+            m == "PATCH" && p == "/configs" && b.contains("\"mode\":\"rule\"")
+        }));
+
+        // Verify crash-respawn reconciliation re-applies selections from cached state!
+        ok_log.lock().clear();
+        *rt.last_bundle.lock() = Some((bundle.clone(), None));
+        *rt.telemetry_client.lock() = Some(tc_mh);
+        rt.status.lock().control_api_port = ok_port;
+        rt.reconcile_after_crash_respawn(99999, CoreKind::Mihomo)
+            .await;
+        assert!(
+            ok_log.lock().iter().any(|(m, p, b)| m == "PUT"
+                && p == "/proxies/GLOBAL"
+                && b.contains(&node_tag(node_b.id))),
+            "Crash-respawn must re-apply Mihomo runtime selections!"
+        );
+
+        ok_srv.abort();
+    }
+
+    #[tokio::test]
+    async fn test_handled_by_client_guards_in_privileged_mode() {
+        let dir = tempdir().unwrap();
+        let rt = ServiceRuntime::new(dir.path().to_path_buf());
+
+        let node_a = parse_share_link("socks5://u:p@1.1.1.1:1080#NodeA").unwrap();
+        let node_b = parse_share_link("socks5://u:p@8.8.8.8:1080#NodeB").unwrap();
+        let mut bundle = UnifiedIrBundle::default();
+        bundle.runtime.active_core = CoreKind::Xray;
+        bundle.runtime.default_outbound = OutboundTarget::Node(node_a.id);
+        bundle.nodes = vec![node_a.clone(), node_b.clone()];
+
+        // 1. RefreshRuleProviders must return HANDLED_BY_CLIENT when privileged
+        let provider = coreflow_ir::RuleProvider::new(
+            "cn-rules",
+            "https://example.com/cn.yaml",
+            "domain",
+            "yaml",
+        );
+        match rt
+            .handle_request_with_privilege(
+                IpcRequest::RefreshRuleProviders {
+                    providers: vec![provider],
+                    mirror_prefix: None,
+                },
+                true,
+            )
+            .await
+        {
+            IpcResult::Err { code, .. } => assert_eq!(code, HANDLED_BY_CLIENT_CODE),
+            other => panic!("expected HANDLED_BY_CLIENT for RefreshRuleProviders, got {other:?}"),
+        }
+
+        // 2. ProbeUrlTest when proxy is Stopped must return HANDLED_BY_CLIENT when privileged
+        match rt
+            .handle_request_with_privilege(
+                IpcRequest::ProbeUrlTest {
+                    bundle: Some(bundle.clone()),
+                    node_ids: vec![node_a.id],
+                    chain_ids: Vec::new(),
+                    test_url: "http://www.gstatic.com/generate_204".to_string(),
+                },
+                true,
+            )
+            .await
+        {
+            IpcResult::Err { code, .. } => assert_eq!(code, HANDLED_BY_CLIENT_CODE),
+            other => panic!("expected HANDLED_BY_CLIENT for stopped ProbeUrlTest, got {other:?}"),
+        }
+
+        // 3. ProbeUrlTest when Running on Xray for unmapped non-default node (which would fall back
+        //    to direct root/LocalSystem `probe_tcping_batch`) must return HANDLED_BY_CLIENT!
+        *rt.last_bundle.lock() = Some((bundle.clone(), None));
+        {
+            let mut st = rt.status.lock();
+            st.state = ProxyRunState::Running;
+            st.active_core = Some(CoreKind::Xray);
+            st.mixed_port = 17890;
+        }
+        match rt
+            .handle_request_with_privilege(
+                IpcRequest::ProbeUrlTest {
+                    bundle: None,
+                    node_ids: vec![node_b.id],
+                    chain_ids: Vec::new(),
+                    test_url: "http://www.gstatic.com/generate_204".to_string(),
+                },
+                true,
+            )
+            .await
+        {
+            IpcResult::Err { code, .. } => assert_eq!(code, HANDLED_BY_CLIENT_CODE),
+            other => panic!(
+                "expected HANDLED_BY_CLIENT when Xray ProbeUrlTest would fall back to direct TCPing, got {other:?}"
+            ),
+        }
+    }
+
+    #[tokio::test]
+    async fn test_select_proxy_group_special_tags_dynamic_inbound_reuse_and_status_stop_reset() {
+        let dir = tempdir().unwrap();
+        let rt = ServiceRuntime::new(dir.path().to_path_buf());
+
+        let node_a = parse_share_link("socks5://u:p@1.1.1.1:1080#NodeA").unwrap();
+        let node_b = parse_share_link("socks5://u:p@8.8.8.8:1080#NodeB").unwrap();
+        let mut group =
+            ProxyGroup::new("Group1", ProxyGroupKind::Select, vec![node_a.id, node_b.id]);
+        group.include_direct = true;
+        group.include_reject = true;
+        let group_id = group.id;
+
+        let mut bundle = UnifiedIrBundle::default();
+        bundle.runtime.active_core = CoreKind::SingBox;
+        bundle.runtime.engine_mode = EngineMode::WinDivert;
+        bundle.runtime.tun_enabled = true;
+        bundle.runtime.routing_mode = RoutingMode::Rule;
+        bundle.runtime.default_outbound = OutboundTarget::Group(group_id);
+        bundle.nodes = vec![node_a.clone(), node_b.clone()];
+        bundle.proxy_groups.push(group);
+
+        // 1. Verify SingBox special tag mapping in `select_proxy_group`
+        assert_eq!(
+            resolve_select_group_target_tag(CoreKind::SingBox, &OutboundTarget::Block, &bundle),
+            "cf-block-group"
+        );
+        assert_eq!(
+            resolve_select_group_target_tag(
+                CoreKind::SingBox,
+                &OutboundTarget::DefaultOutbound,
+                &bundle
+            ),
+            "cf-default"
+        );
+        assert_eq!(
+            resolve_select_group_target_tag(CoreKind::Mihomo, &OutboundTarget::Block, &bundle),
+            "REJECT"
+        );
+
+        // 2. Verify dynamic inbound `(port, socks_user, socks_pass)` reuse & status revision updates
+        let (ctrl_port, _, ctrl_srv) = spawn_mock_clash_controller(0).await;
+        bundle.runtime.control_api_port = ctrl_port;
+        let initial_dns_port = resolve_local_dns_listen_port(
+            EngineMode::WinDivert,
+            CoreKind::SingBox,
+            true,
+            bundle.runtime.mixed_port,
+            ctrl_port,
+            None,
+        )
+        .unwrap();
+        assert!(initial_dns_port.is_some());
+
+        let init_opts = CompileOptions {
+            control_api_secret: "sec".to_string(),
+            use_dynamic_inbound_mapping: true,
+            dynamic_port_base: 24100,
+            local_dns_listen_port: initial_dns_port,
+            ..Default::default()
+        };
+        let init_art = compile_bundle(&bundle, CoreKind::SingBox, &init_opts).unwrap();
+        assert_eq!(init_art.dynamic_inbounds.len(), 1);
+        let orig_dyn = init_art.dynamic_inbounds[0].clone();
+
+        *rt.active_secret.lock() = "sec".to_string();
+        *rt.active_dynamic_inbounds.lock() = init_art.dynamic_inbounds;
+        *rt.active_dns_listen_port.lock() = initial_dns_port;
+        *rt.last_bundle.lock() = Some((bundle.clone(), None));
+        *rt.telemetry_client.lock() = Some(Arc::new(TelemetryClient::new(
+            CoreKind::SingBox,
+            format!("127.0.0.1:{ctrl_port}"),
+            "sec".to_string(),
+        )));
+        {
+            let mut st = rt.status.lock();
+            st.state = ProxyRunState::Running;
+            st.active_core = Some(CoreKind::SingBox);
+            st.engine_mode = Some(EngineMode::WinDivert);
+            st.routing_mode = Some(RoutingMode::Rule);
+            st.default_outbound = Some(OutboundTarget::Group(group_id));
+            st.mixed_port = bundle.runtime.mixed_port;
+            st.control_api_port = ctrl_port;
+        }
+
+        let st_after = rt
+            .select_proxy_group(group_id, OutboundTarget::Node(node_b.id), None)
+            .await
+            .unwrap();
+        assert_eq!(st_after.config_revision, 1);
+        assert_eq!(st_after.routing_mode, Some(RoutingMode::Rule));
+        assert_eq!(
+            st_after.default_outbound,
+            Some(OutboundTarget::Group(group_id))
+        );
+
+        let reused = rt.active_dynamic_inbounds.lock().clone();
+        assert_eq!(reused.len(), 1);
+        assert_eq!(reused[0].listen_port, orig_dyn.listen_port);
+        assert_eq!(reused[0].socks_user, orig_dyn.socks_user);
+        assert_eq!(reused[0].socks_pass, orig_dyn.socks_pass);
+        assert_eq!(*rt.active_dns_listen_port.lock(), initial_dns_port);
+
+        // 3. Diverged `req.bundle` (`default_outbound` changed + zero-interception invalid TUN flags)
+        //    must delegate to `reload_proxy_unlocked` rather than taking the group-only shortcut!
+        let mut invalid_diverged = bundle.clone();
+        invalid_diverged.runtime.default_outbound = OutboundTarget::Direct;
+        invalid_diverged.runtime.tun_enabled = false;
+        invalid_diverged.runtime.system_proxy_enabled = false;
+        let div_err = rt
+            .select_proxy_group(
+                group_id,
+                OutboundTarget::Node(node_a.id),
+                Some(invalid_diverged),
+            )
+            .await;
+        assert!(div_err.is_err());
+        assert_eq!(
+            rt.last_bundle
+                .lock()
+                .as_ref()
+                .map(|(b, _)| b.runtime.default_outbound.clone()),
+            Some(OutboundTarget::Group(group_id)),
+            "Failed diverged reload must not overwrite last_bundle!"
+        );
+
+        // 4. Valid diverged `req.bundle` (`default_outbound` changed from Group -> Node A in SystemProxy mode)
+        //    delegates to `reload_proxy_unlocked` Fast Path 0 and applies BOTH `cf-default` and group selection!
+        let dummy_bin = dir.path().join("dummy-sing-box");
+        fs::write(&dummy_bin, b"#!/bin/sh\nexit 0\n").unwrap();
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            fs::set_permissions(&dummy_bin, fs::Permissions::from_mode(0o755)).unwrap();
+        }
+        let dummy_bin_str = dummy_bin.to_string_lossy().into_owned();
+
+        let mut sp_bundle = bundle.clone();
+        sp_bundle.runtime.engine_mode = EngineMode::SystemProxy;
+        sp_bundle.runtime.tun_enabled = false;
+        sp_bundle.runtime.system_proxy_enabled = false;
+        let sp_opts = CompileOptions {
+            control_api_secret: "sec".to_string(),
+            ..Default::default()
+        };
+        let sp_art = compile_bundle(&sp_bundle, CoreKind::SingBox, &sp_opts).unwrap();
+        *rt.running_singbox_config.lock() = Some(sp_art.config_content);
+        *rt.last_bundle.lock() = Some((sp_bundle.clone(), Some(dummy_bin_str)));
+        {
+            let mut st = rt.status.lock();
+            st.engine_mode = Some(EngineMode::SystemProxy);
+        }
+
+        let mut valid_diverged = sp_bundle.clone();
+        valid_diverged.runtime.default_outbound = OutboundTarget::Node(node_a.id);
+        let st_reloaded = rt
+            .select_proxy_group(
+                group_id,
+                OutboundTarget::Node(node_a.id),
+                Some(valid_diverged),
+            )
+            .await
+            .expect("diverged bundle should hot-reload cleanly via Fast Path 0");
+        assert_eq!(st_reloaded.config_revision, 2);
+        assert_eq!(
+            st_reloaded.default_outbound,
+            Some(OutboundTarget::Node(node_a.id))
+        );
+
+        // 5. Full-bundle divergence check (#24 item 3a): changes to `subscriptions` (`enabled`),
+        //    other `proxy_groups`, `nodes`, or `runtime.dns` must also trigger `reload_proxy_unlocked`
+        //    rather than taking the single-group shortcut and silently overwriting `last_bundle`!
+        let base_saved = rt.last_bundle.lock().as_ref().unwrap().0.clone();
+        let mut same_except_sel = base_saved.clone();
+        same_except_sel.proxy_groups[0].selected = Some(OutboundTarget::Node(node_b.id));
+        assert!(
+            !bundle_diverged_beyond_group_selection(
+                &base_saved,
+                &same_except_sel,
+                group_id,
+                &OutboundTarget::Node(node_b.id),
+            ),
+            "Changing only group_id.selected must stay on the fast group-select path"
+        );
+
+        let mut sub_disabled = same_except_sel.clone();
+        let mut sub_prof =
+            coreflow_ir::SubscriptionProfile::new("Sub1", "https://example.com/sub.yaml");
+        sub_prof.enabled = false;
+        sub_disabled.subscriptions.push(sub_prof);
+        assert!(bundle_diverged_beyond_group_selection(
+            &base_saved,
+            &sub_disabled,
+            group_id,
+            &OutboundTarget::Node(node_b.id),
+        ));
+
+        let mut dns_changed = same_except_sel.clone();
+        dns_changed.runtime.dns.remote_dns = "https://9.9.9.9/dns-query".to_string();
+        assert!(bundle_diverged_beyond_group_selection(
+            &base_saved,
+            &dns_changed,
+            group_id,
+            &OutboundTarget::Node(node_b.id),
+        ));
+
+        // Verify live `select_proxy_group` with another `ProxyGroup` modified in `req.bundle`
+        // delegates to `reload_proxy_unlocked` and hot-switches BOTH groups!
+        let mut group2 =
+            ProxyGroup::new("Group2", ProxyGroupKind::Select, vec![node_a.id, node_b.id]);
+        group2.selected = Some(OutboundTarget::Node(node_a.id));
+        let group2_id = group2.id;
+        let mut two_group_base = base_saved.clone();
+        two_group_base.proxy_groups.push(group2);
+        let two_group_art = compile_bundle(&two_group_base, CoreKind::SingBox, &sp_opts).unwrap();
+        *rt.running_singbox_config.lock() = Some(two_group_art.config_content);
+        *rt.last_bundle.lock() = Some((
+            two_group_base.clone(),
+            Some(dummy_bin.to_string_lossy().into_owned()),
+        ));
+
+        let mut other_grp_diverged = two_group_base.clone();
+        other_grp_diverged
+            .proxy_groups
+            .iter_mut()
+            .find(|g| g.id == group2_id)
+            .unwrap()
+            .selected = Some(OutboundTarget::Node(node_b.id));
+        let st_both = rt
+            .select_proxy_group(
+                group_id,
+                OutboundTarget::Node(node_b.id),
+                Some(other_grp_diverged),
+            )
+            .await
+            .expect("other-group divergence should hot-reload both groups via Fast Path 0");
+        assert_eq!(st_both.config_revision, 3);
+        let running_after_both = rt.running_singbox_config.lock().clone().unwrap();
+        let sels_after = singbox_runtime_selections(&running_after_both);
+        assert!(
+            sels_after
+                .selections
+                .contains(&(group_tag(group2_id), node_tag(node_b.id))),
+            "Other group's modified selection in req.bundle must be applied to running core!"
+        );
+
+        // 6. Stopping proxy clears `routing_mode` & `default_outbound` to `None` while keeping monotonic `config_revision`
+        let stopped = rt.stop_proxy_internal().await.unwrap();
+        assert_eq!(stopped.state, ProxyRunState::Stopped);
+        assert_eq!(stopped.routing_mode, None);
+        assert_eq!(stopped.default_outbound, None);
+        assert_eq!(stopped.config_revision, 3);
+
+        ctrl_srv.abort();
+    }
+
+    #[test]
+    fn test_collect_active_vps_hosts_dialer_effective_hops_and_divert_guards() {
+        let mut bundle = UnifiedIrBundle::default();
+        let entry_relay = parse_share_link("socks5://u:p@1.1.1.1:1080#EntryRelay").unwrap();
+        let mut detoured_exit = parse_share_link("socks5://u:p@8.8.8.8:1080#DetouredExit").unwrap();
+        detoured_exit.dial_opts.dialer = Some(OutboundTarget::Node(entry_relay.id));
+
+        let group_entry_node = parse_share_link("socks5://u:p@9.9.9.9:1080#GroupEntry").unwrap();
+        let chain_exit_node =
+            parse_share_link("socks5://u:p@208.67.222.222:1080#ChainExit").unwrap();
+        let mut entry_grp = ProxyGroup::new(
+            "EntryGroup",
+            ProxyGroupKind::Select,
+            vec![group_entry_node.id],
+        );
+        entry_grp.selected = Some(OutboundTarget::Node(group_entry_node.id));
+        let group_chain = ProxyChain::new_with_targets(
+            "GroupRelayChain",
+            vec![
+                OutboundTarget::Group(entry_grp.id),
+                OutboundTarget::Node(chain_exit_node.id),
+            ],
+        );
+        let group_chain_id = group_chain.id;
+
+        bundle.nodes = vec![
+            entry_relay.clone(),
+            detoured_exit.clone(),
+            group_entry_node.clone(),
+            chain_exit_node,
+        ];
+        bundle.proxy_groups.push(entry_grp);
+        bundle.chains.push(group_chain);
+        bundle.runtime.routing_mode = RoutingMode::Rule;
+        bundle.runtime.default_outbound = OutboundTarget::Node(detoured_exit.id);
+        bundle.traffic_rules.push(coreflow_ir::TrafficRule::new(
+            coreflow_ir::TrafficRuleKind::DomainSuffix,
+            "openai.com",
+            OutboundTarget::Chain(group_chain_id),
+        ));
+
+        let (vps_ips, primary_ips) = collect_active_vps_hosts(&bundle);
+        // `detoured_exit` (8.8.8.8) dials via `entry_relay` (1.1.1.1), and `group_chain` dials via
+        // `EntryGroup` -> `group_entry_node` (9.9.9.9); neither exit hop may leak into bypass routes!
+        assert_eq!(primary_ips, vec!["1.1.1.1".to_string()]);
+        assert_eq!(vps_ips, vec!["1.1.1.1".to_string(), "9.9.9.9".to_string()]);
+
+        // Zero-interception guard (#11)
+        bundle.runtime.engine_mode = EngineMode::UtunSplit;
+        bundle.runtime.tun_enabled = false;
+        bundle.runtime.system_proxy_enabled = false;
+        assert!(validate_interception_configuration(&bundle).is_err());
+        bundle.runtime.system_proxy_enabled = true;
+        assert!(validate_interception_configuration(&bundle).is_ok());
+
+        // Companion system proxy suppression when userspace divert has AppRules or app_whitelist_only (#11)
+        bundle.runtime.engine_mode = EngineMode::WinDivert;
+        bundle.runtime.tun_enabled = true;
+        bundle.runtime.system_proxy_enabled = true;
+        assert!(should_enable_companion_system_proxy(
+            EngineMode::WinDivert,
+            CoreKind::SingBox,
+            &bundle
+        ));
+        bundle.runtime.app_whitelist_only = true;
+        assert!(!should_enable_companion_system_proxy(
+            EngineMode::WinDivert,
+            CoreKind::SingBox,
+            &bundle
+        ));
+        // Native TUN (`UtunSplit` + `SingBox`) evaluates `app_rules` inside the core, so companion sys_proxy is allowed.
+        assert!(should_enable_companion_system_proxy(
+            EngineMode::UtunSplit,
+            CoreKind::SingBox,
+            &bundle
+        ));
+
+        // WinDivert loopback DNS hijack address (#7)
+        assert_eq!(
+            compute_dns_hijack_addr(CoreKind::SingBox, Some(23955)),
+            "127.0.0.1:23955"
+        );
+        assert_eq!(
+            compute_dns_hijack_addr(CoreKind::SingBox, None),
+            "198.18.0.1:53"
+        );
+        assert_eq!(
+            compute_dns_hijack_addr(CoreKind::Xray, None),
+            "127.0.0.1:23953"
+        );
     }
 }
