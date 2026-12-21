@@ -3845,6 +3845,24 @@ pub fn format_rate(bytes_per_sec: u64) -> String {
     }
 }
 
+/// Rate with three significant digits ("8.42 KB/s", "84.2 KB/s", "842 KB/s"): at most nine
+/// characters, so fixed-width readouts never change size as the traffic changes.
+pub fn format_rate_compact(bytes_per_sec: u64) -> String {
+    const UNITS: [&str; 4] = ["B/s", "KB/s", "MB/s", "GB/s"];
+    let mut value = bytes_per_sec as f64;
+    let mut unit = 0;
+    while value >= 999.5 && unit < UNITS.len() - 1 {
+        value /= 1024.0;
+        unit += 1;
+    }
+    match unit {
+        0 => format!("{bytes_per_sec} B/s"),
+        _ if value < 9.995 => format!("{value:.2} {}", UNITS[unit]),
+        _ if value < 99.95 => format!("{value:.1} {}", UNITS[unit]),
+        _ => format!("{value:.0} {}", UNITS[unit]),
+    }
+}
+
 pub fn format_bytes(bytes: u64) -> String {
     if bytes >= 1024 * 1024 * 1024 {
         format!("{:.2} GB", bytes as f64 / (1024.0 * 1024.0 * 1024.0))
@@ -3915,4 +3933,34 @@ pub fn find_latest_cfbak_in_data_dir() -> Option<PathBuf> {
         .collect();
     candidates.sort_by(|a, b| b.0.cmp(&a.0).then_with(|| b.1.cmp(&a.1)));
     candidates.into_iter().next().map(|(_, p)| p)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::format_rate_compact;
+
+    #[test]
+    fn compact_rate_keeps_three_significant_digits_within_nine_chars() {
+        let cases = [
+            (0, "0 B/s"),
+            (999, "999 B/s"),
+            (1000, "0.98 KB/s"),
+            (8_622, "8.42 KB/s"),
+            (86_221, "84.2 KB/s"),
+            (862_208, "842 KB/s"),
+            (1_048_064, "1.00 MB/s"),
+            (1_310_720, "1.25 MB/s"),
+            (135_266_304, "129 MB/s"),
+            (3_221_225_472, "3.00 GB/s"),
+        ];
+        for (bytes, expected) in cases {
+            assert_eq!(format_rate_compact(bytes), expected, "{bytes} B/s");
+        }
+        let mut bytes = 1u64;
+        while bytes < 900 * 1024 * 1024 * 1024 {
+            let text = format_rate_compact(bytes);
+            assert!(text.chars().count() <= 9, "{bytes} -> {text}");
+            bytes = bytes * 3 / 2 + 1;
+        }
+    }
 }

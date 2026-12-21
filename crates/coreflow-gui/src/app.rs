@@ -12,7 +12,7 @@ use gpui_kit::*;
 
 use crate::i18n::{UiLang, strings, tr};
 use crate::kubai::{KubaiHoverExt as _, KubaiIcon, KubaiIconName};
-use crate::store::{ActivePage, AppStore, NodesTab, format_rate};
+use crate::store::{ActivePage, AppStore, NodesTab, format_rate_compact};
 use crate::views::node_editor::{NodeEditorState, render_node_editor_drawer};
 use crate::views::{
     MONO_FONT, chains::render_chains, dashboard::render_dashboard, live_dot,
@@ -827,7 +827,16 @@ impl CoreFlowApp {
                     .color(theme.primary)
                     .surface(theme.background),
             )
-            .child(format!("{}: {outbound_label} ▾", tr(lang, "出口", "Exit")))
+            // Long node / group names are cut with an ellipsis (full name in the tooltip) so the
+            // strip keeps a stable width.
+            .child(
+                div()
+                    .max_w(px(OUTBOUND_LABEL_MAX_W))
+                    .truncate()
+                    .child(format!("{}: {outbound_label}", tr(lang, "出口", "Exit"))),
+            )
+            .child("▾")
+            .tooltip(outbound_label.clone())
             .dropdown_menu(move |mut menu, _, cx| {
                 let is_direct = matches!(current_outbound, OutboundTarget::Direct);
                 let ent = app_entity.clone();
@@ -1021,6 +1030,8 @@ impl CoreFlowApp {
                 menu
             });
 
+        // The right cluster has a constant width (fixed-width rate cells), so the row wraps only
+        // when the window is narrow, never because the traffic rates changed.
         h_flex()
             .w_full()
             .min_w_0()
@@ -1066,20 +1077,21 @@ impl CoreFlowApp {
                     .items_center()
                     .gap_3()
                     .child(
-                        div()
+                        // Fixed-width cells: changing rates never resize the row.
+                        h_flex()
+                            .flex_shrink_0()
+                            .items_center()
+                            .gap_2()
                             .font_family(MONO_FONT)
                             .text_xs()
+                            .whitespace_nowrap()
                             .text_color(if is_running {
                                 theme.foreground
                             } else {
                                 theme.muted_foreground
                             })
-                            .whitespace_nowrap()
-                            .child(format!(
-                                "↓ {}   ↑ {}",
-                                format_rate(down_rate),
-                                format_rate(up_rate)
-                            )),
+                            .child(rate_cell("↓", down_rate))
+                            .child(rate_cell("↑", up_rate)),
                     )
                     .child(
                         Button::new("global-copy-shell-env")
@@ -1133,6 +1145,20 @@ impl CoreFlowApp {
                     }),
             )
     }
+}
+
+/// Widest label the outbound picker shows before truncating.
+const OUTBOUND_LABEL_MAX_W: f32 = 260.;
+/// Fits an arrow plus the longest `format_rate_compact` output ("↓ 99.9 KB/s", eleven characters
+/// of the monospace `text_xs` font).
+const RATE_CELL_W: f32 = 82.;
+
+fn rate_cell(arrow: &'static str, bytes_per_sec: u64) -> Div {
+    div()
+        .w(px(RATE_CELL_W))
+        .flex_shrink_0()
+        .overflow_hidden()
+        .child(format!("{arrow} {}", format_rate_compact(bytes_per_sec)))
 }
 
 impl Render for CoreFlowApp {
