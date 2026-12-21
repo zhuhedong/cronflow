@@ -2,7 +2,7 @@
 ; Compiles via ISCC.exe in GitHub Actions or local Windows builds.
 
 #ifndef MyAppVersion
-  #define MyAppVersion "0.1.3"
+  #define MyAppVersion "0.1.4"
 #endif
 #ifndef SourceDir
   #define SourceDir "..\..\target\bundle\coreflow-windows"
