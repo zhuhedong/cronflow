@@ -1,6 +1,6 @@
 use std::collections::{HashMap, HashSet, VecDeque};
 use std::fmt;
-use std::net::{IpAddr, SocketAddr};
+use std::net::{IpAddr, Ipv4Addr, Ipv6Addr, SocketAddr};
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::time::{Duration, Instant as StdInstant};
@@ -21,7 +21,8 @@ use tokio::sync::{mpsc, oneshot, watch};
 use crate::stack::{
     PacketFiveTuple, Socks5UdpAssociation, build_tcp_rst_ip_packet, build_udp_ip_packet,
     dial_direct_bound_tcp, dial_direct_bound_udp, dial_socks5_tcp, extract_stream_hostname,
-    parse_ip_five_tuple, parse_tcp_syn_with_seq, parse_udp_datagram,
+    is_routable_public_vps_ip, is_tun_or_fake_ip_addr, parse_ip_five_tuple, parse_tcp_syn_with_seq,
+    parse_udp_datagram,
 };
 use crate::{DivertError, FlowAction, ProcessFlowRouter};
 
@@ -50,6 +51,9 @@ enum ControlCmd {
     },
     CloseAll {
         reply: oneshot::Sender<usize>,
+    },
+    Reload {
+        reply: oneshot::Sender<()>,
     },
 }
 
@@ -90,6 +94,20 @@ impl NetstackControl {
             return 0;
         }
         reply_rx.await.unwrap_or(0)
+    }
+
+    /// Immediately reconciles cached UDP NAT bindings, DNS hijack sessions, and stale TCP flows
+    /// after an in-place rule, outbound, or `bypass_pids` update.
+    pub async fn notify_reload(&self) {
+        let (reply_tx, reply_rx) = oneshot::channel();
+        if self
+            .tx
+            .send(ControlCmd::Reload { reply: reply_tx })
+            .await
+            .is_ok()
+        {
+            let _ = reply_rx.await;
+        }
     }
 }
 
@@ -199,6 +217,7 @@ pub struct NetstackConfig {
     pub outbound_interface: Option<String>,
     pub shared_outbound_interface: Option<Arc<RwLock<Option<String>>>>,
     pub dns_hijack_addr: Option<SocketAddr>,
+    pub shared_dns_hijack_addr: Option<Arc<RwLock<Option<SocketAddr>>>>,
     pub bypass_pids: Option<Arc<RwLock<HashSet<u32>>>>,
     pub parent_resolver: Option<ParentResolverFn>,
 }
@@ -209,6 +228,10 @@ impl fmt::Debug for NetstackConfig {
             .field("mtu", &self.mtu)
             .field("outbound_interface", &self.outbound_interface)
             .field("dns_hijack_addr", &self.dns_hijack_addr)
+            .field(
+                "has_shared_dns_hijack_addr",
+                &self.shared_dns_hijack_addr.is_some(),
+            )
             .field("has_parent_resolver", &self.parent_resolver.is_some())
             .finish()
     }
@@ -221,6 +244,7 @@ impl Default for NetstackConfig {
             outbound_interface: None,
             shared_outbound_interface: None,
             dns_hijack_addr: None,
+            shared_dns_hijack_addr: None,
             bypass_pids: None,
             parent_resolver: None,
         }
@@ -305,9 +329,47 @@ impl Device for VirtualIpDevice {
     }
 }
 
+#[derive(Clone, Debug, PartialEq, Eq)]
+struct Socks5Upstream {
+    addr: String,
+    port: u16,
+    user: String,
+    pass: String,
+    remote_dns_addr: SocketAddr,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+enum DnsHijackPlan {
+    /// Dial a local loopback DNS listener (`127.0.0.1:<port>` / `[::1]:<port>`), falling back to
+    /// `socks_fallback` if the loopback listener refuses the connection.
+    LocalLoopback {
+        loopback_addr: SocketAddr,
+        socks_fallback: Option<Socks5Upstream>,
+    },
+    /// Tunnel the DNS query through a local SOCKS5 upstream (used when `dns_hijack_addr` is a
+    /// virtual TUN sentinel such as `198.18.0.1:53` so queries never leak out the physical NIC).
+    TunnelSocks5(Socks5Upstream),
+}
+
+#[derive(Clone)]
+enum TcpUpstreamTarget {
+    Flow {
+        dst: SocketAddr,
+        action: FlowAction,
+        outbound_interface: Option<String>,
+    },
+    DnsHijack(DnsHijackPlan),
+}
+
 struct TcpSessionBridge {
     tuple: PacketFiveTuple,
     conn_id: String,
+    pid: Option<u32>,
+    app_name: String,
+    bundle_id: Option<String>,
+    exe_path: String,
+    active_action: FlowAction,
+    was_bypassed: bool,
     to_upstream: Option<mpsc::Sender<Vec<u8>>>,
     from_upstream: mpsc::Receiver<Vec<u8>>,
     pending_tx: VecDeque<(Vec<u8>, usize)>,
@@ -333,6 +395,8 @@ struct UdpEndpointKey {
 
 struct UdpEndpointEntry {
     conn_id: String,
+    pid: Option<u32>,
+    was_bypassed: bool,
     outbound_tx: mpsc::Sender<(SocketAddr, Vec<u8>)>,
     cancel_tx: watch::Sender<bool>,
     last_active_ms: Arc<AtomicU64>,
@@ -341,7 +405,9 @@ struct UdpEndpointEntry {
 
 struct DnsHijackUdpEntry {
     conn_id: String,
-    dns_addr: SocketAddr,
+    pid: Option<u32>,
+    was_bypassed: bool,
+    dns_plan: DnsHijackPlan,
     outbound_tx: mpsc::Sender<Vec<u8>>,
     cancel_tx: watch::Sender<bool>,
     last_active_ms: Arc<AtomicU64>,
@@ -356,10 +422,11 @@ impl Drop for ShutdownOnDrop {
 
 /// Complete `smoltcp` TCP + Full-Cone UDP transparent proxy data plane for `utun` / Wintun / TUN.
 pub struct SmoltcpNetstack {
-    config: NetstackConfig,
     outbound_iface: Arc<RwLock<Option<String>>>,
+    dns_hijack_addr: Arc<RwLock<Option<SocketAddr>>>,
     bypass_pids: Arc<RwLock<HashSet<u32>>>,
     router: Arc<ProcessFlowRouter>,
+    observed_plan_epoch: u64,
     process_resolver: ProcessResolverFn,
     parent_resolver: ParentResolverFn,
     telemetry: Arc<DivertTelemetry>,
@@ -392,6 +459,10 @@ impl SmoltcpNetstack {
             .shared_outbound_interface
             .clone()
             .unwrap_or_else(|| Arc::new(RwLock::new(config.outbound_interface.clone())));
+        let dns_hijack_addr = config
+            .shared_dns_hijack_addr
+            .clone()
+            .unwrap_or_else(|| Arc::new(RwLock::new(config.dns_hijack_addr)));
         let bypass_pids = config.bypass_pids.clone().unwrap_or_else(|| {
             let mut set = HashSet::new();
             set.insert(std::process::id());
@@ -401,6 +472,7 @@ impl SmoltcpNetstack {
             .parent_resolver
             .clone()
             .unwrap_or_else(|| Arc::new(crate::macos::lookup_parent_process));
+        let observed_plan_epoch = router.plan_epoch();
 
         let mut device = VirtualIpDevice::new(config.mtu);
         let mut iface_cfg = IfaceConfig::new(HardwareAddress::Ip);
@@ -427,10 +499,11 @@ impl SmoltcpNetstack {
         let (ctrl_tx, ctrl_rx) = mpsc::channel(64);
 
         Self {
-            config,
             outbound_iface,
+            dns_hijack_addr,
             bypass_pids,
             router,
+            observed_plan_epoch,
             process_resolver,
             parent_resolver,
             telemetry,
@@ -460,6 +533,10 @@ impl SmoltcpNetstack {
         self.outbound_iface.read().clone()
     }
 
+    fn current_dns_hijack_addr(&self) -> Option<SocketAddr> {
+        *self.dns_hijack_addr.read()
+    }
+
     fn is_bypassed_pid(&self, pid: Option<u32>) -> bool {
         let Some(p) = pid else {
             return false;
@@ -486,27 +563,96 @@ impl SmoltcpNetstack {
         (action, false)
     }
 
-    /// Determines whether a port-53 query should be redirected to the local loopback DNS hijacker.
-    /// Hijacks both explicit `force_dns_hijack` proxy rules AND OS system resolver (`mDNSResponder` /
-    /// `Dnscache` / `systemd-resolved`) queries when proxy targets are active, while never hijacking
-    /// `bypass_pids` (the proxy core itself) or `FlowAction::Block`.
-    fn should_hijack_dns(
+    /// Resolves how a port-53 DNS query should be handled:
+    /// - Loopback `dns_hijack_addr` (`127.0.0.1:<port>` / `[::1]:<port>`) dials loopback directly
+    ///   (`iface = None`), with automatic fallback to SOCKS5 if the local DNS port refuses connections.
+    /// - Virtual TUN sentinel `dns_hijack_addr` (`198.18.0.1:53` / `198.18.0.0/15`) or non-loopback
+    ///   addresses NEVER bind/send out the physical NIC; instead they tunnel safely over the active
+    ///   SOCKS5 upstream (`action`, `router.primary_proxy_upstream()`, or `127.0.0.1:mixed_port`).
+    fn resolve_dns_hijack(
         &self,
-        dst_port: u16,
+        tuple: &PacketFiveTuple,
         bypassed: bool,
         action: &FlowAction,
-    ) -> Option<SocketAddr> {
-        if dst_port != 53 || bypassed {
+    ) -> Option<DnsHijackPlan> {
+        if tuple.dst_port != 53 || bypassed {
             return None;
         }
-        let dns_addr = self.config.dns_hijack_addr?;
-        match action {
+        let dns_addr = self.current_dns_hijack_addr()?;
+        let eligible = match action {
             FlowAction::ForwardSocks5 {
                 force_dns_hijack: true,
                 ..
-            } => Some(dns_addr),
-            FlowAction::Direct if self.router.has_active_proxy_targets() => Some(dns_addr),
-            _ => None,
+            } => true,
+            FlowAction::Direct if self.router.has_active_proxy_targets() => true,
+            _ => false,
+        };
+        if !eligible {
+            return None;
+        }
+
+        let remote_dns_addr = if !is_tun_or_fake_ip_addr(tuple.dst_ip)
+            && (tuple.dst_ip.is_loopback() || is_routable_public_vps_ip(tuple.dst_ip))
+        {
+            SocketAddr::new(tuple.dst_ip, 53)
+        } else if !is_tun_or_fake_ip_addr(dns_addr.ip()) && is_routable_public_vps_ip(dns_addr.ip())
+        {
+            dns_addr
+        } else if tuple.dst_ip.is_ipv4() {
+            SocketAddr::new(IpAddr::V4(Ipv4Addr::new(1, 1, 1, 1)), 53)
+        } else {
+            SocketAddr::new(
+                IpAddr::V6(Ipv6Addr::new(0x2606, 0x4700, 0x4700, 0, 0, 0, 0, 0x1111)),
+                53,
+            )
+        };
+
+        let socks_fallback = match action {
+            FlowAction::ForwardSocks5 {
+                addr,
+                port,
+                user,
+                pass,
+                ..
+            } if *port > 0 && !addr.trim().is_empty() => Some(Socks5Upstream {
+                addr: addr.clone(),
+                port: *port,
+                user: user.clone(),
+                pass: pass.clone(),
+                remote_dns_addr,
+            }),
+            _ => match self.router.primary_proxy_upstream() {
+                Some(FlowAction::ForwardSocks5 {
+                    addr,
+                    port,
+                    user,
+                    pass,
+                    ..
+                }) if port > 0 && !addr.trim().is_empty() => Some(Socks5Upstream {
+                    addr,
+                    port,
+                    user,
+                    pass,
+                    remote_dns_addr,
+                }),
+                _ if self.router.mixed_port() > 0 => Some(Socks5Upstream {
+                    addr: "127.0.0.1".to_string(),
+                    port: self.router.mixed_port(),
+                    user: String::new(),
+                    pass: String::new(),
+                    remote_dns_addr,
+                }),
+                _ => None,
+            },
+        };
+
+        if dns_addr.ip().is_loopback() && dns_addr.port() > 0 {
+            Some(DnsHijackPlan::LocalLoopback {
+                loopback_addr: dns_addr,
+                socks_fallback,
+            })
+        } else {
+            socks_fallback.map(DnsHijackPlan::TunnelSocks5)
         }
     }
 
@@ -540,6 +686,70 @@ impl SmoltcpNetstack {
         self.sockets.remove(handle);
     }
 
+    /// Aborts a batch of `smoltcp` TCP sockets, polls the interface once so TCP `RST` packets are
+    /// emitted into `self.device.tx_queue` before the socket handles are dropped, and removes session state.
+    fn abort_and_remove_tcp_handles(&mut self, handles: &[SocketHandle]) {
+        if handles.is_empty() {
+            return;
+        }
+        for &h in handles {
+            if self.tcp_sessions.contains_key(&h) {
+                self.sockets.get_mut::<tcp::Socket>(h).abort();
+            }
+        }
+        let now = self.smol_now();
+        self.iface.poll(now, &mut self.device, &mut self.sockets);
+        for &h in handles {
+            self.remove_tcp_session(h, false);
+        }
+    }
+
+    fn clear_all_udp_bindings(&mut self) -> usize {
+        let count = self.udp_endpoints.len() + self.dns_udp_sessions.len();
+        for (_, entry) in self.udp_endpoints.drain() {
+            let _ = entry.cancel_tx.send(true);
+            self.telemetry.remove_connection(&entry.conn_id);
+        }
+        self.udp_port_binding.clear();
+        for (_, entry) in self.dns_udp_sessions.drain() {
+            let _ = entry.cancel_tx.send(true);
+            self.telemetry.remove_connection(&entry.conn_id);
+        }
+        count
+    }
+
+    /// Reconciles active UDP NAT bindings and TCP sessions when `ProcessFlowRouter` or `bypass_pids`
+    /// is reloaded in-place:
+    /// 1. Clears `udp_port_binding`, `udp_endpoints`, and `dns_udp_sessions` so QUIC/HTTP3 and UDP
+    ///    sockets immediately re-evaluate rules/outbounds on the very next datagram.
+    /// 2. Aborts any active TCP session whose resolved route or bypass status changed under the new plan.
+    fn reconcile_on_plan_reload(&mut self) {
+        self.observed_plan_epoch = self.router.plan_epoch();
+        self.clear_all_udp_bindings();
+
+        let mut stale_tcp = Vec::new();
+        for (&handle, session) in &self.tcp_sessions {
+            let (next_action, next_bypassed) = self.resolve_flow_action(
+                session.pid,
+                session.bundle_id.as_deref(),
+                &session.app_name,
+                &session.exe_path,
+            );
+            if next_bypassed != session.was_bypassed
+                || !same_route_target(&session.active_action, &next_action)
+            {
+                stale_tcp.push(handle);
+            }
+        }
+        self.abort_and_remove_tcp_handles(&stale_tcp);
+    }
+
+    fn sync_plan_epoch(&mut self) {
+        if self.router.plan_epoch() != self.observed_plan_epoch {
+            self.reconcile_on_plan_reload();
+        }
+    }
+
     fn evict_oldest_timewait_tcp(&mut self) -> bool {
         let candidate = self
             .tcp_sessions
@@ -568,7 +778,7 @@ impl SmoltcpNetstack {
                 if let Some((&handle, _)) =
                     self.tcp_sessions.iter().find(|(_, s)| s.conn_id == conn_id)
                 {
-                    self.remove_tcp_session(handle, true);
+                    self.abort_and_remove_tcp_handles(&[handle]);
                     closed = true;
                 }
                 if !closed
@@ -597,8 +807,6 @@ impl SmoltcpNetstack {
                     closed = true;
                 }
                 if closed {
-                    let now = self.smol_now();
-                    self.iface.poll(now, &mut self.device, &mut self.sockets);
                     self.flush_tx_queue(outbound_tx);
                 }
                 let _ = reply.send(closed);
@@ -606,23 +814,15 @@ impl SmoltcpNetstack {
             ControlCmd::CloseAll { reply } => {
                 let handles: Vec<SocketHandle> = self.tcp_sessions.keys().copied().collect();
                 let mut count = handles.len();
-                for h in handles {
-                    self.remove_tcp_session(h, true);
-                }
-                count += self.udp_endpoints.len() + self.dns_udp_sessions.len();
-                for (_, entry) in self.udp_endpoints.drain() {
-                    let _ = entry.cancel_tx.send(true);
-                    self.telemetry.remove_connection(&entry.conn_id);
-                }
-                self.udp_port_binding.clear();
-                for (_, entry) in self.dns_udp_sessions.drain() {
-                    let _ = entry.cancel_tx.send(true);
-                    self.telemetry.remove_connection(&entry.conn_id);
-                }
-                let now = self.smol_now();
-                self.iface.poll(now, &mut self.device, &mut self.sockets);
+                self.abort_and_remove_tcp_handles(&handles);
+                count += self.clear_all_udp_bindings();
                 self.flush_tx_queue(outbound_tx);
                 let _ = reply.send(count);
+            }
+            ControlCmd::Reload { reply } => {
+                self.reconcile_on_plan_reload();
+                self.flush_tx_queue(outbound_tx);
+                let _ = reply.send(());
             }
         }
     }
@@ -731,6 +931,8 @@ impl SmoltcpNetstack {
         udp_reply_tx: &mpsc::Sender<Vec<u8>>,
         shutdown_rx: &watch::Receiver<bool>,
     ) {
+        self.sync_plan_epoch();
+
         // 1. Handle UDP datagrams directly (Full-Cone SOCKS5 UDP ASSOCIATE + IP_BOUND_IF Direct + 8s DNS hijack)
         if let Some((tuple, payload)) = parse_udp_datagram(&packet) {
             self.handle_udp_packet(tuple, payload, udp_reply_tx, shutdown_rx);
@@ -816,23 +1018,18 @@ impl SmoltcpNetstack {
                 let upstream_aborted = Arc::new(AtomicBool::new(false));
                 let (cancel_tx, cancel_rx) = watch::channel(false);
 
-                // Honor force_dns_hijack + OS resolver DNS hijack for TCP port 53
-                let (dial_action, dial_dst, dial_iface) = if let Some(dns_addr) =
-                    self.should_hijack_dns(tuple.dst_port, bypassed, &action)
-                {
-                    let iface = if dns_addr.ip().is_loopback() {
-                        None
+                // Honor force_dns_hijack + OS resolver DNS hijack for TCP port 53 without leaking
+                // virtual TUN/Fake-IP sentinel addresses onto the physical NIC.
+                let upstream_target =
+                    if let Some(dns_plan) = self.resolve_dns_hijack(&tuple, bypassed, &action) {
+                        TcpUpstreamTarget::DnsHijack(dns_plan)
                     } else {
-                        self.current_outbound_interface()
+                        TcpUpstreamTarget::Flow {
+                            dst: SocketAddr::new(tuple.dst_ip, tuple.dst_port),
+                            action: action.clone(),
+                            outbound_interface: self.current_outbound_interface(),
+                        }
                     };
-                    (FlowAction::Direct, dns_addr, iface)
-                } else {
-                    (
-                        action.clone(),
-                        SocketAddr::new(tuple.dst_ip, tuple.dst_port),
-                        self.current_outbound_interface(),
-                    )
-                };
 
                 let (matched_rule, outbound_label) = match &action {
                     FlowAction::Direct => ("DIRECT".to_string(), "direct".to_string()),
@@ -847,8 +1044,8 @@ impl SmoltcpNetstack {
                 self.telemetry.register_connection(ConnectionSnapshot {
                     id: conn_id.clone(),
                     pid,
-                    app_name,
-                    bundle_id,
+                    app_name: app_name.clone(),
+                    bundle_id: bundle_id.clone(),
                     network: "tcp".to_string(),
                     target_host: tuple.dst_ip.to_string(),
                     target_port: tuple.dst_port,
@@ -865,6 +1062,12 @@ impl SmoltcpNetstack {
                     TcpSessionBridge {
                         tuple,
                         conn_id: conn_id.clone(),
+                        pid,
+                        app_name,
+                        bundle_id,
+                        exe_path,
+                        active_action: action,
+                        was_bypassed: bypassed,
                         to_upstream: Some(to_up_tx),
                         from_upstream: from_up_rx,
                         pending_tx: VecDeque::new(),
@@ -885,9 +1088,7 @@ impl SmoltcpNetstack {
                 spawn_tcp_upstream_relay(
                     handle,
                     conn_id,
-                    dial_dst,
-                    dial_action,
-                    dial_iface,
+                    upstream_target,
                     to_up_rx,
                     from_up_tx,
                     wake_tx.clone(),
@@ -920,6 +1121,7 @@ impl SmoltcpNetstack {
     }
 
     fn poll_and_pump(&mut self, outbound_tx: &mpsc::Sender<Vec<u8>>, poll_all: bool) {
+        self.sync_plan_epoch();
         let now = self.smol_now();
         self.iface.poll(now, &mut self.device, &mut self.sockets);
 
@@ -1112,19 +1314,27 @@ impl SmoltcpNetstack {
         let payload = if tuple.dst_port == 53
             && let Some(dns_entry) = self.dns_udp_sessions.get(&tuple)
         {
-            dns_entry.last_active_ms.store(now_ms, Ordering::Relaxed);
-            let _ = dns_entry.dns_addr;
-            match dns_entry.outbound_tx.try_send(payload) {
-                Ok(()) => {
-                    self.telemetry.add_up_bytes(&dns_entry.conn_id, payload_len);
-                    return;
+            if self.is_bypassed_pid(dns_entry.pid) != dns_entry.was_bypassed {
+                if let Some(stale) = self.dns_udp_sessions.remove(&tuple) {
+                    let _ = stale.cancel_tx.send(true);
+                    self.telemetry.remove_connection(&stale.conn_id);
                 }
-                Err(mpsc::error::TrySendError::Full(_)) => return,
-                Err(mpsc::error::TrySendError::Closed(recovered)) => {
-                    let conn_id = dns_entry.conn_id.clone();
-                    self.dns_udp_sessions.remove(&tuple);
-                    self.telemetry.remove_connection(&conn_id);
-                    recovered
+                payload
+            } else {
+                dns_entry.last_active_ms.store(now_ms, Ordering::Relaxed);
+                let _ = &dns_entry.dns_plan;
+                match dns_entry.outbound_tx.try_send(payload) {
+                    Ok(()) => {
+                        self.telemetry.add_up_bytes(&dns_entry.conn_id, payload_len);
+                        return;
+                    }
+                    Err(mpsc::error::TrySendError::Full(_)) => return,
+                    Err(mpsc::error::TrySendError::Closed(recovered)) => {
+                        let conn_id = dns_entry.conn_id.clone();
+                        self.dns_udp_sessions.remove(&tuple);
+                        self.telemetry.remove_connection(&conn_id);
+                        recovered
+                    }
                 }
             }
         } else {
@@ -1141,22 +1351,32 @@ impl SmoltcpNetstack {
                 proxy_port,
             };
             if let Some(ep) = self.udp_endpoints.get(&key) {
-                ep.last_active_ms.store(now_ms, Ordering::Relaxed);
-                ep.is_dns_only.store(false, Ordering::Relaxed);
-                let dst = SocketAddr::new(tuple.dst_ip, tuple.dst_port);
-                match ep.outbound_tx.try_send((dst, payload)) {
-                    Ok(()) => {
-                        self.telemetry.add_up_bytes(&ep.conn_id, payload_len);
-                        return;
+                if self.is_bypassed_pid(ep.pid) != ep.was_bypassed {
+                    if let Some(stale) = self.udp_endpoints.remove(&key) {
+                        let _ = stale.cancel_tx.send(true);
+                        self.telemetry.remove_connection(&stale.conn_id);
                     }
-                    Err(mpsc::error::TrySendError::Full(_)) => return,
-                    Err(mpsc::error::TrySendError::Closed((_, recovered))) => {
-                        let conn_id = ep.conn_id.clone();
-                        self.udp_endpoints.remove(&key);
-                        self.udp_port_binding
-                            .remove(&(tuple.src_ip, tuple.src_port));
-                        self.telemetry.remove_connection(&conn_id);
-                        recovered
+                    self.udp_port_binding
+                        .remove(&(tuple.src_ip, tuple.src_port));
+                    payload
+                } else {
+                    ep.last_active_ms.store(now_ms, Ordering::Relaxed);
+                    ep.is_dns_only.store(false, Ordering::Relaxed);
+                    let dst = SocketAddr::new(tuple.dst_ip, tuple.dst_port);
+                    match ep.outbound_tx.try_send((dst, payload)) {
+                        Ok(()) => {
+                            self.telemetry.add_up_bytes(&ep.conn_id, payload_len);
+                            return;
+                        }
+                        Err(mpsc::error::TrySendError::Full(_)) => return,
+                        Err(mpsc::error::TrySendError::Closed((_, recovered))) => {
+                            let conn_id = ep.conn_id.clone();
+                            self.udp_endpoints.remove(&key);
+                            self.udp_port_binding
+                                .remove(&(tuple.src_ip, tuple.src_port));
+                            self.telemetry.remove_connection(&conn_id);
+                            recovered
+                        }
                     }
                 }
             } else {
@@ -1182,7 +1402,7 @@ impl SmoltcpNetstack {
         }
 
         // 4. Dedicated 8s-TTL local DNS hijack path when port 53 should be intercepted
-        if let Some(dns_addr) = self.should_hijack_dns(tuple.dst_port, bypassed, &action) {
+        if let Some(dns_plan) = self.resolve_dns_hijack(&tuple, bypassed, &action) {
             if self.dns_udp_sessions.len() + self.udp_endpoints.len() >= MAX_UDP_ENDPOINTS {
                 self.gc_idle_udp_sessions();
                 if self.dns_udp_sessions.len() + self.udp_endpoints.len() >= MAX_UDP_ENDPOINTS {
@@ -1192,11 +1412,6 @@ impl SmoltcpNetstack {
                     return;
                 }
             }
-            let iface = if dns_addr.ip().is_loopback() {
-                None
-            } else {
-                self.current_outbound_interface()
-            };
             let conn_id = self.alloc_conn_id("dns");
             let (matched_rule, outbound_label) = match &action {
                 FlowAction::ForwardSocks5 {
@@ -1231,7 +1446,9 @@ impl SmoltcpNetstack {
                 tuple,
                 DnsHijackUdpEntry {
                     conn_id: conn_id.clone(),
-                    dns_addr,
+                    pid,
+                    was_bypassed: bypassed,
+                    dns_plan: dns_plan.clone(),
                     outbound_tx: tx,
                     cancel_tx,
                     last_active_ms: Arc::clone(&last_active_ms),
@@ -1241,8 +1458,7 @@ impl SmoltcpNetstack {
             spawn_dns_hijack_udp_relay(
                 conn_id,
                 tuple,
-                dns_addr,
-                iface,
+                dns_plan,
                 rx,
                 udp_reply_tx.clone(),
                 Arc::clone(&self.telemetry),
@@ -1255,6 +1471,14 @@ impl SmoltcpNetstack {
         }
 
         // 5. Full-Cone `(src_ip, src_port, proxy_port)` multiplexed UDP endpoint
+        if matches!(action, FlowAction::Direct) && is_tun_or_fake_ip_addr(tuple.dst_ip) {
+            tracing::debug!(
+                dst = %tuple.dst_ip,
+                port = tuple.dst_port,
+                "Dropping Direct UDP datagram addressed to virtual TUN/Fake-IP range"
+            );
+            return;
+        }
         let proxy_port = match &action {
             FlowAction::ForwardSocks5 { port, .. } => *port,
             _ => 0,
@@ -1326,6 +1550,8 @@ impl SmoltcpNetstack {
             key,
             UdpEndpointEntry {
                 conn_id: conn_id.clone(),
+                pid,
+                was_bypassed: bypassed,
                 outbound_tx: tx,
                 cancel_tx,
                 last_active_ms: Arc::clone(&last_active_ms),
@@ -1405,13 +1631,58 @@ fn notify_handle(
     }
 }
 
+fn same_route_target(a: &FlowAction, b: &FlowAction) -> bool {
+    match (a, b) {
+        (FlowAction::Direct, FlowAction::Direct) | (FlowAction::Block, FlowAction::Block) => true,
+        (
+            FlowAction::ForwardSocks5 {
+                addr: a_addr,
+                port: a_port,
+                user: a_user,
+                pass: a_pass,
+                force_dns_hijack: a_dns,
+                ..
+            },
+            FlowAction::ForwardSocks5 {
+                addr: b_addr,
+                port: b_port,
+                user: b_user,
+                pass: b_pass,
+                force_dns_hijack: b_dns,
+                ..
+            },
+        ) => {
+            a_addr == b_addr
+                && a_port == b_port
+                && a_user == b_user
+                && a_pass == b_pass
+                && a_dns == b_dns
+        }
+        _ => false,
+    }
+}
+
+async fn dial_socks5_upstream_tcp(socks: &Socks5Upstream) -> crate::Result<tokio::net::TcpStream> {
+    let auth = if socks.user.is_empty() {
+        None
+    } else {
+        Some((socks.user.as_str(), socks.pass.as_str()))
+    };
+    dial_socks5_tcp(
+        &socks.addr,
+        socks.port,
+        auth,
+        &socks.remote_dns_addr.ip().to_string(),
+        socks.remote_dns_addr.port(),
+    )
+    .await
+}
+
 #[allow(clippy::too_many_arguments)]
 fn spawn_tcp_upstream_relay(
     handle: SocketHandle,
     conn_id: String,
-    dst: SocketAddr,
-    action: FlowAction,
-    outbound_interface: Option<String>,
+    target: TcpUpstreamTarget,
     mut to_upstream_rx: mpsc::Receiver<Vec<u8>>,
     from_upstream_tx: mpsc::Sender<Vec<u8>>,
     wake_tx: mpsc::Sender<SocketHandle>,
@@ -1423,25 +1694,47 @@ fn spawn_tcp_upstream_relay(
 ) {
     tokio::spawn(async move {
         let dial_fut = async {
-            match action {
-                FlowAction::Direct => {
-                    dial_direct_bound_tcp(dst, outbound_interface.as_deref()).await
+            match target {
+                TcpUpstreamTarget::Flow {
+                    dst,
+                    action,
+                    outbound_interface,
+                } => match action {
+                    FlowAction::Direct => {
+                        dial_direct_bound_tcp(dst, outbound_interface.as_deref()).await
+                    }
+                    FlowAction::ForwardSocks5 {
+                        addr,
+                        port,
+                        user,
+                        pass,
+                        ..
+                    } => {
+                        let auth = if user.is_empty() {
+                            None
+                        } else {
+                            Some((user.as_str(), pass.as_str()))
+                        };
+                        dial_socks5_tcp(&addr, port, auth, &dst.ip().to_string(), dst.port()).await
+                    }
+                    FlowAction::Block => Err(DivertError::Socks5("blocked".to_string())),
+                },
+                TcpUpstreamTarget::DnsHijack(DnsHijackPlan::LocalLoopback {
+                    loopback_addr,
+                    socks_fallback,
+                }) => match dial_direct_bound_tcp(loopback_addr, None).await {
+                    Ok(s) => Ok(s),
+                    Err(e) => {
+                        if let Some(socks) = socks_fallback {
+                            dial_socks5_upstream_tcp(&socks).await
+                        } else {
+                            Err(e)
+                        }
+                    }
+                },
+                TcpUpstreamTarget::DnsHijack(DnsHijackPlan::TunnelSocks5(socks)) => {
+                    dial_socks5_upstream_tcp(&socks).await
                 }
-                FlowAction::ForwardSocks5 {
-                    addr,
-                    port,
-                    user,
-                    pass,
-                    ..
-                } => {
-                    let auth = if user.is_empty() {
-                        None
-                    } else {
-                        Some((user.as_str(), pass.as_str()))
-                    };
-                    dial_socks5_tcp(&addr, port, auth, &dst.ip().to_string(), dst.port()).await
-                }
-                FlowAction::Block => Err(DivertError::Socks5("blocked".to_string())),
             }
         };
 
@@ -1528,11 +1821,98 @@ fn spawn_tcp_upstream_relay(
 }
 
 #[allow(clippy::too_many_arguments)]
+async fn run_socks5_dns_udp_loop(
+    conn_id: &str,
+    tuple: PacketFiveTuple,
+    socks: Socks5Upstream,
+    initial_payload: Option<Vec<u8>>,
+    outbound_rx: &mut mpsc::Receiver<Vec<u8>>,
+    udp_reply_tx: &mpsc::Sender<Vec<u8>>,
+    telemetry: &Arc<DivertTelemetry>,
+    epoch: StdInstant,
+    last_active_ms: &Arc<AtomicU64>,
+    cancel_rx: &mut watch::Receiver<bool>,
+    shutdown_rx: &mut watch::Receiver<bool>,
+) {
+    let auth = if socks.user.is_empty() {
+        None
+    } else {
+        Some((socks.user.as_str(), socks.pass.as_str()))
+    };
+    let assoc_res = tokio::select! {
+        r = Socks5UdpAssociation::establish(&socks.addr, socks.port, auth) => r,
+        _ = cancel_rx.changed() => return,
+        _ = shutdown_rx.changed() => return,
+    };
+    let Ok(assoc) = assoc_res else {
+        return;
+    };
+    if let Some(first) = initial_payload {
+        if assoc
+            .send_datagram(
+                socks.remote_dns_addr.ip(),
+                socks.remote_dns_addr.port(),
+                &first,
+            )
+            .await
+            .is_err()
+        {
+            return;
+        }
+        last_active_ms.store(epoch.elapsed().as_millis() as u64, Ordering::Relaxed);
+    }
+    let mut recv_buf = vec![0u8; UDP_RECV_BUF_BYTES];
+    loop {
+        tokio::select! {
+            maybe_payload = outbound_rx.recv() => {
+                let Some(payload) = maybe_payload else { break; };
+                if assoc
+                    .send_datagram(
+                        socks.remote_dns_addr.ip(),
+                        socks.remote_dns_addr.port(),
+                        &payload,
+                    )
+                    .await
+                    .is_err()
+                {
+                    break;
+                }
+                last_active_ms.store(epoch.elapsed().as_millis() as u64, Ordering::Relaxed);
+            }
+            res = assoc.recv_datagram(&mut recv_buf) => {
+                let (_, payload) = match res {
+                    Ok(pair) => pair,
+                    Err(DivertError::Socks5(_)) => continue,
+                    Err(_) => break,
+                };
+                last_active_ms.store(epoch.elapsed().as_millis() as u64, Ordering::Relaxed);
+                telemetry.add_down_bytes(conn_id, payload.len() as u64);
+                // Always spoof source address back to the original DNS server `(tuple.dst_ip, tuple.dst_port)`
+                // that the local client / OS resolver queried!
+                if let Some(ip_pkt) = build_udp_ip_packet(
+                    tuple.dst_ip,
+                    tuple.dst_port,
+                    tuple.src_ip,
+                    tuple.src_port,
+                    &payload,
+                ) && udp_reply_tx.send(ip_pkt).await.is_err()
+                {
+                    break;
+                }
+            }
+            _ = assoc.wait_control_closed() => break,
+            _ = cancel_rx.changed() => break,
+            _ = shutdown_rx.changed() => break,
+            _ = tokio::time::sleep(DNS_UDP_IDLE_TTL) => break,
+        }
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
 fn spawn_dns_hijack_udp_relay(
     conn_id: String,
     tuple: PacketFiveTuple,
-    dns_addr: SocketAddr,
-    outbound_interface: Option<String>,
+    dns_plan: DnsHijackPlan,
     mut outbound_rx: mpsc::Receiver<Vec<u8>>,
     udp_reply_tx: mpsc::Sender<Vec<u8>>,
     telemetry: Arc<DivertTelemetry>,
@@ -1542,43 +1922,117 @@ fn spawn_dns_hijack_udp_relay(
     mut shutdown_rx: watch::Receiver<bool>,
 ) {
     tokio::spawn(async move {
-        let Ok(sock) = dial_direct_bound_udp(dns_addr.is_ipv4(), outbound_interface.as_deref())
-        else {
-            telemetry.remove_connection(&conn_id);
-            return;
-        };
-        if sock.connect(dns_addr).await.is_err() {
-            telemetry.remove_connection(&conn_id);
-            return;
-        };
-        let mut recv_buf = vec![0u8; UDP_RECV_BUF_BYTES];
-        loop {
-            tokio::select! {
-                maybe_payload = outbound_rx.recv() => {
-                    let Some(payload) = maybe_payload else { break; };
-                    if sock.send(&payload).await.is_err() {
-                        break;
+        match dns_plan {
+            DnsHijackPlan::TunnelSocks5(socks) => {
+                run_socks5_dns_udp_loop(
+                    &conn_id,
+                    tuple,
+                    socks,
+                    None,
+                    &mut outbound_rx,
+                    &udp_reply_tx,
+                    &telemetry,
+                    epoch,
+                    &last_active_ms,
+                    &mut cancel_rx,
+                    &mut shutdown_rx,
+                )
+                .await;
+            }
+            DnsHijackPlan::LocalLoopback {
+                loopback_addr,
+                socks_fallback,
+            } => {
+                // Loopback DNS listeners MUST NEVER bind to a physical interface (`None`).
+                let sock_opt = match dial_direct_bound_udp(loopback_addr.is_ipv4(), None) {
+                    Ok(s) if s.connect(loopback_addr).await.is_ok() => Some(s),
+                    _ => None,
+                };
+                if let Some(sock) = sock_opt {
+                    let mut recv_buf = vec![0u8; UDP_RECV_BUF_BYTES];
+                    let mut last_query: Option<Vec<u8>> = None;
+                    let mut got_loopback_reply = false;
+                    let mut fallback_payload: Option<Vec<u8>> = None;
+                    loop {
+                        tokio::select! {
+                            maybe_payload = outbound_rx.recv() => {
+                                let Some(payload) = maybe_payload else { break; };
+                                if sock.send(&payload).await.is_err() {
+                                    if !got_loopback_reply {
+                                        fallback_payload = Some(payload);
+                                    }
+                                    break;
+                                }
+                                if !got_loopback_reply {
+                                    last_query = Some(payload);
+                                }
+                                last_active_ms.store(epoch.elapsed().as_millis() as u64, Ordering::Relaxed);
+                            }
+                            res = sock.recv(&mut recv_buf) => {
+                                match res {
+                                    Ok(n) => {
+                                        got_loopback_reply = true;
+                                        last_query = None;
+                                        last_active_ms.store(epoch.elapsed().as_millis() as u64, Ordering::Relaxed);
+                                        telemetry.add_down_bytes(&conn_id, n as u64);
+                                        if let Some(ip_pkt) = build_udp_ip_packet(
+                                            tuple.dst_ip,
+                                            tuple.dst_port,
+                                            tuple.src_ip,
+                                            tuple.src_port,
+                                            &recv_buf[..n],
+                                        ) && udp_reply_tx.send(ip_pkt).await.is_err()
+                                        {
+                                            break;
+                                        }
+                                    }
+                                    Err(_) => {
+                                        if !got_loopback_reply {
+                                            fallback_payload = last_query.take();
+                                        }
+                                        break;
+                                    }
+                                }
+                            }
+                            _ = cancel_rx.changed() => break,
+                            _ = shutdown_rx.changed() => break,
+                            _ = tokio::time::sleep(DNS_UDP_IDLE_TTL) => break,
+                        }
                     }
-                    last_active_ms.store(epoch.elapsed().as_millis() as u64, Ordering::Relaxed);
-                }
-                res = sock.recv(&mut recv_buf) => {
-                    let Ok(n) = res else { break; };
-                    last_active_ms.store(epoch.elapsed().as_millis() as u64, Ordering::Relaxed);
-                    telemetry.add_down_bytes(&conn_id, n as u64);
-                    if let Some(ip_pkt) = build_udp_ip_packet(
-                        tuple.dst_ip,
-                        tuple.dst_port,
-                        tuple.src_ip,
-                        tuple.src_port,
-                        &recv_buf[..n],
-                    ) && udp_reply_tx.send(ip_pkt).await.is_err()
+                    if fallback_payload.is_some()
+                        && let Some(socks) = socks_fallback
                     {
-                        break;
+                        run_socks5_dns_udp_loop(
+                            &conn_id,
+                            tuple,
+                            socks,
+                            fallback_payload,
+                            &mut outbound_rx,
+                            &udp_reply_tx,
+                            &telemetry,
+                            epoch,
+                            &last_active_ms,
+                            &mut cancel_rx,
+                            &mut shutdown_rx,
+                        )
+                        .await;
                     }
+                } else if let Some(socks) = socks_fallback {
+                    run_socks5_dns_udp_loop(
+                        &conn_id,
+                        tuple,
+                        socks,
+                        None,
+                        &mut outbound_rx,
+                        &udp_reply_tx,
+                        &telemetry,
+                        epoch,
+                        &last_active_ms,
+                        &mut cancel_rx,
+                        &mut shutdown_rx,
+                    )
+                    .await;
                 }
-                _ = cancel_rx.changed() => break,
-                _ = shutdown_rx.changed() => break,
-                _ = tokio::time::sleep(DNS_UDP_IDLE_TTL) => break,
             }
         }
         telemetry.remove_connection(&conn_id);
@@ -1619,6 +2073,9 @@ fn spawn_full_cone_udp_relay(
                     tokio::select! {
                         maybe_dgram = outbound_rx.recv() => {
                             let Some((dst, payload)) = maybe_dgram else { break; };
+                            if is_tun_or_fake_ip_addr(dst.ip()) {
+                                continue;
+                            }
                             if sock.send_to(&payload, dst).await.is_err() {
                                 break;
                             }

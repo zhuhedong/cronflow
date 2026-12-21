@@ -22,6 +22,31 @@ use crate::{DivertError, Result};
 const BURST_REFRESH_WINDOW: Duration = Duration::from_millis(50);
 const MAX_BURST_REFRESHES_PER_WINDOW: u32 = 32;
 
+/// Returns `true` when `ip` belongs to CoreFlow's virtual TUN or Fake-IP address ranges
+/// (`198.18.0.0/15` RFC 2544 benchmark subnet, `fc00::/18` Fake-IPv6, `fdfe:dcba:9876::/126` TUN IPv6,
+/// or an IPv4-mapped IPv6 wrapper around `198.18.0.0/15`).
+///
+/// Packets destined to these synthetic addresses must NEVER be transmitted directly onto a physical NIC.
+pub fn is_tun_or_fake_ip_addr(ip: IpAddr) -> bool {
+    match ip {
+        IpAddr::V4(v4) => {
+            let octets = v4.octets();
+            octets[0] == 198 && (octets[1] & 0xfe) == 18
+        }
+        IpAddr::V6(v6) => {
+            if let Some(mapped_v4) = v6.to_ipv4_mapped() {
+                return is_tun_or_fake_ip_addr(IpAddr::V4(mapped_v4));
+            }
+            let segs = v6.segments();
+            // `fc00::/18` (top 18 bits == 1111_1100_0000_0000_00)
+            let in_fc00_18 = segs[0] == 0xfc00 && (segs[1] & 0xc000) == 0;
+            // `fdfe:dcba:9876::/48` virtual TUN range
+            let in_fdfe_tun = segs[0] == 0xfdfe && segs[1] == 0xdcba && segs[2] == 0x9876;
+            in_fc00_18 || in_fdfe_tun
+        }
+    }
+}
+
 /// Validates that `ip` is a routable public unicast VPS endpoint suitable for kernel `/32` or `/128`
 /// physical-gateway bypass routes.
 ///
@@ -633,6 +658,12 @@ pub async fn dial_direct_bound_tcp(
     dst: SocketAddr,
     outbound_interface: Option<&str>,
 ) -> Result<TcpStream> {
+    if is_tun_or_fake_ip_addr(dst.ip()) {
+        return Err(DivertError::NetworkConfig(coreflow_ir::trf!(
+            "拒绝将虚拟 TUN/Fake-IP 地址直连发送至物理网卡: {dst}",
+            "Refusing to dial virtual TUN/Fake-IP address directly over the physical interface: {dst}"
+        )));
+    }
     let domain = if dst.is_ipv4() {
         Domain::IPV4
     } else {

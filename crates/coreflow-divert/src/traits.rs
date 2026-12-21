@@ -32,6 +32,67 @@ pub struct TargetPortEntry {
     pub outbound_label: String,
 }
 
+impl TargetPortEntry {
+    /// Creates a sentinel `DefaultOutbound` entry indicating that unmatched traffic (or rules
+    /// targeting `DefaultOutbound`) must fail closed with `FlowAction::Block`.
+    pub fn block_default() -> Self {
+        Self {
+            target: OutboundTarget::DefaultOutbound,
+            listen_addr: String::new(),
+            listen_port: 0,
+            socks_user: String::new(),
+            socks_pass: String::new(),
+            outbound_label: "REJECT".to_string(),
+        }
+    }
+
+    /// Creates a sentinel `DefaultOutbound` entry indicating that unmatched traffic (or rules
+    /// targeting `DefaultOutbound`) should route directly (`FlowAction::Direct`).
+    pub fn direct_default() -> Self {
+        Self {
+            target: OutboundTarget::DefaultOutbound,
+            listen_addr: String::new(),
+            listen_port: 0,
+            socks_user: String::new(),
+            socks_pass: String::new(),
+            outbound_label: "DIRECT".to_string(),
+        }
+    }
+
+    /// Returns `true` when this entry represents a drop/reject outbound rather than a SOCKS5 listener.
+    pub fn is_block_entry(&self) -> bool {
+        if self.target == OutboundTarget::Block {
+            return true;
+        }
+        let label = self.outbound_label.trim();
+        if label.eq_ignore_ascii_case("reject")
+            || label.eq_ignore_ascii_case("reject-drop")
+            || label.eq_ignore_ascii_case("block")
+            || label.eq_ignore_ascii_case("blackhole")
+        {
+            return true;
+        }
+        self.listen_port == 0 && !label.is_empty() && !label.eq_ignore_ascii_case("direct")
+    }
+
+    /// Returns `true` when this entry represents a direct bypass rather than a SOCKS5 listener.
+    pub fn is_direct_entry(&self) -> bool {
+        if self.target == OutboundTarget::Direct {
+            return true;
+        }
+        let label = self.outbound_label.trim();
+        self.listen_port == 0 && (label.is_empty() || label.eq_ignore_ascii_case("direct"))
+    }
+
+    /// Returns `true` when this entry carries a valid local SOCKS5 listener address and port.
+    pub fn has_socks5_endpoint(&self) -> bool {
+        !self.is_block_entry()
+            && !self.is_direct_entry()
+            && self.listen_port > 0
+            && !self.listen_addr.trim().is_empty()
+    }
+}
+
 #[derive(Debug, Clone, Default, Serialize, Deserialize)]
 pub struct InterceptionPlan {
     pub mode: EngineMode,
@@ -57,6 +118,37 @@ pub struct InterceptionPlan {
     /// Process IDs (e.g. `coreflow-service`, active sidecar core) unconditionally bypassed as Direct.
     #[serde(default)]
     pub bypass_pids: Vec<u32>,
+}
+
+impl InterceptionPlan {
+    /// Annotates `target_ports` with an explicit `Block` or `Direct` `DefaultOutbound` sentinel
+    /// when `default_outbound` is `OutboundTarget::Block` or `OutboundTarget::Direct`.
+    pub fn set_default_outbound(&mut self, default_outbound: OutboundTarget) {
+        if matches!(
+            default_outbound,
+            OutboundTarget::Block | OutboundTarget::Direct
+        ) {
+            self.target_ports
+                .retain(|e| e.target != OutboundTarget::DefaultOutbound || e.listen_port > 0);
+        }
+        let has_default = self
+            .target_ports
+            .iter()
+            .any(|e| e.target == OutboundTarget::DefaultOutbound);
+        if !has_default {
+            match default_outbound {
+                OutboundTarget::Block => self.target_ports.push(TargetPortEntry::block_default()),
+                OutboundTarget::Direct => self.target_ports.push(TargetPortEntry::direct_default()),
+                _ => {}
+            }
+        }
+    }
+
+    /// Builder-style helper for [`InterceptionPlan::set_default_outbound`].
+    pub fn with_default_outbound(mut self, default_outbound: OutboundTarget) -> Self {
+        self.set_default_outbound(default_outbound);
+        self
+    }
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -98,6 +190,9 @@ pub trait TrafficInterceptor: Send + Sync {
     fn installed_routes_snapshot(&self) -> Vec<InstalledRoute> {
         Vec::new()
     }
+
+    /// Updates the set of bypassed process IDs in-place without tearing down the TUN adapter.
+    fn update_bypass_pids(&self, _bypass_pids: &[u32]) {}
 
     /// Drains any newly attached network service names encountered during `on_network_change`.
     fn take_newly_attached_services(&self) -> Vec<String> {

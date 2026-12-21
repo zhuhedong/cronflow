@@ -3,9 +3,7 @@
 //! - `LinuxSystemProxyBackend` (Lightweight GNOME `gsettings` + KDE Plasma `kwriteconfig5`/`kwriteconfig6` desktop proxy)
 use std::collections::{HashMap, HashSet};
 use std::fs;
-#[cfg(target_os = "linux")]
-use std::net::SocketAddr;
-use std::net::{IpAddr, Ipv4Addr, Ipv6Addr};
+use std::net::{IpAddr, Ipv4Addr, Ipv6Addr, SocketAddr};
 #[cfg(target_os = "linux")]
 use std::process::Command;
 use std::sync::Arc;
@@ -40,6 +38,7 @@ pub struct LinuxTunSplitBackend {
     telemetry: Arc<DivertTelemetry>,
     active_tun: Mutex<Option<String>>,
     shared_outbound_iface: Arc<RwLock<Option<String>>>,
+    shared_dns_hijack_addr: Arc<RwLock<Option<SocketAddr>>>,
     bypass_pids: Arc<RwLock<HashSet<u32>>>,
     primary_gateway: Mutex<Option<String>>,
     primary_gateway_v6: Mutex<Option<String>>,
@@ -66,6 +65,7 @@ impl LinuxTunSplitBackend {
             telemetry: DivertTelemetry::new(),
             active_tun: Mutex::new(None),
             shared_outbound_iface: Arc::new(RwLock::new(None)),
+            shared_dns_hijack_addr: Arc::new(RwLock::new(None)),
             bypass_pids: Arc::new(RwLock::new(initial_bypass)),
             primary_gateway: Mutex::new(None),
             primary_gateway_v6: Mutex::new(None),
@@ -85,7 +85,7 @@ impl LinuxTunSplitBackend {
         self.netstack_control.lock().clone()
     }
 
-    fn update_bypass_pids(&self, extra_pids: &[u32]) {
+    pub fn set_bypass_pids(&self, extra_pids: &[u32]) {
         let mut set = self.bypass_pids.write();
         set.clear();
         set.insert(std::process::id());
@@ -379,7 +379,7 @@ impl TrafficInterceptor for LinuxTunSplitBackend {
 
             self.stop_locked().await?;
             self.router.update_plan(&plan);
-            self.update_bypass_pids(&plan.bypass_pids);
+            self.set_bypass_pids(&plan.bypass_pids);
 
             let effective_gw6 = plan
                 .primary_gateway_v6
@@ -506,12 +506,14 @@ impl TrafficInterceptor for LinuxTunSplitBackend {
             *self.active_tun.lock() = Some(tun_name);
 
             let dns_hijack_addr: Option<SocketAddr> = plan.dns_hijack_addr.parse().ok();
+            *self.shared_dns_hijack_addr.write() = dns_hijack_addr;
             let netstack = SmoltcpNetstack::new(
                 NetstackConfig {
                     mtu: 1500,
                     outbound_interface: Some(primary_iface),
                     shared_outbound_interface: Some(Arc::clone(&self.shared_outbound_iface)),
                     dns_hijack_addr,
+                    shared_dns_hijack_addr: Some(Arc::clone(&self.shared_dns_hijack_addr)),
                     bypass_pids: Some(Arc::clone(&self.bypass_pids)),
                     parent_resolver: Some(Arc::new(lookup_linux_parent_process) as ParentResolverFn),
                 },
@@ -556,37 +558,58 @@ impl TrafficInterceptor for LinuxTunSplitBackend {
 
     async fn reload_rules(&self, plan: InterceptionPlan) -> Result<()> {
         let _lifecycle = self.lifecycle_lock.lock().await;
-        if let Some(ref iface) = plan.primary_interface
-            && !iface.trim().is_empty()
+        let mut routes_dirty = false;
+        if let Some(iface) = plan
+            .primary_interface
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
         {
-            *self.shared_outbound_iface.write() = Some(iface.clone());
+            let mut cur_if = self.shared_outbound_iface.write();
+            if cur_if.as_deref() != Some(iface) {
+                *cur_if = Some(iface.to_string());
+                routes_dirty = true;
+            }
         }
-        if plan.primary_gateway.is_some() {
-            *self.primary_gateway.lock() = plan.primary_gateway.clone();
+        if let Some(ref gw) = plan.primary_gateway {
+            let mut cur_gw = self.primary_gateway.lock();
+            if cur_gw.as_ref() != Some(gw) {
+                *cur_gw = Some(gw.clone());
+                routes_dirty = true;
+            }
         }
-        if plan.primary_gateway_v6.is_some() {
-            *self.primary_gateway_v6.lock() = plan.primary_gateway_v6.clone();
+        if let Some(ref gw6) = plan.primary_gateway_v6 {
+            let mut cur_gw6 = self.primary_gateway_v6.lock();
+            if cur_gw6.as_ref() != Some(gw6) {
+                *cur_gw6 = Some(gw6.clone());
+                routes_dirty = true;
+            }
         }
-        self.update_bypass_pids(&plan.bypass_pids);
+        *self.shared_dns_hijack_addr.write() = plan.dns_hijack_addr.parse().ok();
+        self.set_bypass_pids(&plan.bypass_pids);
+        {
+            let mut vps = self.vps_targets.lock();
+            if *vps != plan.vps_server_ips {
+                *vps = plan.vps_server_ips.clone();
+                routes_dirty = true;
+            }
+        }
         self.router.update_plan(&plan);
+        if let Some(ctrl) = self.netstack_control() {
+            ctrl.notify_reload().await;
+        }
 
         #[cfg(target_os = "linux")]
         {
             let active_tun = self.active_tun.lock().clone();
-            if let Some(tun_name) = active_tun {
-                let vps_changed = {
-                    let mut vps = self.vps_targets.lock();
-                    let changed = *vps != plan.vps_server_ips;
-                    if changed {
-                        *vps = plan.vps_server_ips.clone();
-                    }
-                    changed
-                };
-                if vps_changed {
-                    self.reapply_linux_routes_locked(&tun_name).await;
-                }
+            if let Some(tun_name) = active_tun
+                && routes_dirty
+            {
+                self.reapply_linux_routes_locked(&tun_name).await;
             }
         }
+        #[cfg(not(target_os = "linux"))]
+        let _ = routes_dirty;
 
         Ok(())
     }
@@ -650,6 +673,10 @@ impl TrafficInterceptor for LinuxTunSplitBackend {
 
     fn installed_routes_snapshot(&self) -> Vec<InstalledRoute> {
         self.installed_routes.lock().clone()
+    }
+
+    fn update_bypass_pids(&self, bypass_pids: &[u32]) {
+        self.set_bypass_pids(bypass_pids);
     }
 }
 

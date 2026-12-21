@@ -41,6 +41,7 @@ pub struct MacUtunSplitBackend {
     telemetry: Arc<DivertTelemetry>,
     active_utun: Arc<Mutex<Option<String>>>,
     shared_outbound_iface: Arc<RwLock<Option<String>>>,
+    shared_dns_hijack_addr: Arc<RwLock<Option<SocketAddr>>>,
     bypass_pids: Arc<RwLock<HashSet<u32>>>,
     primary_gateway: Mutex<Option<String>>,
     primary_gateway_v6: Mutex<Option<String>>,
@@ -71,6 +72,7 @@ impl MacUtunSplitBackend {
             telemetry: DivertTelemetry::new(),
             active_utun: Arc::new(Mutex::new(None)),
             shared_outbound_iface: Arc::new(RwLock::new(None)),
+            shared_dns_hijack_addr: Arc::new(RwLock::new(None)),
             bypass_pids: Arc::new(RwLock::new(initial_bypass)),
             primary_gateway: Mutex::new(None),
             primary_gateway_v6: Mutex::new(None),
@@ -109,7 +111,7 @@ impl MacUtunSplitBackend {
         Arc::clone(&self.telemetry)
     }
 
-    fn update_bypass_pids(&self, extra_pids: &[u32]) {
+    pub fn set_bypass_pids(&self, extra_pids: &[u32]) {
         let mut set = self.bypass_pids.write();
         set.clear();
         set.insert(std::process::id());
@@ -479,7 +481,7 @@ impl TrafficInterceptor for MacUtunSplitBackend {
         }
 
         self.router.update_plan(&plan);
-        self.update_bypass_pids(&plan.bypass_pids);
+        self.set_bypass_pids(&plan.bypass_pids);
         *self.vps_targets.lock() = plan.vps_server_ips.clone();
         *self.primary_gateway.lock() = plan.primary_gateway.clone();
         *self.primary_gateway_v6.lock() = plan.primary_gateway_v6.clone();
@@ -510,6 +512,7 @@ impl TrafficInterceptor for MacUtunSplitBackend {
         *self.shared_outbound_iface.write() = plan.primary_interface.clone();
 
         let dns_hijack_addr: Option<SocketAddr> = plan.dns_hijack_addr.parse().ok();
+        *self.shared_dns_hijack_addr.write() = dns_hijack_addr;
         let should_apply_host_dns =
             dns_hijack_addr.is_some() && self.router.has_active_proxy_targets();
 
@@ -560,6 +563,7 @@ impl TrafficInterceptor for MacUtunSplitBackend {
             outbound_interface: plan.primary_interface.clone(),
             shared_outbound_interface: Some(Arc::clone(&self.shared_outbound_iface)),
             dns_hijack_addr,
+            shared_dns_hijack_addr: Some(Arc::clone(&self.shared_dns_hijack_addr)),
             bypass_pids: Some(Arc::clone(&self.bypass_pids)),
             parent_resolver: None,
         };
@@ -647,11 +651,16 @@ impl TrafficInterceptor for MacUtunSplitBackend {
         if plan.primary_gateway_v6.is_some() {
             *self.primary_gateway_v6.lock() = plan.primary_gateway_v6.clone();
         }
-        self.update_bypass_pids(&plan.bypass_pids);
+        *self.shared_dns_hijack_addr.write() = plan.dns_hijack_addr.parse().ok();
+        self.set_bypass_pids(&plan.bypass_pids);
         *self.vps_targets.lock() = plan.vps_server_ips.clone();
         self.router.update_plan(&plan);
+        if let Some(ctrl) = self.netstack_control() {
+            ctrl.notify_reload().await;
+        }
 
-        // Reconcile any newly added VPS bypass routes if utun is currently active.
+        // Diff existing VPS `/32` and `/128` host bypass routes against `plan.vps_server_ips`,
+        // installing newly required host routes first and deleting stale VPS host routes cleanly.
         #[cfg(target_os = "macos")]
         if self.active_utun.lock().is_some() {
             let gw4 = self.primary_gateway.lock().clone();
@@ -659,53 +668,29 @@ impl TrafficInterceptor for MacUtunSplitBackend {
             let (v4s, v6s) = resolve_host_ips_batch(&plan.vps_server_ips).await;
             let routes_arc = Arc::clone(&self.installed_routes);
             let _ = tokio::task::spawn_blocking(move || {
-                if let Some(gw) = gw4 {
-                    for v4 in v4s {
-                        if !is_routable_public_vps_ip(IpAddr::V4(v4)) {
-                            continue;
-                        }
-                        let cidr = format!("{v4}/32");
-                        let already_installed = routes_arc.lock().iter().any(|r| {
-                            !r.is_ipv6
-                                && r.dest_cidr == cidr
-                                && r.via_gateway.as_deref() == Some(gw.as_str())
-                        });
-                        if !already_installed && add_or_replace_gateway_route(&cidr, &gw, false) {
-                            record_installed_route(
-                                &routes_arc,
-                                InstalledRoute {
-                                    dest_cidr: cidr,
-                                    is_ipv6: false,
-                                    via_interface: None,
-                                    via_gateway: Some(gw.clone()),
-                                },
-                            );
-                        }
+                let existing_snapshot = routes_arc.lock().clone();
+                let (to_upsert, to_remove) = compute_macos_vps_route_diff(
+                    &existing_snapshot,
+                    &v4s,
+                    &v6s,
+                    gw4.as_deref(),
+                    gw6.as_deref(),
+                );
+                for route in to_upsert {
+                    if let Some(ref gw) = route.via_gateway
+                        && add_or_replace_gateway_route(&route.dest_cidr, gw, route.is_ipv6)
+                    {
+                        record_installed_route(&routes_arc, route);
                     }
                 }
-                if let Some(gw6) = gw6 {
-                    for v6 in v6s {
-                        if !is_routable_public_vps_ip(IpAddr::V6(v6)) {
-                            continue;
-                        }
-                        let cidr = format!("{v6}/128");
-                        let already_installed = routes_arc.lock().iter().any(|r| {
-                            r.is_ipv6
-                                && r.dest_cidr == cidr
-                                && r.via_gateway.as_deref() == Some(gw6.as_str())
-                        });
-                        if !already_installed && add_or_replace_gateway_route(&cidr, &gw6, true) {
-                            record_installed_route(
-                                &routes_arc,
-                                InstalledRoute {
-                                    dest_cidr: cidr,
-                                    is_ipv6: true,
-                                    via_interface: None,
-                                    via_gateway: Some(gw6.clone()),
-                                },
-                            );
-                        }
-                    }
+                if !to_remove.is_empty() {
+                    teardown_routes_list(to_remove.clone());
+                    let mut guard = routes_arc.lock();
+                    guard.retain(|r| {
+                        !to_remove
+                            .iter()
+                            .any(|rem| rem.dest_cidr == r.dest_cidr && rem.is_ipv6 == r.is_ipv6)
+                    });
                 }
             })
             .await;
@@ -920,9 +905,95 @@ impl TrafficInterceptor for MacUtunSplitBackend {
         MacUtunSplitBackend::installed_routes_snapshot(self)
     }
 
+    fn update_bypass_pids(&self, bypass_pids: &[u32]) {
+        self.set_bypass_pids(bypass_pids);
+    }
+
     fn take_newly_attached_services(&self) -> Vec<String> {
         std::mem::take(&mut *self.newly_attached.lock())
     }
+}
+
+/// Computes `(routes_to_upsert, stale_vps_routes_to_remove)` for `MacUtunSplitBackend::reload_rules`.
+///
+/// Only `/32` (IPv4) and `/128` (IPv6) gateway bypass routes are treated as per-VPS host routes;
+/// baseline split routes (`0.0.0.0/1`, `128.0.0.0/1`, `::/1`, `8000::/1`), RFC1918 LAN routes,
+/// and link-local interface routes (`169.254.0.0/16`, `fe80::/10`) are never removed here.
+pub fn compute_macos_vps_route_diff(
+    existing_routes: &[InstalledRoute],
+    desired_v4: &[Ipv4Addr],
+    desired_v6: &[Ipv6Addr],
+    gw4: Option<&str>,
+    gw6: Option<&str>,
+) -> (Vec<InstalledRoute>, Vec<InstalledRoute>) {
+    let mut desired_v4_cidrs = HashSet::new();
+    let mut desired_v6_cidrs = HashSet::new();
+    let mut to_upsert = Vec::new();
+
+    if let Some(gw) = gw4.map(str::trim).filter(|s| !s.is_empty()) {
+        for &v4 in desired_v4 {
+            if !is_routable_public_vps_ip(IpAddr::V4(v4)) {
+                continue;
+            }
+            let cidr = format!("{v4}/32");
+            if !desired_v4_cidrs.insert(cidr.clone()) {
+                continue;
+            }
+            let already_matches = existing_routes
+                .iter()
+                .any(|r| !r.is_ipv6 && r.dest_cidr == cidr && r.via_gateway.as_deref() == Some(gw));
+            if !already_matches {
+                to_upsert.push(InstalledRoute {
+                    dest_cidr: cidr,
+                    is_ipv6: false,
+                    via_interface: None,
+                    via_gateway: Some(gw.to_string()),
+                });
+            }
+        }
+    }
+
+    if let Some(gw6) = gw6.map(str::trim).filter(|s| !s.is_empty()) {
+        for &v6 in desired_v6 {
+            if !is_routable_public_vps_ip(IpAddr::V6(v6)) {
+                continue;
+            }
+            let cidr = format!("{v6}/128");
+            if !desired_v6_cidrs.insert(cidr.clone()) {
+                continue;
+            }
+            let already_matches = existing_routes
+                .iter()
+                .any(|r| r.is_ipv6 && r.dest_cidr == cidr && r.via_gateway.as_deref() == Some(gw6));
+            if !already_matches {
+                to_upsert.push(InstalledRoute {
+                    dest_cidr: cidr,
+                    is_ipv6: true,
+                    via_interface: None,
+                    via_gateway: Some(gw6.to_string()),
+                });
+            }
+        }
+    }
+
+    let mut to_remove = Vec::new();
+    for existing in existing_routes {
+        if existing.via_gateway.is_none() || existing.via_interface.is_some() {
+            continue;
+        }
+        if !existing.is_ipv6 && existing.dest_cidr.ends_with("/32") {
+            if !desired_v4_cidrs.contains(&existing.dest_cidr) {
+                to_remove.push(existing.clone());
+            }
+        } else if existing.is_ipv6
+            && existing.dest_cidr.ends_with("/128")
+            && !desired_v6_cidrs.contains(&existing.dest_cidr)
+        {
+            to_remove.push(existing.clone());
+        }
+    }
+
+    (to_upsert, to_remove)
 }
 
 /// Detects the current macOS default IPv6 gateway via `/sbin/route -n get -inet6 default`.

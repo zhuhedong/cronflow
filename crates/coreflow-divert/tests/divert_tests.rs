@@ -493,3 +493,245 @@ async fn test_extract_stream_hostname_and_ne_bridge_fails_closed() {
         "expected DivertError::Unsupported, got {err:?}"
     );
 }
+
+#[test]
+fn test_process_flow_router_block_default_outbound_never_leaks_direct() {
+    let mapped_node = Uuid::now_v7();
+    let missing_node = Uuid::now_v7();
+
+    let rule_default = AppRule::new(
+        "FollowDefaultApp",
+        AppMatcher::ProcessName("follow-default".to_string()),
+        OutboundTarget::DefaultOutbound,
+    );
+    let rule_missing = AppRule::new(
+        "MissingNodeApp",
+        AppMatcher::ProcessName("missing-node".to_string()),
+        OutboundTarget::Node(missing_node),
+    );
+    let rule_direct = AppRule::new(
+        "ExplicitDirectApp",
+        AppMatcher::ProcessName("explicit-direct".to_string()),
+        OutboundTarget::Direct,
+    );
+    let rule_mapped = AppRule::new(
+        "MappedApp",
+        AppMatcher::ProcessName("mapped-app".to_string()),
+        OutboundTarget::Node(mapped_node),
+    );
+
+    let base_plan = InterceptionPlan {
+        mode: EngineMode::UtunSplit,
+        app_rules: vec![rule_default, rule_missing, rule_direct, rule_mapped],
+        app_whitelist_only: false,
+        target_ports: vec![TargetPortEntry {
+            target: OutboundTarget::Node(mapped_node),
+            listen_addr: "127.0.0.1".to_string(),
+            listen_port: 24501,
+            socks_user: String::new(),
+            socks_pass: String::new(),
+            outbound_label: "MappedNode".to_string(),
+        }],
+        ..Default::default()
+    };
+
+    let router = ProcessFlowRouter::new();
+    let epoch0 = router.plan_epoch();
+
+    // 1. Explicit `update_plan_with_default(..., &OutboundTarget::Block)` without sentinel in `target_ports`
+    router.update_plan_with_default(&base_plan, &OutboundTarget::Block);
+    assert!(router.plan_epoch() > epoch0);
+    assert_eq!(
+        router.decide(None, "unmatched-app", "/usr/bin/unmatched"),
+        FlowAction::Block,
+        "unmatched app must Block when default_outbound == OutboundTarget::Block"
+    );
+    assert_eq!(
+        router.decide(None, "follow-default", "/usr/bin/follow-default"),
+        FlowAction::Block,
+        "DefaultOutbound rule must Block when default_outbound == OutboundTarget::Block"
+    );
+    assert_eq!(
+        router.decide(None, "missing-node", "/usr/bin/missing-node"),
+        FlowAction::Block,
+        "unmapped target must fail closed to Block when default_outbound == OutboundTarget::Block"
+    );
+    assert_eq!(
+        router.decide(None, "explicit-direct", "/usr/bin/explicit-direct"),
+        FlowAction::Direct
+    );
+    assert!(matches!(
+        router.decide(None, "mapped-app", "/usr/bin/mapped-app"),
+        FlowAction::ForwardSocks5 { port: 24501, .. }
+    ));
+
+    // 2. Sentinel `with_default_outbound(OutboundTarget::Block)` + `app_whitelist_only: true`:
+    //    unmatched apps bypass as Direct, while a rule explicitly targeting `DefaultOutbound` still Blocks!
+    let mut whitelist_plan = base_plan
+        .clone()
+        .with_default_outbound(OutboundTarget::Block);
+    whitelist_plan.app_whitelist_only = true;
+    let epoch1 = router.plan_epoch();
+    router.update_plan(&whitelist_plan);
+    assert!(router.plan_epoch() > epoch1);
+    assert_eq!(
+        router.decide(None, "unmatched-app", "/usr/bin/unmatched"),
+        FlowAction::Direct
+    );
+    assert_eq!(
+        router.decide(None, "follow-default", "/usr/bin/follow-default"),
+        FlowAction::Block
+    );
+}
+
+#[tokio::test]
+async fn test_is_tun_or_fake_ip_addr_and_direct_dial_guard() {
+    use std::net::{IpAddr, SocketAddr};
+
+    for synthetic in [
+        "198.18.0.1",
+        "198.18.0.2",
+        "198.19.255.254",
+        "::ffff:198.18.0.1",
+        "fc00::1",
+        "fc00:0:1234::1",
+        "fdfe:dcba:9876::1",
+    ] {
+        let ip: IpAddr = synthetic.parse().unwrap();
+        assert!(
+            is_tun_or_fake_ip_addr(ip),
+            "expected {synthetic} to be classified as virtual TUN/Fake-IP"
+        );
+    }
+
+    for normal in [
+        "127.0.0.1",
+        "1.1.1.1",
+        "8.8.8.8",
+        "198.17.255.254",
+        "198.20.0.1",
+        "::1",
+        "2606:4700:4700::1111",
+    ] {
+        let ip: IpAddr = normal.parse().unwrap();
+        assert!(
+            !is_tun_or_fake_ip_addr(ip),
+            "expected {normal} NOT to be classified as virtual TUN/Fake-IP"
+        );
+    }
+
+    let sentinel_dst: SocketAddr = "198.18.0.1:53".parse().unwrap();
+    let err = dial_direct_bound_tcp(sentinel_dst, None)
+        .await
+        .expect_err("direct TCP dial to 198.18.0.1:53 must fail closed immediately");
+    assert!(matches!(err, DivertError::NetworkConfig(_)));
+}
+
+#[test]
+fn test_compute_macos_vps_route_diff_prunes_stale_v4_and_v6_host_routes() {
+    use coreflow_divert::macos::{
+        InstalledRoute, MacUtunSplitBackend, compute_macos_vps_route_diff,
+    };
+    use std::net::{Ipv4Addr, Ipv6Addr};
+
+    let initial_plan = InterceptionPlan {
+        mode: EngineMode::UtunSplit,
+        primary_interface: Some("en0".to_string()),
+        primary_gateway: Some("192.168.1.1".to_string()),
+        primary_gateway_v6: Some("fe80::1%en0".to_string()),
+        ..Default::default()
+    };
+    let old_v4 = vec![
+        Ipv4Addr::new(198, 51, 100, 10),
+        Ipv4Addr::new(203, 0, 113, 1),
+    ];
+    let old_v6 = vec!["2001:db8::10".parse::<Ipv6Addr>().unwrap()];
+    let existing = MacUtunSplitBackend::compute_dual_stack_routes_with_resolved(
+        "utun77",
+        &initial_plan,
+        &old_v4,
+        &old_v6,
+    );
+
+    let desired_v4 = vec![
+        Ipv4Addr::new(203, 0, 113, 1),
+        Ipv4Addr::new(203, 0, 113, 77),
+    ];
+    let desired_v6 = vec!["2001:db8::77".parse::<Ipv6Addr>().unwrap()];
+    let (to_upsert, to_remove) = compute_macos_vps_route_diff(
+        &existing,
+        &desired_v4,
+        &desired_v6,
+        Some("192.168.1.1"),
+        Some("fe80::1%en0"),
+    );
+
+    // Newly added IPv4 /32 and IPv6 /128 are scheduled for installation; unchanged 203.0.113.1/32 is not duplicated
+    assert_eq!(
+        to_upsert,
+        vec![
+            InstalledRoute {
+                dest_cidr: "203.0.113.77/32".to_string(),
+                is_ipv6: false,
+                via_interface: None,
+                via_gateway: Some("192.168.1.1".to_string()),
+            },
+            InstalledRoute {
+                dest_cidr: "2001:db8::77/128".to_string(),
+                is_ipv6: true,
+                via_interface: None,
+                via_gateway: Some("fe80::1%en0".to_string()),
+            },
+        ]
+    );
+
+    // Stale VPS /32 and /128 routes are scheduled for deletion, while LAN/split/link-local routes are untouched
+    assert_eq!(
+        to_remove,
+        vec![
+            InstalledRoute {
+                dest_cidr: "198.51.100.10/32".to_string(),
+                is_ipv6: false,
+                via_interface: None,
+                via_gateway: Some("192.168.1.1".to_string()),
+            },
+            InstalledRoute {
+                dest_cidr: "2001:db8::10/128".to_string(),
+                is_ipv6: true,
+                via_interface: None,
+                via_gateway: Some("fe80::1%en0".to_string()),
+            },
+        ]
+    );
+}
+
+#[tokio::test]
+async fn test_split_backends_reload_rules_and_update_bypass_pids_in_place() {
+    let mac = coreflow_divert::macos::MacUtunSplitBackend::new();
+    let win = coreflow_divert::windows::WinTunSplitBackend::new();
+    let lin = coreflow_divert::linux::LinuxTunSplitBackend::new();
+
+    let mut plan = InterceptionPlan {
+        mode: EngineMode::UtunSplit,
+        dns_hijack_addr: "127.0.0.1:1053".to_string(),
+        bypass_pids: vec![1111, 2222],
+        ..Default::default()
+    };
+    plan.set_default_outbound(OutboundTarget::Block);
+
+    for backend in [
+        &mac as &dyn TrafficInterceptor,
+        &win as &dyn TrafficInterceptor,
+        &lin as &dyn TrafficInterceptor,
+    ] {
+        backend.update_bypass_pids(&[3333]);
+        backend
+            .reload_rules(plan.clone())
+            .await
+            .expect("in-place reload_rules should succeed without recreating TUN");
+    }
+    assert_eq!(
+        mac.router().decide(None, "any-app", "/usr/bin/any"),
+        FlowAction::Block
+    );
+}

@@ -1055,3 +1055,482 @@ async fn test_smoltcp_full_cone_udp_multiplexing_and_malformed_socks5_resilience
     task_a.abort();
     task_b.abort();
 }
+
+#[tokio::test]
+async fn test_smoltcp_udp_binding_invalidated_on_reload_and_close_all_connections() {
+    // Upstream UDP echo server that prefixes replies with the tag it received
+    let echo_sock = UdpSocket::bind("127.0.0.1:0").await.unwrap();
+    let echo_port = echo_sock.local_addr().unwrap().port();
+    let echo_task = tokio::spawn(async move {
+        let mut buf = [0u8; 2048];
+        while let Ok((n, peer)) = echo_sock.recv_from(&mut buf).await {
+            let _ = echo_sock.send_to(&buf[..n], peer).await;
+        }
+    });
+
+    // Two distinct SOCKS5 UDP relays that tag payloads with `SOCKS_A:` and `SOCKS_B:` so we can
+    // prove which outbound relayed each datagram from the exact same `(src_ip, src_port)`.
+    async fn spawn_tagged_socks5_udp(tag: &'static [u8]) -> (u16, tokio::task::JoinHandle<()>) {
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let port = listener.local_addr().unwrap().port();
+        let handle = tokio::spawn(async move {
+            while let Ok((mut stream, _)) = listener.accept().await {
+                tokio::spawn(async move {
+                    let mut head = [0u8; 2];
+                    if stream.read_exact(&mut head).await.is_err() {
+                        return;
+                    }
+                    let mut methods = vec![0u8; head[1] as usize];
+                    if stream.read_exact(&mut methods).await.is_err() {
+                        return;
+                    }
+                    let _ = stream.write_all(&[0x05, 0x00]).await;
+                    let mut req = [0u8; 10];
+                    if stream.read_exact(&mut req).await.is_err() || req[1] != 0x03 {
+                        return;
+                    }
+                    let relay_sock = UdpSocket::bind("127.0.0.1:0").await.unwrap();
+                    let relay_port = relay_sock.local_addr().unwrap().port();
+                    let mut reply = [0x05, 0x00, 0x00, 0x01, 127, 0, 0, 1, 0, 0];
+                    reply[8..10].copy_from_slice(&relay_port.to_be_bytes());
+                    if stream.write_all(&reply).await.is_err() {
+                        return;
+                    }
+                    let relay_task = tokio::spawn(async move {
+                        let upstream = UdpSocket::bind("127.0.0.1:0").await.unwrap();
+                        let mut cbuf = [0u8; 4096];
+                        let mut ubuf = [0u8; 4096];
+                        let mut cpeer: Option<SocketAddr> = None;
+                        loop {
+                            tokio::select! {
+                                Ok((n, peer)) = relay_sock.recv_from(&mut cbuf) => {
+                                    cpeer = Some(peer);
+                                    if let Ok((dst, payload)) = parse_socks5_udp_datagram(&cbuf[..n]) {
+                                        let mut tagged = tag.to_vec();
+                                        tagged.extend_from_slice(&payload);
+                                        let _ = upstream.send_to(&tagged, dst).await;
+                                    }
+                                }
+                                Ok((n, src)) = upstream.recv_from(&mut ubuf) => {
+                                    if let Some(peer) = cpeer {
+                                        let mut frame = vec![0, 0, 0, 0x01];
+                                        if let IpAddr::V4(v4) = src.ip() {
+                                            frame.extend_from_slice(&v4.octets());
+                                        }
+                                        frame.extend_from_slice(&src.port().to_be_bytes());
+                                        frame.extend_from_slice(&ubuf[..n]);
+                                        let _ = relay_sock.send_to(&frame, peer).await;
+                                    }
+                                }
+                            }
+                        }
+                    });
+                    let mut drain = [0u8; 8];
+                    let _ = stream.read(&mut drain).await;
+                    relay_task.abort();
+                });
+            }
+        });
+        (port, handle)
+    }
+
+    let (socks_a_port, socks_a_task) = spawn_tagged_socks5_udp(b"SOCKS_A:").await;
+    let (socks_b_port, socks_b_task) = spawn_tagged_socks5_udp(b"SOCKS_B:").await;
+
+    let node_a = Uuid::now_v7();
+    let node_b = Uuid::now_v7();
+    let router = Arc::new(ProcessFlowRouter::new());
+
+    // Start in Direct mode (`proxy_port = 0`)
+    router.update_plan(&InterceptionPlan {
+        mode: EngineMode::UtunSplit,
+        app_whitelist_only: true,
+        ..Default::default()
+    });
+
+    let resolver: ProcessResolverFn = Arc::new(|local_port, _is_tcp| {
+        (local_port == 46001 || local_port == 56099).then(|| RunningProcessInfo {
+            pid: 6100,
+            name: "quic-browser".to_string(),
+            executable_path: "/Applications/Browser.app/Contents/MacOS/Browser".to_string(),
+            bundle_id: Some("com.example.Browser".to_string()),
+        })
+    });
+
+    let telemetry = DivertTelemetry::new();
+    let netstack = SmoltcpNetstack::new(
+        NetstackConfig::default(),
+        Arc::clone(&router),
+        resolver,
+        Arc::clone(&telemetry),
+    );
+    let control = netstack.control();
+
+    let (to_stack_tx, to_stack_rx) = mpsc::channel::<Vec<u8>>(64);
+    let (from_stack_tx, mut from_stack_rx) = mpsc::channel::<Vec<u8>>(64);
+    let stack_task = tokio::spawn(netstack.run_loop(to_stack_rx, from_stack_tx));
+
+    let src_ip = IpAddr::V4(Ipv4Addr::new(198, 18, 0, 40));
+    let dst_ip = IpAddr::V4(Ipv4Addr::new(127, 0, 0, 1));
+
+    // 1. Initial datagram binds `(src_ip, 46001) -> proxy_port=0` (Direct)
+    to_stack_tx
+        .send(build_udp_ip_packet(src_ip, 46001, dst_ip, echo_port, b"step1").unwrap())
+        .await
+        .unwrap();
+    let rep1 = tokio::time::timeout(Duration::from_secs(2), from_stack_rx.recv())
+        .await
+        .expect("step1 direct timeout")
+        .unwrap();
+    assert_eq!(parse_udp_datagram(&rep1).unwrap().1, b"step1");
+
+    // 2. Reload rules to route Browser -> `socks_a_port` (without `close_all_connections`!)
+    //    `plan_epoch` auto-reconcile must immediately evict `proxy_port = 0` from `udp_port_binding`!
+    router.update_plan(&InterceptionPlan {
+        mode: EngineMode::UtunSplit,
+        app_rules: vec![AppRule::new(
+            "Browser",
+            AppMatcher::BundleId("com.example.Browser".to_string()),
+            OutboundTarget::Node(node_a),
+        )],
+        app_whitelist_only: true,
+        target_ports: vec![TargetPortEntry {
+            target: OutboundTarget::Node(node_a),
+            listen_addr: "127.0.0.1".to_string(),
+            listen_port: socks_a_port,
+            socks_user: String::new(),
+            socks_pass: String::new(),
+            outbound_label: "NodeA".to_string(),
+        }],
+        ..Default::default()
+    });
+
+    to_stack_tx
+        .send(build_udp_ip_packet(src_ip, 46001, dst_ip, echo_port, b"step2").unwrap())
+        .await
+        .unwrap();
+    let rep2 = tokio::time::timeout(Duration::from_secs(2), from_stack_rx.recv())
+        .await
+        .expect("step2 socks_a timeout")
+        .unwrap();
+    assert_eq!(parse_udp_datagram(&rep2).unwrap().1, b"SOCKS_A:step2");
+
+    // 3. Switch Browser from `socks_a_port` -> `socks_b_port` and notify reload
+    router.update_plan(&InterceptionPlan {
+        mode: EngineMode::UtunSplit,
+        app_rules: vec![AppRule::new(
+            "Browser",
+            AppMatcher::BundleId("com.example.Browser".to_string()),
+            OutboundTarget::Node(node_b),
+        )],
+        app_whitelist_only: true,
+        target_ports: vec![TargetPortEntry {
+            target: OutboundTarget::Node(node_b),
+            listen_addr: "127.0.0.1".to_string(),
+            listen_port: socks_b_port,
+            socks_user: String::new(),
+            socks_pass: String::new(),
+            outbound_label: "NodeB".to_string(),
+        }],
+        ..Default::default()
+    });
+    control.notify_reload().await;
+
+    to_stack_tx
+        .send(build_udp_ip_packet(src_ip, 46001, dst_ip, echo_port, b"step3").unwrap())
+        .await
+        .unwrap();
+    let rep3 = tokio::time::timeout(Duration::from_secs(2), from_stack_rx.recv())
+        .await
+        .expect("step3 socks_b timeout")
+        .unwrap();
+    assert_eq!(parse_udp_datagram(&rep3).unwrap().1, b"SOCKS_B:step3");
+
+    // 4. `close_all_connections` clears UDP NAT table cleanly and subsequent packets re-bind cleanly
+    assert!(control.close_all_connections().await >= 1);
+    to_stack_tx
+        .send(build_udp_ip_packet(src_ip, 46001, dst_ip, echo_port, b"step4").unwrap())
+        .await
+        .unwrap();
+    let rep4 = tokio::time::timeout(Duration::from_secs(2), from_stack_rx.recv())
+        .await
+        .expect("step4 post-close timeout")
+        .unwrap();
+    assert_eq!(parse_udp_datagram(&rep4).unwrap().1, b"SOCKS_B:step4");
+
+    // 5. Switch global `default_outbound` to `OutboundTarget::Block` -> existing UDP socket on 46001
+    //    must immediately drop packets instead of leaking through `socks_b` or `Direct`!
+    router.update_plan(
+        &InterceptionPlan {
+            mode: EngineMode::UtunSplit,
+            app_whitelist_only: false,
+            ..Default::default()
+        }
+        .with_default_outbound(OutboundTarget::Block),
+    );
+    to_stack_tx
+        .send(build_udp_ip_packet(src_ip, 46001, dst_ip, echo_port, b"step5-blocked").unwrap())
+        .await
+        .unwrap();
+    assert!(
+        tokio::time::timeout(Duration::from_millis(180), from_stack_rx.recv())
+            .await
+            .is_err(),
+        "default_outbound == Block must drop UDP datagrams after reload"
+    );
+
+    stack_task.abort();
+    socks_a_task.abort();
+    socks_b_task.abort();
+    echo_task.abort();
+}
+
+#[tokio::test]
+async fn test_smoltcp_dns_hijack_sentinel_tunnels_over_socks5_and_live_bypass_pids() {
+    use std::collections::HashSet;
+
+    // Mock upstream DNS server reachable ONLY via our mock SOCKS5 server on loopback
+    let upstream_dns_udp = UdpSocket::bind("127.0.0.1:0").await.unwrap();
+    let upstream_dns_port = upstream_dns_udp.local_addr().unwrap().port();
+    let dns_udp_task = tokio::spawn(async move {
+        let mut buf = [0u8; 2048];
+        while let Ok((n, peer)) = upstream_dns_udp.recv_from(&mut buf).await {
+            let mut resp = b"TUNNELED_DNS:".to_vec();
+            resp.extend_from_slice(&buf[..n]);
+            let _ = upstream_dns_udp.send_to(&resp, peer).await;
+        }
+    });
+
+    // Mock SOCKS5 server that redirects port-53 UDP/TCP targets to `127.0.0.1:upstream_dns_port`
+    let socks_listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let socks_port = socks_listener.local_addr().unwrap().port();
+    let socks_task = tokio::spawn(async move {
+        while let Ok((mut stream, _)) = socks_listener.accept().await {
+            tokio::spawn(async move {
+                let mut head = [0u8; 2];
+                if stream.read_exact(&mut head).await.is_err() {
+                    return;
+                }
+                let mut methods = vec![0u8; head[1] as usize];
+                if stream.read_exact(&mut methods).await.is_err() {
+                    return;
+                }
+                let _ = stream.write_all(&[0x05, 0x00]).await;
+                let mut req = [0u8; 10];
+                if stream.read_exact(&mut req).await.is_err() {
+                    return;
+                }
+                if req[1] == 0x03 {
+                    let relay_sock = UdpSocket::bind("127.0.0.1:0").await.unwrap();
+                    let relay_port = relay_sock.local_addr().unwrap().port();
+                    let mut reply = [0x05, 0x00, 0x00, 0x01, 127, 0, 0, 1, 0, 0];
+                    reply[8..10].copy_from_slice(&relay_port.to_be_bytes());
+                    if stream.write_all(&reply).await.is_err() {
+                        return;
+                    }
+                    let relay_task = tokio::spawn(async move {
+                        let upstream = UdpSocket::bind("127.0.0.1:0").await.unwrap();
+                        let mut cbuf = [0u8; 4096];
+                        let mut ubuf = [0u8; 4096];
+                        let mut cpeer: Option<SocketAddr> = None;
+                        let mut orig_dst: Option<SocketAddr> = None;
+                        loop {
+                            tokio::select! {
+                                Ok((n, peer)) = relay_sock.recv_from(&mut cbuf) => {
+                                    cpeer = Some(peer);
+                                    if let Ok((dst, payload)) = parse_socks5_udp_datagram(&cbuf[..n]) {
+                                        // Verify SmoltpcNetstack NEVER sent 198.18.0.0/15 as the remote DNS target!
+                                        assert!(
+                                            !is_tun_or_fake_ip_addr(dst.ip()),
+                                            "SOCKS5 DNS target must not be a synthetic 198.18.0.0/15 IP: {dst}"
+                                        );
+                                        assert_eq!(dst.port(), 53);
+                                        orig_dst = Some(dst);
+                                        let _ = upstream
+                                            .send_to(&payload, SocketAddr::from(([127, 0, 0, 1], upstream_dns_port)))
+                                            .await;
+                                    }
+                                }
+                                Ok((n, _)) = upstream.recv_from(&mut ubuf) => {
+                                    if let (Some(peer), Some(odst)) = (cpeer, orig_dst) {
+                                        let mut frame = vec![0, 0, 0, 0x01];
+                                        if let IpAddr::V4(v4) = odst.ip() {
+                                            frame.extend_from_slice(&v4.octets());
+                                        }
+                                        frame.extend_from_slice(&53u16.to_be_bytes());
+                                        frame.extend_from_slice(&ubuf[..n]);
+                                        let _ = relay_sock.send_to(&frame, peer).await;
+                                    }
+                                }
+                            }
+                        }
+                    });
+                    let mut drain = [0u8; 8];
+                    let _ = stream.read(&mut drain).await;
+                    relay_task.abort();
+                }
+            });
+        }
+    });
+
+    // Local UDP echo server for testing live `bypass_pids` add/remove in-place
+    let echo_sock = UdpSocket::bind("127.0.0.1:0").await.unwrap();
+    let echo_port = echo_sock.local_addr().unwrap().port();
+    let echo_task = tokio::spawn(async move {
+        let mut buf = [0u8; 1024];
+        while let Ok((n, peer)) = echo_sock.recv_from(&mut buf).await {
+            let _ = echo_sock.send_to(&buf[..n], peer).await;
+        }
+    });
+
+    let router = Arc::new(ProcessFlowRouter::new());
+    router.update_plan(&InterceptionPlan {
+        mode: EngineMode::UtunSplit,
+        app_rules: vec![AppRule::new(
+            "SidecarCandidate",
+            AppMatcher::ProcessName("xray".to_string()),
+            OutboundTarget::Block,
+        )],
+        app_whitelist_only: false,
+        target_ports: vec![TargetPortEntry {
+            target: OutboundTarget::DefaultOutbound,
+            listen_addr: "127.0.0.1".to_string(),
+            listen_port: socks_port,
+            socks_user: String::new(),
+            socks_pass: String::new(),
+            outbound_label: "DefaultSocks".to_string(),
+        }],
+        mixed_port: socks_port,
+        dns_hijack_addr: "198.18.0.1:53".to_string(),
+        ..Default::default()
+    });
+
+    let resolver: ProcessResolverFn = Arc::new(|local_port, _is_tcp| match local_port {
+        47001 | 47002 => Some(RunningProcessInfo {
+            pid: 5100,
+            name: "mDNSResponder".to_string(),
+            executable_path: "/usr/sbin/mDNSResponder".to_string(),
+            bundle_id: None,
+        }),
+        47777 => Some(RunningProcessInfo {
+            pid: 7777,
+            name: "xray".to_string(),
+            executable_path: "/usr/local/bin/xray".to_string(),
+            bundle_id: None,
+        }),
+        _ => None,
+    });
+
+    let shared_iface = Arc::new(parking_lot::RwLock::new(Some(
+        "nonexistent_phys_nic0".to_string(),
+    )));
+    let shared_dns = Arc::new(parking_lot::RwLock::new(Some(
+        "198.18.0.1:53".parse::<SocketAddr>().unwrap(),
+    )));
+    let shared_bypass = Arc::new(parking_lot::RwLock::new(HashSet::<u32>::new()));
+
+    let netstack = SmoltcpNetstack::new(
+        NetstackConfig {
+            shared_outbound_interface: Some(Arc::clone(&shared_iface)),
+            dns_hijack_addr: Some("198.18.0.1:53".parse().unwrap()),
+            shared_dns_hijack_addr: Some(Arc::clone(&shared_dns)),
+            bypass_pids: Some(Arc::clone(&shared_bypass)),
+            ..Default::default()
+        },
+        Arc::clone(&router),
+        resolver,
+        DivertTelemetry::new(),
+    );
+
+    let (to_stack_tx, to_stack_rx) = mpsc::channel::<Vec<u8>>(64);
+    let (from_stack_tx, mut from_stack_rx) = mpsc::channel::<Vec<u8>>(64);
+    let stack_task = tokio::spawn(netstack.run_loop(to_stack_rx, from_stack_tx));
+
+    let client_ip = IpAddr::V4(Ipv4Addr::new(198, 18, 0, 55));
+
+    // A) Querying macOS sentinel `198.18.0.2:53` when `dns_hijack_addr == 198.18.0.1:53` MUST NOT
+    //    touch `nonexistent_phys_nic0` (which would fail!), must tunnel via SOCKS5 to `1.1.1.1:53`,
+    //    and must spoof the reply source back to `198.18.0.2:53`!
+    let sentinel_dns = IpAddr::V4(Ipv4Addr::new(198, 18, 0, 2));
+    to_stack_tx
+        .send(build_udp_ip_packet(client_ip, 47001, sentinel_dns, 53, b"example.com").unwrap())
+        .await
+        .unwrap();
+    let dns_rep = tokio::time::timeout(Duration::from_secs(2), from_stack_rx.recv())
+        .await
+        .expect("tunneled sentinel DNS reply timeout")
+        .unwrap();
+    let (dtuple, dpayload) = parse_udp_datagram(&dns_rep).unwrap();
+    assert_eq!(dtuple.src_ip, sentinel_dns);
+    assert_eq!(dtuple.src_port, 53);
+    assert_eq!(dtuple.dst_port, 47001);
+    assert_eq!(dpayload, b"TUNNELED_DNS:example.com");
+
+    // B) Hot-switching `shared_dns_hijack_addr` to an unreachable loopback port (`127.0.0.1:<dead>`)
+    //    must seamlessly fall back to tunneling over SOCKS5 without dropping the first query!
+    let dead_udp = UdpSocket::bind("127.0.0.1:0").await.unwrap();
+    let dead_dns_addr = dead_udp.local_addr().unwrap();
+    drop(dead_udp);
+    *shared_dns.write() = Some(dead_dns_addr);
+
+    let public_dns = IpAddr::V4(Ipv4Addr::new(8, 8, 8, 8));
+    to_stack_tx
+        .send(build_udp_ip_packet(client_ip, 47002, public_dns, 53, b"fallback.org").unwrap())
+        .await
+        .unwrap();
+    let fb_rep = tokio::time::timeout(Duration::from_secs(2), from_stack_rx.recv())
+        .await
+        .expect("loopback-refused SOCKS5 DNS fallback timeout")
+        .unwrap();
+    let (ftuple, fpayload) = parse_udp_datagram(&fb_rep).unwrap();
+    assert_eq!(ftuple.src_ip, public_dns);
+    assert_eq!(ftuple.src_port, 53);
+    assert_eq!(fpayload, b"TUNNELED_DNS:fallback.org");
+
+    // C) Live `bypass_pids` update in-place:
+    //    Clear `shared_iface` to `None` so loopback Direct succeeds when bypassed.
+    *shared_iface.write() = None;
+    let loop_ip = IpAddr::V4(Ipv4Addr::new(127, 0, 0, 1));
+
+    // Initially PID 7777 is NOT in `bypass_pids` -> rule `Block` drops UDP
+    to_stack_tx
+        .send(build_udp_ip_packet(client_ip, 47777, loop_ip, echo_port, b"blocked-before").unwrap())
+        .await
+        .unwrap();
+    assert!(
+        tokio::time::timeout(Duration::from_millis(150), from_stack_rx.recv())
+            .await
+            .is_err()
+    );
+
+    // Add PID 7777 to `bypass_pids` in-place -> immediately bypasses as Direct!
+    shared_bypass.write().insert(7777);
+    to_stack_tx
+        .send(build_udp_ip_packet(client_ip, 47777, loop_ip, echo_port, b"live-bypass").unwrap())
+        .await
+        .unwrap();
+    let byp_rep = tokio::time::timeout(Duration::from_secs(2), from_stack_rx.recv())
+        .await
+        .expect("live bypass_pids reply timeout")
+        .unwrap();
+    assert_eq!(parse_udp_datagram(&byp_rep).unwrap().1, b"live-bypass");
+
+    // Remove PID 7777 from `bypass_pids` in-place -> cached `udp_port_binding` on `(client_ip, 47777)`
+    // immediately detects `was_bypassed != is_bypassed_pid(7777)`, evicts Direct relay, and drops!
+    shared_bypass.write().remove(&7777);
+    to_stack_tx
+        .send(build_udp_ip_packet(client_ip, 47777, loop_ip, echo_port, b"blocked-after").unwrap())
+        .await
+        .unwrap();
+    assert!(
+        tokio::time::timeout(Duration::from_millis(150), from_stack_rx.recv())
+            .await
+            .is_err(),
+        "removing PID from bypass_pids must immediately invalidate its cached Direct UDP binding"
+    );
+
+    stack_task.abort();
+    socks_task.abort();
+    dns_udp_task.abort();
+    echo_task.abort();
+}
