@@ -19,8 +19,8 @@ pub const LINUX_INSTALLED_SERVICE_BIN: &str = "/opt/coreflow/coreflow-service";
 pub const LINUX_PRIVILEGED_BASE_DIR: &str = "/var/lib/coreflow";
 #[cfg_attr(not(any(target_os = "linux", test)), allow(dead_code))]
 pub const LINUX_AUTHORIZED_CLIENTS_PATH: &str = "/etc/coreflow/authorized_clients.json";
-#[cfg_attr(not(any(windows, test)), allow(dead_code))]
-pub const WINDOWS_SCM_SERVICE_NAME: &str = "CoreFlowService";
+#[cfg_attr(not(any(windows, test)), allow(unused_imports))]
+pub use coreflow_ir::WINDOWS_SCM_SERVICE_NAME;
 
 /// Returns `true` when the current `coreflow-service` process runs with OS-level administrative
 /// privileges:
@@ -722,13 +722,128 @@ fn write_windows_authorized_manifest(base_dir: &Path, sids: &[String]) -> anyhow
         allowed_user_sids: sids.to_vec(),
         ..Default::default()
     };
+    let dest = windows_authorized_clients_path(base_dir);
     let tmp = base_dir.join(format!(
         ".authorized_clients.{}.tmp",
         uuid::Uuid::new_v4().simple()
     ));
     fs::write(&tmp, serde_json::to_vec_pretty(&manifest)?)?;
-    fs::rename(&tmp, windows_authorized_clients_path(base_dir))?;
+    // Ensure owner is `BUILTIN\Administrators` (`O:BA`) even when GPO sets `TokenOwner` to the
+    // elevated user's own SID, so `windows_path_owner_is_trusted` always trusts the manifest.
+    let _ = apply_windows_path_sddl(&tmp, windows_cores_dir_sddl());
+    fs::rename(&tmp, &dest)?;
+    let _ = apply_windows_path_sddl(&dest, windows_cores_dir_sddl());
     Ok(())
+}
+
+/// Deterministic Windows Firewall rule name for a CoreFlow daemon or proxy core executable.
+#[cfg_attr(not(any(windows, test)), allow(dead_code))]
+pub fn windows_firewall_rule_name(exe_path: &Path) -> Option<String> {
+    let raw = exe_path.to_string_lossy();
+    let fname = raw.rsplit(['/', '\\']).next()?.trim();
+    let stem = fname
+        .rsplit_once('.')
+        .map(|(s, _)| s)
+        .unwrap_or(fname)
+        .trim()
+        .to_ascii_lowercase();
+    if stem.is_empty()
+        || !stem
+            .bytes()
+            .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'-' | b'_'))
+    {
+        return None;
+    }
+    Some(format!("CoreFlow TUN - {stem}"))
+}
+
+/// Registers program-scoped inbound/outbound Windows Defender Firewall rules so Wintun adapters
+/// (classified as `Public` / `Unidentified network` by NLA) do not silently drop `TunStack::System`
+/// or `TunStack::Mixed` redirected TCP packets when cores run non-interactively in Session 0.
+#[cfg(windows)]
+pub fn ensure_windows_firewall_allow_rule(exe_path: &Path) {
+    use std::os::windows::process::CommandExt;
+    const CREATE_NO_WINDOW: u32 = 0x0800_0000;
+
+    let Some(rule_name) = windows_firewall_rule_name(exe_path) else {
+        return;
+    };
+    let clean_prog = coreflow_ir::strip_windows_verbatim_prefix_str(&exe_path.to_string_lossy());
+    if clean_prog.is_empty() || clean_prog.chars().any(|c| c.is_control() || c == '"') {
+        return;
+    }
+    let _ = std::process::Command::new("netsh")
+        .args([
+            "advfirewall",
+            "firewall",
+            "delete",
+            "rule",
+            &format!("name={rule_name}"),
+        ])
+        .creation_flags(CREATE_NO_WINDOW)
+        .status();
+    for dir in ["in", "out"] {
+        let _ = std::process::Command::new("netsh")
+            .args([
+                "advfirewall",
+                "firewall",
+                "add",
+                "rule",
+                &format!("name={rule_name}"),
+                &format!("dir={dir}"),
+                "action=allow",
+                &format!("program={clean_prog}"),
+                "enable=yes",
+                "profile=any",
+            ])
+            .creation_flags(CREATE_NO_WINDOW)
+            .status();
+    }
+}
+
+#[cfg(windows)]
+fn remove_windows_firewall_rules() {
+    use std::os::windows::process::CommandExt;
+    const CREATE_NO_WINDOW: u32 = 0x0800_0000;
+
+    for stem in ["coreflow-service", "sing-box", "mihomo", "xray"] {
+        let _ = std::process::Command::new("netsh")
+            .args([
+                "advfirewall",
+                "firewall",
+                "delete",
+                "rule",
+                &format!("name=CoreFlow TUN - {stem}"),
+            ])
+            .creation_flags(CREATE_NO_WINDOW)
+            .status();
+    }
+}
+
+/// Ensures `wintun.dll` exists inside `cores_dir` (next to `sing-box.exe` and `mihomo.exe`, which
+/// load `wintun.dll` with `LOAD_LIBRARY_SEARCH_APPLICATION_DIR`).
+#[cfg(windows)]
+pub fn ensure_windows_wintun_in_cores_dir(cores_dir: &Path) {
+    let target = cores_dir.join("wintun.dll");
+    if target.is_file() && windows_path_owner_is_trusted(&target) {
+        return;
+    }
+    let mut sources = Vec::new();
+    if let Ok(exe) = std::env::current_exe()
+        && let Some(dir) = exe.parent()
+    {
+        sources.push(dir.join("wintun.dll"));
+        sources.push(dir.join("cores").join("wintun.dll"));
+    }
+    if let Ok(pf) = std::env::var("ProgramFiles") {
+        sources.push(PathBuf::from(pf).join("CoreFlow").join("wintun.dll"));
+    }
+    for src in sources {
+        if src.is_file() && fs::copy(&src, &target).is_ok() {
+            let _ = apply_windows_path_sddl(&target, windows_cores_dir_sddl());
+            break;
+        }
+    }
 }
 
 /// Renders a hardened `systemd` unit file for Linux privileged `coreflow-service`.
@@ -925,14 +1040,7 @@ pub fn install_windows_service(
         let prog_files =
             std::env::var("ProgramFiles").unwrap_or_else(|_| r"C:\Program Files".to_string());
         let install_dir = PathBuf::from(prog_files).join("CoreFlow");
-        fs::create_dir_all(&install_dir)?;
-        apply_windows_path_sddl(&install_dir, windows_cores_dir_sddl())?;
-
         let base_dir = default_privileged_base_dir();
-        fs::create_dir_all(&base_dir)?;
-        apply_windows_path_sddl(&base_dir, windows_cores_dir_sddl())?;
-        write_windows_authorized_manifest(&base_dir, &sids)?;
-        harden_windows_service_dirs(&base_dir)?;
 
         let manager = ServiceManager::local_computer(
             None::<&str>,
@@ -944,25 +1052,53 @@ pub fn install_windows_service(
             | ServiceAccess::CHANGE_CONFIG
             | ServiceAccess::DELETE;
         let existing = manager.open_service(WINDOWS_SCM_SERVICE_NAME, access).ok();
+        // Stop any running service and stale core child BEFORE overwriting `.exe` / `wintun.dll`.
         if let Some(service) = existing.as_ref() {
             stop_windows_service_and_wait(service);
         }
+        coreflow_adapter::SidecarManager::sweep_stale_orphan(
+            &base_dir.join("state").join("core.pid"),
+        );
+
+        fs::create_dir_all(&install_dir)?;
+        apply_windows_path_sddl(&install_dir, windows_cores_dir_sddl())?;
+
+        fs::create_dir_all(&base_dir)?;
+        apply_windows_path_sddl(&base_dir, windows_cores_dir_sddl())?;
+        write_windows_authorized_manifest(&base_dir, &sids)?;
+        harden_windows_service_dirs(&base_dir)?;
 
         let dest_exe = install_dir.join("coreflow-service.exe");
         if fs::canonicalize(&dest_exe).ok().as_deref() != Some(canon_exe.as_path()) {
             fs::copy(&canon_exe, &dest_exe)?;
         }
+        apply_windows_path_sddl(&dest_exe, windows_cores_dir_sddl())?;
+        ensure_windows_firewall_allow_rule(&dest_exe);
+
+        // Stage `wintun.dll` into BOTH `%ProgramFiles%\CoreFlow\wintun.dll` (for `WinTunSplitBackend`)
+        // AND `%ProgramData%\CoreFlow\cores\wintun.dll` (next to `sing-box.exe` and `mihomo.exe`,
+        // which load `wintun.dll` via `LOAD_LIBRARY_SEARCH_APPLICATION_DIR`).
+        let dest_cores = base_dir.join("cores");
+        let mut dll_sources = Vec::new();
         if let Some(src_dir) = canon_exe.parent() {
-            let dll = src_dir.join("wintun.dll");
-            if dll.is_file()
-                && fs::canonicalize(src_dir).ok() != fs::canonicalize(&install_dir).ok()
-            {
-                fs::copy(&dll, install_dir.join("wintun.dll"))?;
+            dll_sources.push(src_dir.join("wintun.dll"));
+            dll_sources.push(src_dir.join("cores").join("wintun.dll"));
+        }
+        dll_sources.push(install_dir.join("wintun.dll"));
+        if let Some(src_dll) = dll_sources.into_iter().find(|p| p.is_file()) {
+            let src_canon = fs::canonicalize(&src_dll).ok();
+            for dst_dll in [
+                install_dir.join("wintun.dll"),
+                dest_cores.join("wintun.dll"),
+            ] {
+                if fs::canonicalize(&dst_dll).ok() != src_canon {
+                    fs::copy(&src_dll, &dst_dll)?;
+                }
+                apply_windows_path_sddl(&dst_dll, windows_cores_dir_sddl())?;
             }
         }
 
         // Copy bundled cores into `%ProgramData%\CoreFlow\cores` and pin their digests.
-        let dest_cores = base_dir.join("cores");
         if let Some(exe_dir) = canon_exe.parent() {
             for src_dir in [exe_dir.join("cores"), exe_dir.to_path_buf()] {
                 for kind in coreflow_ir::CoreKind::all() {
@@ -970,18 +1106,33 @@ pub fn install_windows_service(
                     let src_bin = src_dir.join(&bin_name);
                     if src_bin.is_file() {
                         let dest_bin = dest_cores.join(&bin_name);
-                        fs::copy(&src_bin, &dest_bin)?;
+                        if fs::canonicalize(&dest_bin).ok() != fs::canonicalize(&src_bin).ok() {
+                            fs::copy(&src_bin, &dest_bin)?;
+                        }
+                        apply_windows_path_sddl(&dest_bin, windows_cores_dir_sddl())?;
                         crate::core_manager::record_trusted_core_digest(&base_dir, &dest_bin)?;
                         if kind == coreflow_ir::CoreKind::Xray {
                             for data in ["geoip.dat", "geosite.dat"] {
                                 let data_src = src_dir.join(data);
                                 if data_src.is_file() {
-                                    fs::copy(&data_src, dest_cores.join(data))?;
+                                    let data_dst = dest_cores.join(data);
+                                    if fs::canonicalize(&data_dst).ok()
+                                        != fs::canonicalize(&data_src).ok()
+                                    {
+                                        fs::copy(&data_src, &data_dst)?;
+                                    }
+                                    apply_windows_path_sddl(&data_dst, windows_cores_dir_sddl())?;
                                 }
                             }
                         }
                     }
                 }
+            }
+        }
+        for kind in coreflow_ir::CoreKind::all() {
+            let dest_bin = dest_cores.join(format!("{}.exe", kind.binary_name()));
+            if dest_bin.is_file() {
+                ensure_windows_firewall_allow_rule(&dest_bin);
             }
         }
 
@@ -1072,6 +1223,7 @@ pub fn uninstall_windows_service() -> anyhow::Result<()> {
         )?;
         stop_windows_service_and_wait(&service);
         service.delete()?;
+        remove_windows_firewall_rules();
         let _ = fs::remove_file(windows_authorized_clients_path(
             &default_privileged_base_dir(),
         ));
@@ -1131,6 +1283,21 @@ mod tests {
             "O:BAD:PAI(A;OICI;GA;;;SY)(A;OICI;GA;;;BA)(A;OICI;GRGX;;;S-1-5-21-100-200-300-1001)"
         );
         assert_eq!(WINDOWS_SCM_SERVICE_NAME, "CoreFlowService");
+        assert_eq!(
+            windows_firewall_rule_name(Path::new(r"C:\ProgramData\CoreFlow\cores\sing-box.exe")),
+            Some("CoreFlow TUN - sing-box".to_string())
+        );
+        assert_eq!(windows_firewall_rule_name(Path::new("bad;name.exe")), None);
+        assert_eq!(
+            coreflow_ir::strip_windows_verbatim_prefix_str(
+                r"\\?\C:\Program Files\CoreFlow\coreflow-service.exe"
+            ),
+            r"C:\Program Files\CoreFlow\coreflow-service.exe"
+        );
+        assert_eq!(
+            coreflow_ir::strip_windows_verbatim_prefix_str(r"\\?\UNC\srv\share\coreflow.exe"),
+            r"\\srv\share\coreflow.exe"
+        );
         assert_eq!(
             LINUX_SYSTEMD_UNIT_PATH,
             "/etc/systemd/system/coreflow-service.service"

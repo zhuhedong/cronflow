@@ -120,7 +120,11 @@ fn default_socket_path(base_dir: &Path) -> PathBuf {
     #[cfg(windows)]
     {
         let _ = base_dir;
-        PathBuf::from(DEFAULT_WINDOWS_PIPE_NAME)
+        if is_privileged_process() {
+            PathBuf::from(DEFAULT_WINDOWS_PIPE_NAME)
+        } else {
+            PathBuf::from(coreflow_ir::winsec::windows_user_pipe_name())
+        }
     }
 }
 

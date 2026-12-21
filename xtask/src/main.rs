@@ -846,7 +846,8 @@ fn bundle_windows(
     )?;
     copy_license_files(&root, &out_dir.join("licenses"))?;
 
-    // Copy optional wintun.dll next to coreflow-service.exe when pre-staged in cores_dir (must match target arch)
+    // Copy optional wintun.dll both next to coreflow-service.exe (for WinTunSplitBackend) and into
+    // cores/wintun.dll (next to sing-box.exe & mihomo.exe, which use LOAD_LIBRARY_SEARCH_APPLICATION_DIR).
     for dir in custom_cores_dir
         .iter()
         .cloned()
@@ -855,6 +856,7 @@ fn bundle_windows(
         let dll = dir.join("wintun.dll");
         if dll.is_file() && file_matches_os_binary(&dll, BundleOs::Windows, expected_arch) {
             fs::copy(&dll, out_dir.join("wintun.dll"))?;
+            fs::copy(&dll, cores_dir.join("wintun.dll"))?;
             break;
         }
     }

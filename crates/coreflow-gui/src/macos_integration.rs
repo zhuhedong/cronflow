@@ -162,8 +162,6 @@ impl PrivilegedSetupAction {
 pub fn resolve_service_executable_for_action(
     action: PrivilegedSetupAction,
 ) -> Result<PathBuf, String> {
-    #[cfg(windows)]
-    let _ = action;
     let mut candidates = Vec::new();
 
     #[cfg(target_os = "macos")]
@@ -176,6 +174,17 @@ pub fn resolve_service_executable_for_action(
         candidates.push(PathBuf::from(LINUX_OPT_SERVICE_EXECUTABLE));
         candidates.push(PathBuf::from("/usr/lib/coreflow/coreflow-service"));
         candidates.push(PathBuf::from("/usr/local/bin/coreflow-service"));
+    }
+
+    #[cfg(target_os = "windows")]
+    if action == PrivilegedSetupAction::Uninstall
+        && let Some(pf) = std::env::var_os("ProgramFiles")
+    {
+        candidates.push(
+            PathBuf::from(pf)
+                .join("CoreFlow")
+                .join("coreflow-service.exe"),
+        );
     }
 
     if let Ok(cur) = std::env::current_exe()
@@ -232,6 +241,8 @@ pub fn resolve_service_executable_for_action(
             && canon.is_file()
             && !canon.to_string_lossy().chars().any(|c| c.is_control())
         {
+            #[cfg(windows)]
+            let canon = coreflow_ir::winsec::strip_windows_verbatim_prefix(&canon);
             return Ok(canon);
         }
     }
@@ -343,45 +354,30 @@ pub fn run_privileged_daemon_setup(install: bool) -> Result<String, String> {
 
     #[cfg(target_os = "windows")]
     {
-        use std::os::windows::process::CommandExt;
-        const CREATE_NO_WINDOW: u32 = 0x0800_0000;
         let raw_bin = service_bin.to_string_lossy();
         if raw_bin.chars().any(|c| c.is_control()) {
             return Err("安全拒绝：守护服务路径包含非法控制字符".to_string());
         }
-        let ps_quoted = raw_bin.replace('\'', "''");
-        let mut args = action.windows_cli_flag().to_string();
-        if install {
+        let sid = if install {
             // Authorize exactly this desktop user (an over-the-shoulder elevation runs as the admin).
-            let sid = coreflow_ir::winsec::current_process_user_sid()
-                .filter(|sid| coreflow_ir::winsec::is_valid_sid_string(sid))
-                .ok_or_else(|| "无法读取当前 Windows 用户 SID，已取消授权".to_string())?;
-            args.push_str(" --authorized-sid ");
-            args.push_str(&sid);
-        }
-        let ps_cmd = format!(
-            "$p = Start-Process -FilePath '{ps_quoted}' -ArgumentList '{args}' -Verb RunAs -PassThru -Wait; exit $p.ExitCode"
-        );
-        let status = std::process::Command::new("powershell.exe")
-            .args([
-                "-NoProfile",
-                "-NonInteractive",
-                "-WindowStyle",
-                "Hidden",
-                "-Command",
-                &ps_cmd,
-            ])
-            .creation_flags(CREATE_NO_WINDOW)
-            .status()
-            .map_err(|e| format!("拉起 Windows UAC 授权失败: {e}"))?;
-        if status.success() {
+            Some(
+                coreflow_ir::winsec::current_process_user_sid()
+                    .filter(|sid| coreflow_ir::winsec::is_valid_sid_string(sid))
+                    .ok_or_else(|| "无法读取当前 Windows 用户 SID，已取消授权".to_string())?,
+            )
+        } else {
+            None
+        };
+        let params = build_windows_service_elevation_params(action, sid.as_deref())?;
+        let exit_code = run_windows_shell_execute_runas(&service_bin, &params)?;
+        if exit_code == 0 {
             Ok(if install {
                 "已通过 UAC 安装并启动 CoreFlow Windows 提权系统服务（Wintun 就绪）".to_string()
             } else {
                 "已停止并卸载 CoreFlow Windows 系统服务".to_string()
             })
         } else {
-            Err(format!("Windows 服务提权配置未完成 (exit={status})"))
+            Err(format!("Windows 服务提权配置未完成 (exit={exit_code})"))
         }
     }
 
@@ -389,6 +385,115 @@ pub fn run_privileged_daemon_setup(install: bool) -> Result<String, String> {
     {
         let _ = (service_bin, action);
         Err("当前平台暂不支持自动提权安装守护服务".to_string())
+    }
+}
+
+pub fn build_windows_service_elevation_params(
+    action: PrivilegedSetupAction,
+    authorized_sid: Option<&str>,
+) -> Result<String, String> {
+    let mut args = action.windows_cli_flag().to_string();
+    if action == PrivilegedSetupAction::Install {
+        let sid = authorized_sid
+            .map(str::trim)
+            .filter(|s| {
+                s.starts_with("S-1-")
+                    && s.len() <= 128
+                    && s.bytes()
+                        .all(|b| b.is_ascii_digit() || matches!(b, b'S' | b'-'))
+            })
+            .ok_or_else(|| "无法读取有效的当前 Windows 用户 SID，已取消授权".to_string())?;
+        args.push_str(" --authorized-sid ");
+        args.push_str(sid);
+    }
+    Ok(args)
+}
+
+#[cfg(target_os = "windows")]
+fn run_windows_shell_execute_runas(exe: &Path, params: &str) -> Result<u32, String> {
+    use std::ffi::c_void;
+    use std::os::windows::ffi::OsStrExt;
+
+    const SEE_MASK_NOCLOSEPROCESS: u32 = 0x0000_0040;
+    const SW_HIDE: i32 = 0;
+    const INFINITE: u32 = 0xFFFF_FFFF;
+    const ERROR_CANCELLED: i32 = 1223;
+
+    #[repr(C)]
+    struct ShellExecuteInfoW {
+        cb_size: u32,
+        f_mask: u32,
+        hwnd: *mut c_void,
+        lp_verb: *const u16,
+        lp_file: *const u16,
+        lp_parameters: *const u16,
+        lp_directory: *const u16,
+        n_show: i32,
+        h_inst_app: *mut c_void,
+        lp_id_list: *mut c_void,
+        lp_class: *const u16,
+        hkey_class: *mut c_void,
+        dw_hot_key: u32,
+        h_icon_or_monitor: *mut c_void,
+        h_process: *mut c_void,
+    }
+
+    #[link(name = "shell32")]
+    unsafe extern "system" {
+        fn ShellExecuteExW(exec_info: *mut ShellExecuteInfoW) -> i32;
+    }
+    #[link(name = "kernel32")]
+    unsafe extern "system" {
+        fn WaitForSingleObject(handle: *mut c_void, milliseconds: u32) -> u32;
+        fn GetExitCodeProcess(process: *mut c_void, exit_code: *mut u32) -> i32;
+        fn CloseHandle(handle: *mut c_void) -> i32;
+    }
+
+    let clean_exe = coreflow_ir::winsec::strip_windows_verbatim_prefix(exe);
+    let wide_verb: Vec<u16> = "runas".encode_utf16().chain(std::iter::once(0)).collect();
+    let wide_file: Vec<u16> = clean_exe
+        .as_os_str()
+        .encode_wide()
+        .chain(std::iter::once(0))
+        .collect();
+    let wide_params: Vec<u16> = params.encode_utf16().chain(std::iter::once(0)).collect();
+
+    unsafe {
+        let mut sei = ShellExecuteInfoW {
+            cb_size: std::mem::size_of::<ShellExecuteInfoW>() as u32,
+            f_mask: SEE_MASK_NOCLOSEPROCESS,
+            hwnd: std::ptr::null_mut(),
+            lp_verb: wide_verb.as_ptr(),
+            lp_file: wide_file.as_ptr(),
+            lp_parameters: wide_params.as_ptr(),
+            lp_directory: std::ptr::null(),
+            n_show: SW_HIDE,
+            h_inst_app: std::ptr::null_mut(),
+            lp_id_list: std::ptr::null_mut(),
+            lp_class: std::ptr::null(),
+            hkey_class: std::ptr::null_mut(),
+            dw_hot_key: 0,
+            h_icon_or_monitor: std::ptr::null_mut(),
+            h_process: std::ptr::null_mut(),
+        };
+        if ShellExecuteExW(&mut sei) == 0 {
+            let err = std::io::Error::last_os_error();
+            if err.raw_os_error() == Some(ERROR_CANCELLED) {
+                return Err("已取消管理员授权".to_string());
+            }
+            return Err(format!("拉起 Windows UAC 授权失败: {err}"));
+        }
+        if sei.h_process.is_null() {
+            return Ok(0);
+        }
+        let _ = WaitForSingleObject(sei.h_process, INFINITE);
+        let mut exit_code: u32 = 1;
+        let ok = GetExitCodeProcess(sei.h_process, &mut exit_code);
+        let _ = CloseHandle(sei.h_process);
+        if ok == 0 {
+            return Err("读取 Windows 提权子进程退出状态失败".to_string());
+        }
+        Ok(exit_code)
     }
 }
 
@@ -795,6 +900,25 @@ mod tests {
         assert_eq!(
             PrivilegedSetupAction::Install.windows_cli_flag(),
             "--install-service"
+        );
+        assert_eq!(
+            build_windows_service_elevation_params(
+                PrivilegedSetupAction::Install,
+                Some("S-1-5-21-100-200-300-1001"),
+            )
+            .unwrap(),
+            "--install-service --authorized-sid S-1-5-21-100-200-300-1001"
+        );
+        assert!(
+            build_windows_service_elevation_params(
+                PrivilegedSetupAction::Install,
+                Some("S-1-5;evil"),
+            )
+            .is_err()
+        );
+        assert_eq!(
+            build_windows_service_elevation_params(PrivilegedSetupAction::Uninstall, None).unwrap(),
+            "--uninstall-service"
         );
     }
 

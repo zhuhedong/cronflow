@@ -43,6 +43,40 @@ fn hidden_win_command(program: &str) -> Command {
     cmd
 }
 
+/// Resolves an explicit, trusted absolute path to `wintun.dll` so `tun-rs` never depends on the
+/// Windows service working directory (`C:\Windows\System32`) or DLL search-order hijacking.
+#[cfg(target_os = "windows")]
+fn resolve_windows_wintun_dll() -> Option<String> {
+    use std::path::PathBuf;
+
+    let mut candidates = Vec::new();
+    if let Ok(exe) = std::env::current_exe()
+        && let Some(dir) = exe.parent()
+    {
+        candidates.push(dir.join("wintun.dll"));
+        candidates.push(dir.join("cores").join("wintun.dll"));
+    }
+    if let Ok(pf) = std::env::var("ProgramFiles") {
+        candidates.push(PathBuf::from(pf).join("CoreFlow").join("wintun.dll"));
+    }
+    if let Ok(pd) = std::env::var("ProgramData") {
+        candidates.push(
+            PathBuf::from(pd)
+                .join("CoreFlow")
+                .join("cores")
+                .join("wintun.dll"),
+        );
+    }
+    for cand in candidates {
+        if cand.is_file() {
+            return Some(coreflow_ir::strip_windows_verbatim_prefix_str(
+                &cand.to_string_lossy(),
+            ));
+        }
+    }
+    None
+}
+
 /// Backwards-compatible alias kept for cross-crate imports.
 pub type WinDivertPlaceholderBackend = WinTunSplitBackend;
 
@@ -421,12 +455,18 @@ impl TrafficInterceptor for WinTunSplitBackend {
                 )
             };
 
+            let wintun_dll_path = resolve_windows_wintun_dll();
             let dev = Arc::new(
                 tun_rs::DeviceBuilder::new()
                     .name("CoreFlowTun")
                     .ipv4(Ipv4Addr::new(198, 18, 0, 1), 15, None)
                     .ipv6(Ipv6Addr::new(0xfc00, 0, 0, 0, 0, 0, 0, 1), 18)
                     .mtu(1500)
+                    .with(|opt| {
+                        if let Some(dll) = &wintun_dll_path {
+                            opt.wintun_file(dll.clone());
+                        }
+                    })
                     .build_async()
                     .map_err(|e| {
                         DivertError::NetworkConfig(coreflow_ir::trf!(

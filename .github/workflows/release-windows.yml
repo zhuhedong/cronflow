@@ -108,7 +108,7 @@ jobs:
         run: |
           $ErrorActionPreference = "Stop"
           cargo xtask bundle-windows --release --cores-dir .\cores
-          foreach ($f in @("cores\sing-box.exe", "cores\mihomo.exe", "cores\xray.exe", "cores\geoip.dat", "cores\geosite.dat", "licenses\THIRD_PARTY_NOTICES.md")) {
+          foreach ($f in @("wintun.dll", "cores\wintun.dll", "cores\sing-box.exe", "cores\mihomo.exe", "cores\xray.exe", "cores\geoip.dat", "cores\geosite.dat", "licenses\THIRD_PARTY_NOTICES.md")) {
             if (-not (Test-Path (Join-Path "target\bundle\coreflow-windows" $f))) { throw "Missing $f in bundle" }
           }
 

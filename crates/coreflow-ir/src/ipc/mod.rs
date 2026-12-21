@@ -14,6 +14,25 @@ use crate::{
 pub const IPC_PROTOCOL_VERSION: u32 = 2;
 pub const DEFAULT_MACOS_SOCKET_PATH: &str = "/var/run/coreflow/service.sock";
 pub const DEFAULT_WINDOWS_PIPE_NAME: &str = r"\\.\pipe\coreflow-service";
+pub const WINDOWS_SCM_SERVICE_NAME: &str = "CoreFlowService";
+
+/// Strips a Windows extended-length verbatim prefix (`\\?\C:\...` -> `C:\...`,
+/// `\\?\UNC\server\share\...` -> `\\server\share\...`) because Win32 `ShellExecuteExW`, SCM
+/// `CreateServiceW`, and `netsh advfirewall` reject `\\?\` paths returned by `fs::canonicalize`.
+pub fn strip_windows_verbatim_prefix_str(raw: &str) -> String {
+    if let Some(unc) = raw
+        .strip_prefix(r"\\?\UNC\")
+        .or_else(|| raw.strip_prefix(r"\\?\unc\"))
+    {
+        return format!(r"\\{unc}");
+    }
+    if let Some(rest) = raw.strip_prefix(r"\\?\")
+        && rest.as_bytes().get(1) == Some(&b':')
+    {
+        return rest.to_string();
+    }
+    raw.to_string()
+}
 /// Shared maximum IPC frame size across `coreflow-gui` and `coreflow-service` (32 MiB).
 pub const MAX_IPC_FRAME_BYTES: usize = 32 * 1024 * 1024;
 /// GitHub `owner/repo` publishing CoreFlow releases; CI overrides it with `COREFLOW_RELEASE_REPO`.

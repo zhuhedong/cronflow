@@ -338,102 +338,166 @@ async fn connect_daemon(skip_privileged: bool) -> Option<(UnixStream, Option<Str
 }
 
 #[cfg(windows)]
-fn read_windows_ipc_token() -> Option<String> {
-    let mut candidates = Vec::new();
-    if let Some(program_data) = std::env::var_os("ProgramData") {
-        let pd = PathBuf::from(program_data).join("CoreFlow");
-        candidates.push(pd.join("run").join("ipc.token"));
-        candidates.push(pd.join("service").join("run").join("ipc.token"));
+fn read_nonempty_token_file(path: &Path) -> Option<String> {
+    for _ in 0..5 {
+        if let Ok(raw) = fs::read_to_string(path) {
+            let tok = raw.trim().to_string();
+            if !tok.is_empty() {
+                return Some(tok);
+            }
+        }
+        if !path.exists() {
+            return None;
+        }
+        std::thread::sleep(Duration::from_millis(30));
     }
-    if let Some(data_dir) = dirs::data_dir() {
-        candidates.push(
-            data_dir
-                .join("CoreFlow")
-                .join("service")
-                .join("run")
-                .join("ipc.token"),
-        );
-    }
-
-    let mut existing: Vec<(std::time::SystemTime, String)> = candidates
-        .into_iter()
-        .filter_map(|p| {
-            let mtime = fs::metadata(&p)
-                .and_then(|m| m.modified())
-                .unwrap_or(std::time::UNIX_EPOCH);
-            let tok = fs::read_to_string(&p)
-                .ok()
-                .map(|s| s.trim().to_string())
-                .filter(|s| !s.is_empty())?;
-            Some((mtime, tok))
-        })
-        .collect();
-
-    // Prefer the most recently refreshed token so switching between user sidecar and LocalSystem service works seamlessly.
-    existing.sort_by_key(|entry| std::cmp::Reverse(entry.0));
-    existing.into_iter().next().map(|(_, tok)| tok)
+    None
 }
 
-/// Accepts the pipe only when it is served by this user's own user-mode daemon, or by the
-/// LocalSystem service binary installed under `%ProgramFiles%\CoreFlow` (session 0). Pipe names are
-/// machine-global, so another local user could otherwise squat the name and harvest the IPC token
-/// and configuration secrets.
 #[cfg(windows)]
-fn windows_pipe_server_trusted(client: &tokio::net::windows::named_pipe::NamedPipeClient) -> bool {
-    use coreflow_ir::winsec;
+fn read_windows_privileged_ipc_token() -> Option<String> {
+    let pd = std::env::var_os("ProgramData")
+        .map(PathBuf::from)
+        .unwrap_or_else(|| PathBuf::from(r"C:\ProgramData"));
+    let base = pd.join("CoreFlow");
+    read_nonempty_token_file(&base.join("run").join("ipc.token"))
+        .or_else(|| read_nonempty_token_file(&base.join("service").join("run").join("ipc.token")))
+}
+
+#[cfg(windows)]
+fn read_windows_user_ipc_token() -> Option<String> {
+    let data_dir = dirs::data_dir()?;
+    read_nonempty_token_file(
+        &data_dir
+            .join("CoreFlow")
+            .join("service")
+            .join("run")
+            .join("ipc.token"),
+    )
+}
+
+/// Checks whether a Win32 (`C:\Program Files\CoreFlow\coreflow-service.exe`) or NT kernel device
+/// (`\Device\HarddiskVolume3\Program Files\CoreFlow\coreflow-service.exe`) image path points to
+/// the installed Windows service binary (never under `Users`, `AppData`, or `Temp`).
+#[cfg_attr(not(any(windows, test)), allow(dead_code))]
+fn windows_service_image_matches(image: &str, program_files_dirs: &[&str]) -> bool {
+    let clean = coreflow_ir::strip_windows_verbatim_prefix_str(image.trim())
+        .replace('/', "\\")
+        .to_ascii_lowercase();
+    if clean.is_empty() {
+        return false;
+    }
+    for pf in program_files_dirs {
+        let pf_norm = coreflow_ir::strip_windows_verbatim_prefix_str(pf.trim())
+            .replace('/', "\\")
+            .trim_end_matches('\\')
+            .to_ascii_lowercase();
+        if !pf_norm.is_empty() && clean == format!(r"{pf_norm}\coreflow\coreflow-service.exe") {
+            return true;
+        }
+    }
+    if let Some(after_dev) = clean.strip_prefix(r"\device\harddiskvolume")
+        && let Some((vol_num, rest)) = after_dev.split_once('\\')
+        && !vol_num.is_empty()
+        && vol_num.bytes().all(|b| b.is_ascii_digit())
+    {
+        return rest == r"program files\coreflow\coreflow-service.exe"
+            || rest == r"program files (x86)\coreflow\coreflow-service.exe";
+    }
+    false
+}
+
+#[cfg(windows)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum WindowsPipeServer {
+    CurrentUser,
+    PrivilegedService,
+}
+
+/// Identifies whether a Windows Named Pipe is served by this user's own sidecar or by the
+/// registered `CoreFlowService` (`LocalSystem`). Uses SCM (`QueryServiceStatusEx`) first so
+/// standard / UAC-filtered non-elevated desktop users do not fail with `ERROR_ACCESS_DENIED` on
+/// `OpenProcess` against a `LocalSystem` PID.
+#[cfg(windows)]
+fn windows_pipe_server_kind(
+    client: &tokio::net::windows::named_pipe::NamedPipeClient,
+) -> Option<WindowsPipeServer> {
+    use coreflow_ir::{WINDOWS_SCM_SERVICE_NAME, winsec};
     use std::os::windows::io::AsRawHandle;
 
-    let Some(pid) = winsec::named_pipe_server_pid(client.as_raw_handle()) else {
-        return false;
-    };
+    let pid = winsec::named_pipe_server_pid(client.as_raw_handle())?;
     let server_sid = winsec::process_user_sid(pid);
     if server_sid.is_some() && server_sid == winsec::current_process_user_sid() {
-        return true;
+        return Some(WindowsPipeServer::CurrentUser);
+    }
+    if winsec::scm_service_running_pid(WINDOWS_SCM_SERVICE_NAME) == Some(pid) {
+        return Some(WindowsPipeServer::PrivilegedService);
     }
     if winsec::process_session_id(pid) != Some(0) {
-        return false;
+        return None;
     }
-    let Some(image) = winsec::process_image_path(pid) else {
-        return false;
-    };
-    let image = image.to_ascii_lowercase();
-    ["ProgramW6432", "ProgramFiles"]
+    let image = winsec::kernel_process_image_path(pid)?;
+    let pf_vals: Vec<String> = ["ProgramW6432", "ProgramFiles"]
         .iter()
         .filter_map(|var| std::env::var(var).ok())
-        .any(|pf| {
-            image
-                == format!(
-                    "{}\\coreflow\\coreflow-service.exe",
-                    pf.trim_end_matches('\\').to_ascii_lowercase()
-                )
-        })
+        .collect();
+    let pf_refs: Vec<&str> = if pf_vals.is_empty() {
+        vec![r"C:\Program Files"]
+    } else {
+        pf_vals.iter().map(String::as_str).collect()
+    };
+    windows_service_image_matches(&image, &pf_refs).then_some(WindowsPipeServer::PrivilegedService)
 }
 
 #[cfg(windows)]
-async fn connect_daemon(
-    _skip_privileged: bool,
-) -> Option<(
-    tokio::net::windows::named_pipe::NamedPipeClient,
-    Option<String>,
-)> {
+async fn open_windows_pipe_with_retries(
+    pipe_name: &str,
+) -> Option<tokio::net::windows::named_pipe::NamedPipeClient> {
     use tokio::net::windows::named_pipe::ClientOptions;
 
     const ERROR_PIPE_BUSY: i32 = 231;
-
     for _ in 0..8 {
-        match ClientOptions::new().open(DEFAULT_WINDOWS_PIPE_NAME) {
-            Ok(client) if windows_pipe_server_trusted(&client) => {
-                return Some((client, read_windows_ipc_token()));
-            }
-            Ok(_) => {
-                tracing::warn!("Refusing a CoreFlow pipe served by an untrusted process");
-                return None;
-            }
+        match ClientOptions::new().open(pipe_name) {
+            Ok(client) => return Some(client),
             Err(err) if err.raw_os_error() == Some(ERROR_PIPE_BUSY) => {
                 tokio::time::sleep(Duration::from_millis(50)).await;
             }
             Err(_) => return None,
         }
+    }
+    None
+}
+
+#[cfg(windows)]
+async fn connect_daemon(
+    skip_privileged: bool,
+) -> Option<(
+    tokio::net::windows::named_pipe::NamedPipeClient,
+    Option<String>,
+)> {
+    if !skip_privileged
+        && let Some(client) = open_windows_pipe_with_retries(DEFAULT_WINDOWS_PIPE_NAME).await
+    {
+        match windows_pipe_server_kind(&client) {
+            Some(WindowsPipeServer::PrivilegedService) => {
+                return Some((client, read_windows_privileged_ipc_token()));
+            }
+            Some(WindowsPipeServer::CurrentUser) => {
+                let tok = read_windows_privileged_ipc_token().or_else(read_windows_user_ipc_token);
+                return Some((client, tok));
+            }
+            None => {
+                tracing::warn!("Refusing a CoreFlow pipe served by an untrusted process");
+            }
+        }
+    }
+
+    let user_pipe = coreflow_ir::winsec::windows_user_pipe_name();
+    if let Some(client) = open_windows_pipe_with_retries(&user_pipe).await {
+        if windows_pipe_server_kind(&client) == Some(WindowsPipeServer::CurrentUser) {
+            return Some((client, read_windows_user_ipc_token()));
+        }
+        tracing::warn!("Refusing a user-mode CoreFlow pipe served by another account");
     }
     None
 }
@@ -598,27 +662,6 @@ async fn bridge_loop(
                         message: reason,
                         is_error: true,
                     });
-                }
-                // Windows has a single pipe name shared by both daemon modes: wait before retrying.
-                if cfg!(windows) {
-                    match serve_offline_for(
-                        Duration::from_secs(30),
-                        &cmd_rx,
-                        &msg_tx,
-                        &mut reconnect_rx,
-                        &reconnect_tx,
-                        &setup_in_flight,
-                    )
-                    .await
-                    {
-                        OfflineWait::Shutdown => return,
-                        OfflineWait::ReconnectNow => {
-                            autostart_attempted = false;
-                            privileged_blocked_until = None;
-                            backoff_secs = 1;
-                        }
-                        OfflineWait::Continue => {}
-                    }
                 }
                 continue;
             }
@@ -1974,7 +2017,7 @@ async fn handle_offline_command_with_setup(
 }
 
 /// Runs the elevated (un)install and, after an install, waits up to 4 s for the privileged daemon
-/// socket.
+/// IPC endpoint and token to become ready.
 fn setup_privileged_daemon_and_wait(install: bool) -> Result<String, String> {
     let msg = crate::macos_integration::run_privileged_daemon_setup(install)?;
     #[cfg(unix)]
@@ -1983,6 +2026,18 @@ fn setup_privileged_daemon_and_wait(install: bool) -> Result<String, String> {
         let linux_sock = Path::new("/run/coreflow/service.sock");
         for _ in 0..20 {
             if root_sock.exists() || linux_sock.exists() {
+                break;
+            }
+            std::thread::sleep(Duration::from_millis(200));
+        }
+    }
+    #[cfg(windows)]
+    if install {
+        for _ in 0..20 {
+            let svc_up =
+                coreflow_ir::winsec::scm_service_running_pid(coreflow_ir::WINDOWS_SCM_SERVICE_NAME)
+                    .is_some();
+            if svc_up && read_windows_privileged_ipc_token().is_some() {
                 break;
             }
             std::thread::sleep(Duration::from_millis(200));
@@ -2294,5 +2349,30 @@ mod tests {
         .await;
         assert_eq!(outcome, OfflineWait::ReconnectNow);
         assert!(started.elapsed() < Duration::from_secs(1));
+    }
+
+    #[test]
+    fn test_windows_service_image_matcher_accepts_win32_and_nt_device_paths() {
+        let pfs = [r"C:\Program Files", r"D:\Program Files"];
+        assert!(windows_service_image_matches(
+            r"C:\Program Files\CoreFlow\coreflow-service.exe",
+            &pfs
+        ));
+        assert!(windows_service_image_matches(
+            r"\\?\D:\Program Files\CoreFlow\coreflow-service.exe",
+            &pfs
+        ));
+        assert!(windows_service_image_matches(
+            r"\Device\HarddiskVolume3\Program Files\CoreFlow\coreflow-service.exe",
+            &pfs
+        ));
+        assert!(!windows_service_image_matches(
+            r"C:\Users\alice\AppData\Local\Programs\CoreFlow\coreflow-service.exe",
+            &pfs
+        ));
+        assert!(!windows_service_image_matches(
+            r"\Device\HarddiskVolume3\Users\alice\Program Files\CoreFlow\coreflow-service.exe",
+            &pfs
+        ));
     }
 }

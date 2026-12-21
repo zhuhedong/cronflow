@@ -5,6 +5,7 @@
 
 use std::ffi::c_void;
 use std::os::windows::io::RawHandle;
+use std::path::{Path, PathBuf};
 
 /// `NT AUTHORITY\SYSTEM`.
 pub const LOCAL_SYSTEM_SID: &str = "S-1-5-18";
@@ -17,11 +18,43 @@ pub const TRUSTED_INSTALLER_SID: &str =
 const PROCESS_QUERY_LIMITED_INFORMATION: u32 = 0x1000;
 const TOKEN_QUERY: u32 = 0x0008;
 const TOKEN_USER_CLASS: u32 = 1;
+const SC_MANAGER_CONNECT: u32 = 0x0001;
+const SERVICE_QUERY_STATUS: u32 = 0x0004;
+const SC_STATUS_PROCESS_INFO: u32 = 0;
+const SERVICE_START_PENDING: u32 = 0x0000_0002;
+const SERVICE_RUNNING: u32 = 0x0000_0004;
+const SYSTEM_PROCESS_ID_INFORMATION_CLASS: u32 = 88;
 
 #[repr(C)]
 struct SidAndAttributes {
     sid: *mut c_void,
     attributes: u32,
+}
+
+#[repr(C)]
+struct ServiceStatusProcess {
+    dw_service_type: u32,
+    dw_current_state: u32,
+    dw_controls_accepted: u32,
+    dw_win32_exit_code: u32,
+    dw_service_specific_exit_code: u32,
+    dw_check_point: u32,
+    dw_wait_hint: u32,
+    dw_process_id: u32,
+    dw_service_flags: u32,
+}
+
+#[repr(C)]
+struct UnicodeString {
+    length: u16,
+    maximum_length: u16,
+    buffer: *mut u16,
+}
+
+#[repr(C)]
+struct SystemProcessIdInformation {
+    process_id: *mut c_void,
+    image_name: UnicodeString,
 }
 
 #[link(name = "kernel32")]
@@ -56,6 +89,46 @@ unsafe extern "system" {
         return_length: *mut u32,
     ) -> i32;
     fn ConvertSidToStringSidW(sid: *mut c_void, string_sid: *mut *mut u16) -> i32;
+    fn OpenSCManagerW(
+        machine_name: *const u16,
+        database_name: *const u16,
+        desired_access: u32,
+    ) -> *mut c_void;
+    fn OpenServiceW(
+        sc_manager: *mut c_void,
+        service_name: *const u16,
+        desired_access: u32,
+    ) -> *mut c_void;
+    fn QueryServiceStatusEx(
+        service: *mut c_void,
+        info_level: u32,
+        buffer: *mut u8,
+        buf_size: u32,
+        bytes_needed: *mut u32,
+    ) -> i32;
+    fn CloseServiceHandle(sc_object: *mut c_void) -> i32;
+}
+
+#[link(name = "ntdll")]
+unsafe extern "system" {
+    fn NtQuerySystemInformation(
+        system_information_class: u32,
+        system_information: *mut c_void,
+        system_information_length: u32,
+        return_length: *mut u32,
+    ) -> i32;
+}
+
+struct ScHandle(*mut c_void);
+
+impl Drop for ScHandle {
+    fn drop(&mut self) {
+        if !self.0.is_null() {
+            unsafe {
+                let _ = CloseServiceHandle(self.0);
+            }
+        }
+    }
 }
 
 struct OwnedHandle(*mut c_void);
@@ -196,4 +269,110 @@ pub fn named_pipe_server_pid(handle: RawHandle) -> Option<u32> {
     let mut pid = 0u32;
     (unsafe { GetNamedPipeServerProcessId(handle.cast::<c_void>(), &mut pid) } != 0 && pid != 0)
         .then_some(pid)
+}
+
+/// Per-user Named Pipe name for the unprivileged user-mode `coreflow-service.exe` sidecar so it
+/// never collides with `\\.\pipe\coreflow-service` (owned by `CoreFlowService`) or other users.
+pub fn windows_user_pipe_name() -> String {
+    if let Some(sid) = current_process_user_sid().filter(|s| is_valid_sid_string(s)) {
+        return format!(r"\\.\pipe\coreflow-service-user-{sid}");
+    }
+    let user = std::env::var("USERNAME")
+        .or_else(|_| std::env::var("USER"))
+        .unwrap_or_else(|_| "default".to_string());
+    let clean: String = user
+        .chars()
+        .map(|c| {
+            if c.is_ascii_alphanumeric() || c == '-' || c == '_' {
+                c
+            } else {
+                '_'
+            }
+        })
+        .take(48)
+        .collect();
+    format!(r"\\.\pipe\coreflow-service-user-{clean}")
+}
+
+/// Strips a `\\?\` verbatim prefix from a canonicalized Windows path.
+pub fn strip_windows_verbatim_prefix(path: &Path) -> PathBuf {
+    PathBuf::from(crate::strip_windows_verbatim_prefix_str(
+        &path.to_string_lossy(),
+    ))
+}
+
+/// Queries the Windows Service Control Manager (`QueryServiceStatusEx`) for the active PID of a
+/// running (or start-pending) Windows service. Unlike `OpenProcess` on a `LocalSystem` PID,
+/// `SC_MANAGER_CONNECT` + `SERVICE_QUERY_STATUS` succeeds for standard / non-elevated desktop users.
+pub fn scm_service_running_pid(service_name: &str) -> Option<u32> {
+    let wide_name: Vec<u16> = service_name
+        .encode_utf16()
+        .chain(std::iter::once(0))
+        .collect();
+    unsafe {
+        let scm = ScHandle(OpenSCManagerW(
+            std::ptr::null(),
+            std::ptr::null(),
+            SC_MANAGER_CONNECT,
+        ));
+        if scm.0.is_null() {
+            return None;
+        }
+        let svc = ScHandle(OpenServiceW(
+            scm.0,
+            wide_name.as_ptr(),
+            SERVICE_QUERY_STATUS,
+        ));
+        if svc.0.is_null() {
+            return None;
+        }
+        let mut status: ServiceStatusProcess = std::mem::zeroed();
+        let mut needed: u32 = 0;
+        let ok = QueryServiceStatusEx(
+            svc.0,
+            SC_STATUS_PROCESS_INFO,
+            (&mut status as *mut ServiceStatusProcess).cast::<u8>(),
+            std::mem::size_of::<ServiceStatusProcess>() as u32,
+            &mut needed,
+        );
+        if ok == 0 || status.dw_process_id == 0 {
+            return None;
+        }
+        matches!(
+            status.dw_current_state,
+            SERVICE_RUNNING | SERVICE_START_PENDING
+        )
+        .then_some(status.dw_process_id)
+    }
+}
+
+/// Resolves a process's Win32 or NT device image path even when `OpenProcess` is denied by a
+/// Session-0 `LocalSystem` DACL (`NtQuerySystemInformation(SystemProcessIdInformation)`).
+pub fn kernel_process_image_path(pid: u32) -> Option<String> {
+    if let Some(win32) = process_image_path(pid) {
+        return Some(win32);
+    }
+    if pid == 0 {
+        return None;
+    }
+    let mut buf = vec![0u16; 4096];
+    let mut info = SystemProcessIdInformation {
+        process_id: (pid as usize) as *mut c_void,
+        image_name: UnicodeString {
+            length: 0,
+            maximum_length: (buf.len() * std::mem::size_of::<u16>()) as u16,
+            buffer: buf.as_mut_ptr(),
+        },
+    };
+    let status = unsafe {
+        NtQuerySystemInformation(
+            SYSTEM_PROCESS_ID_INFORMATION_CLASS,
+            (&mut info as *mut SystemProcessIdInformation).cast::<c_void>(),
+            std::mem::size_of::<SystemProcessIdInformation>() as u32,
+            std::ptr::null_mut(),
+        )
+    };
+    let u16_len = (info.image_name.length as usize) / std::mem::size_of::<u16>();
+    (status == 0 && u16_len > 0 && u16_len <= buf.len())
+        .then(|| String::from_utf16_lossy(&buf[..u16_len]))
 }

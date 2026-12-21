@@ -298,13 +298,13 @@ pub fn render_dashboard(app: &CoreFlowApp, cx: &mut Context<CoreFlowApp>) -> imp
         .position(|k| *k == active_core)
         .unwrap_or(0);
 
-    let mode_items: [(EngineMode, &'static str, &'static str); 3] = [
+    let mode_items: [(EngineMode, &'static str, &'static str); 4] = [
         (
             EngineMode::SystemProxy,
             dict.engine_system_proxy,
             tr(
                 lang,
-                "免 root 即开即用，覆盖浏览器与桌面应用",
+                "免管理员即开即用，覆盖浏览器与桌面应用",
                 "Zero-privilege mode for browsers and desktop apps",
             ),
         ),
@@ -313,8 +313,17 @@ pub fn render_dashboard(app: &CoreFlowApp, cx: &mut Context<CoreFlowApp>) -> imp
             dict.engine_utun,
             tr(
                 lang,
-                "需 root 守护服务，接管全部命令行与 UDP 流量",
+                "需系统守护服务，接管全部命令行与 UDP 流量",
                 "Privileged daemon capturing all CLI & UDP sockets",
+            ),
+        ),
+        (
+            EngineMode::WinDivert,
+            tr(lang, "Wintun 进程分流", "Wintun Process Split"),
+            tr(
+                lang,
+                "Windows 虚拟网卡按进程精细分流（需系统服务）",
+                "Per-process Wintun split routing via Windows service",
             ),
         ),
         (
@@ -545,7 +554,7 @@ pub fn render_dashboard(app: &CoreFlowApp, cx: &mut Context<CoreFlowApp>) -> imp
 
     let ip_intel_section = render_ip_intel_panel(app, cx).into_any_element();
 
-    let needs_tun_privilege = engine_mode == EngineMode::UtunSplit
+    let needs_tun_privilege = matches!(engine_mode, EngineMode::UtunSplit | EngineMode::WinDivert)
         && !store.capabilities.as_ref().is_some_and(|c| c.is_privileged);
     let missing_active_core = !store.cores.iter().any(|c| c.kind == active_core);
 

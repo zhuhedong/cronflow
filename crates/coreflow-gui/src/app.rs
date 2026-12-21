@@ -799,10 +799,16 @@ impl CoreFlowApp {
         let active_core = store.bundle.runtime.active_core;
         let active_mode = store.bundle.runtime.engine_mode;
         let mode_short = match active_mode {
-            EngineMode::UtunSplit => tr(lang, "utun 分流", "utun TUN"),
+            EngineMode::UtunSplit => {
+                if cfg!(target_os = "macos") {
+                    tr(lang, "utun 分流", "utun TUN")
+                } else {
+                    tr(lang, "TUN 分流", "TUN")
+                }
+            }
             EngineMode::SystemProxy => dict.engine_system_proxy,
             EngineMode::NeAppProxy => dict.engine_ne,
-            EngineMode::WinDivert => "WinDivert",
+            EngineMode::WinDivert => tr(lang, "Wintun 进程分流", "Wintun Split"),
         };
         let current_outbound = store.bundle.runtime.default_outbound.clone();
         let outbound_label = store.describe_target(&current_outbound);
@@ -952,8 +958,14 @@ impl CoreFlowApp {
             });
 
         let ne_available = self.store.engine_mode_available(EngineMode::NeAppProxy);
-        let mode_available = move |mode: EngineMode| mode != EngineMode::NeAppProxy || ne_available;
-        let core_mode_icon = if active_mode == EngineMode::UtunSplit {
+        let windivert_available = self.store.engine_mode_available(EngineMode::WinDivert);
+        let mode_available = move |mode: EngineMode| match mode {
+            EngineMode::NeAppProxy => ne_available,
+            EngineMode::WinDivert => windivert_available,
+            _ => true,
+        };
+        let core_mode_icon = if matches!(active_mode, EngineMode::UtunSplit | EngineMode::WinDivert)
+        {
             KubaiIconName::Shield
         } else {
             KubaiIconName::Cpu
@@ -997,14 +1009,34 @@ impl CoreFlowApp {
                 for (mode, label) in [
                     (
                         EngineMode::SystemProxy,
-                        tr(lang, "系统代理（免 root 即用）", "System Proxy (No root)"),
+                        tr(
+                            lang,
+                            "系统代理（免提权即用）",
+                            "System Proxy (Unprivileged)",
+                        ),
                     ),
                     (
                         EngineMode::UtunSplit,
+                        if cfg!(target_os = "macos") {
+                            tr(
+                                lang,
+                                "utun 全局分流（需 root 守护）",
+                                "utun Global TUN (Privileged)",
+                            )
+                        } else {
+                            tr(
+                                lang,
+                                "TUN 全局分流（需系统守护）",
+                                "Global TUN (Privileged)",
+                            )
+                        },
+                    ),
+                    (
+                        EngineMode::WinDivert,
                         tr(
                             lang,
-                            "utun 全局分流（需 root 守护）",
-                            "utun Global TUN (Privileged)",
+                            "Wintun 进程分流（需系统守护）",
+                            "Wintun Per-Process Split (Privileged)",
                         ),
                     ),
                     (

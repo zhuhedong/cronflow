@@ -566,6 +566,15 @@ impl CoreBinaryManager {
 
         let final_path = self.cores_dir.join(&target_bin_filename);
         fs::rename(&tmp_bin, &final_path)?;
+        #[cfg(windows)]
+        if is_privileged_process() {
+            let _ = crate::platform::apply_windows_path_sddl(
+                &final_path,
+                crate::platform::windows_cores_dir_sddl(),
+            );
+            crate::platform::ensure_windows_wintun_in_cores_dir(&self.cores_dir);
+            crate::platform::ensure_windows_firewall_allow_rule(&final_path);
+        }
         if is_privileged_process()
             && let Some(base_dir) = self.cores_dir.parent()
         {
@@ -1028,6 +1037,13 @@ pub fn record_trusted_core_digest(base_dir: &Path, bin: &Path) -> anyhow::Result
         f.sync_all()?;
     }
     fs::rename(&tmp, &path)?;
+    #[cfg(windows)]
+    if is_privileged_process() {
+        let _ = crate::platform::apply_windows_path_sddl(
+            &path,
+            crate::platform::windows_admin_only_dir_sddl(),
+        );
+    }
     Ok(())
 }
 
