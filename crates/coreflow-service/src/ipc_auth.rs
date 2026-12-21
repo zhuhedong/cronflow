@@ -6,8 +6,6 @@
 use std::fs;
 #[cfg(unix)]
 use std::path::Path;
-#[cfg(target_os = "macos")]
-use std::path::PathBuf;
 #[cfg(target_os = "linux")]
 use std::path::PathBuf;
 use std::time::Duration;
@@ -211,7 +209,10 @@ fn verify_macos_peer_codesign_and_trust(
     use std::ffi::c_void;
     use std::ptr;
 
-    use crate::launchd::{MACOS_CODE_SIGNATURE_RUNTIME, extract_signature_flags_from_sec_code};
+    use crate::launchd::{
+        MACOS_CODE_SIGNATURE_RUNTIME, extract_main_executable_from_sec_code,
+        extract_signature_flags_from_sec_code,
+    };
 
     #[link(name = "Security", kind = "framework")]
     unsafe extern "C" {
@@ -229,13 +230,6 @@ fn verify_macos_peer_codesign_and_trust(
             flags: u32,
             requirement: *mut *const c_void,
         ) -> i32;
-        fn SecCodeCopyStaticCode(
-            code: *const c_void,
-            flags: u32,
-            static_code: *mut *const c_void,
-        ) -> i32;
-        fn SecCodeCopyPath(static_code: *const c_void, flags: u32, path: *mut *const c_void)
-        -> i32;
     }
     #[link(name = "CoreFoundation", kind = "framework")]
     unsafe extern "C" {
@@ -256,12 +250,6 @@ fn verify_macos_peer_codesign_and_trust(
             encoding: u32,
             is_external_representation: u8,
         ) -> *const c_void;
-        fn CFURLGetFileSystemRepresentation(
-            url: *const c_void,
-            resolve_against_base: u8,
-            buffer: *mut u8,
-            max_buf_len: isize,
-        ) -> u8;
         fn CFRelease(cf: *const c_void);
         static kCFTypeDictionaryKeyCallBacks: c_void;
         static kCFTypeDictionaryValueCallBacks: c_void;
@@ -321,25 +309,11 @@ fn verify_macos_peer_codesign_and_trust(
         g
     };
 
-    // The verified code object, not a racy `proc_pidpath`, names the executable.
-    let canon_peer = unsafe {
-        let mut static_code: *const c_void = ptr::null();
-        if SecCodeCopyStaticCode(guest.0, 0, &mut static_code) != 0 || static_code.is_null() {
-            return Err("cannot resolve the peer static code".to_string());
-        }
-        let static_code = CfRef(static_code);
-        let mut url: *const c_void = ptr::null();
-        if SecCodeCopyPath(static_code.0, 0, &mut url) != 0 || url.is_null() {
-            return Err("cannot resolve the peer executable path".to_string());
-        }
-        let url = CfRef(url);
-        let mut buf = vec![0u8; 4096];
-        if CFURLGetFileSystemRepresentation(url.0, 1, buf.as_mut_ptr(), buf.len() as isize) == 0 {
-            return Err("cannot resolve the peer executable path".to_string());
-        }
-        let len = buf.iter().position(|&b| b == 0).unwrap_or(buf.len());
-        PathBuf::from(String::from_utf8_lossy(&buf[..len]).into_owned())
-    };
+    // The verified code object, not a racy `proc_pidpath`, names the executable. Its main
+    // executable is asked for because the path of a packaged client's code object is the bundle
+    // directory (`CoreFlow.app`).
+    let canon_peer = extract_main_executable_from_sec_code(guest.0)
+        .ok_or_else(|| "cannot resolve the peer executable path".to_string())?;
     let fname = canon_peer
         .file_name()
         .and_then(|s| s.to_str())
@@ -490,4 +464,138 @@ fn verify_linux_peer_process(peer_uid: u32, peer_pid: Option<i32>) -> Result<(),
         "Linux peer client ({}) is not installed in a trusted system directory",
         target.display()
     ))
+}
+
+#[cfg(all(test, target_os = "macos"))]
+mod tests {
+    use std::process::{Command, Stdio};
+
+    use super::*;
+    use crate::launchd::{ADHOC_HARDENED_CODESIGN_ARGS, query_macos_file_cdhash};
+    use crate::platform::AuthorizedClientEntry;
+
+    /// Queries the live kernel `audit_token_t` of an owned child process via `task_name_for_pid` +
+    /// `task_info(TASK_AUDIT_TOKEN)` (works without root, special entitlements, or outbound sockets).
+    fn process_audit_token(pid: i32) -> [u32; 8] {
+        const TASK_AUDIT_TOKEN: i32 = 15;
+        unsafe extern "C" {
+            static mach_task_self_: u32;
+            fn task_name_for_pid(target_tport: u32, pid: i32, tn: *mut u32) -> i32;
+            fn task_info(
+                target_task: u32,
+                flavor: i32,
+                task_info_out: *mut u32,
+                task_info_out_cnt: *mut u32,
+            ) -> i32;
+            fn mach_port_deallocate(task: u32, name: u32) -> i32;
+        }
+
+        let mut task_name: u32 = 0;
+        let mut token = [0u32; 8];
+        let mut count: u32 = token.len() as u32;
+        unsafe {
+            let self_port = mach_task_self_;
+            let kr_name = task_name_for_pid(self_port, pid, &mut task_name);
+            assert_eq!(kr_name, 0, "task_name_for_pid({pid}) failed: {kr_name}");
+            let kr_info = task_info(task_name, TASK_AUDIT_TOKEN, token.as_mut_ptr(), &mut count);
+            let _ = mach_port_deallocate(self_port, task_name);
+            assert_eq!(kr_info, 0, "task_info(TASK_AUDIT_TOKEN) failed: {kr_info}");
+        }
+        assert_eq!(token[5] as i32, pid, "audit_token PID slot mismatch");
+        token
+    }
+
+    /// The packaged client runs from `CoreFlow.app`, where `SecCodeCopyPath` is the bundle
+    /// directory (`CoreFlow.app`) rather than the `coreflow-gui` Mach-O executable.
+    #[test]
+    fn test_macos_app_bundle_client_is_trusted_by_pinned_cdhash() {
+        let dir = tempfile::tempdir().unwrap();
+        let app = dir.path().join("CoreFlow.app");
+        let gui = app.join("Contents/MacOS/coreflow-gui");
+        fs::create_dir_all(gui.parent().unwrap()).unwrap();
+        fs::write(
+            app.join("Contents/Info.plist"),
+            include_str!("../../../platforms/macos/Info.plist"),
+        )
+        .unwrap();
+        fs::copy("/bin/sleep", &gui).unwrap();
+        let signed = Command::new("/usr/bin/codesign")
+            .args(ADHOC_HARDENED_CODESIGN_ARGS)
+            .arg(&app)
+            .status()
+            .unwrap();
+        assert!(signed.success(), "ad-hoc codesign of the app bundle failed");
+
+        let mut child = Command::new(&gui)
+            .arg("30")
+            .stdout(Stdio::null())
+            .stderr(Stdio::null())
+            .spawn()
+            .unwrap();
+        let token = process_audit_token(child.id() as i32);
+        let pinned = AuthorizedClientsManifest {
+            clients: vec![AuthorizedClientEntry {
+                canonical_path: gui.to_string_lossy().into_owned(),
+                sha256: String::new(),
+                cdhash: query_macos_file_cdhash(&gui),
+            }],
+            ..Default::default()
+        };
+        let pinned_verdict = verify_macos_peer_codesign_and_trust(&token, Some(&pinned));
+        let unpinned_verdict = verify_macos_peer_codesign_and_trust(
+            &token,
+            Some(&AuthorizedClientsManifest::default()),
+        );
+        let _ = child.kill();
+        let _ = child.wait();
+
+        assert_eq!(pinned_verdict, Ok(()));
+        // A root-owned temporary directory would satisfy the trusted-install-location anchor.
+        if unsafe { libc::geteuid() } != 0 {
+            let reason = unpinned_verdict.expect_err("an unpinned ad-hoc client must be refused");
+            assert!(reason.contains("pinned CDHash"), "{reason}");
+        }
+    }
+
+    #[test]
+    fn test_macos_app_bundle_non_coreflow_executable_is_rejected() {
+        let dir = tempfile::tempdir().unwrap();
+        let app = dir.path().join("Other.app");
+        let bin = app.join("Contents/MacOS/other-helper");
+        fs::create_dir_all(bin.parent().unwrap()).unwrap();
+        let plist = include_str!("../../../platforms/macos/Info.plist").replace(
+            "<string>coreflow-gui</string>",
+            "<string>other-helper</string>",
+        );
+        fs::write(app.join("Contents/Info.plist"), plist).unwrap();
+        fs::copy("/bin/sleep", &bin).unwrap();
+        let signed = Command::new("/usr/bin/codesign")
+            .args(ADHOC_HARDENED_CODESIGN_ARGS)
+            .arg(&app)
+            .status()
+            .unwrap();
+        assert!(signed.success(), "ad-hoc codesign of the app bundle failed");
+
+        let mut child = Command::new(&bin)
+            .arg("30")
+            .stdout(Stdio::null())
+            .stderr(Stdio::null())
+            .spawn()
+            .unwrap();
+        let token = process_audit_token(child.id() as i32);
+        let pinned = AuthorizedClientsManifest {
+            clients: vec![AuthorizedClientEntry {
+                canonical_path: bin.to_string_lossy().into_owned(),
+                sha256: String::new(),
+                cdhash: query_macos_file_cdhash(&bin),
+            }],
+            ..Default::default()
+        };
+        let verdict = verify_macos_peer_codesign_and_trust(&token, Some(&pinned));
+        let _ = child.kill();
+        let _ = child.wait();
+
+        let reason = verdict.expect_err("non-CoreFlow executable inside a bundle must be refused");
+        assert!(reason.contains("not a CoreFlow client"), "{reason}");
+    }
 }

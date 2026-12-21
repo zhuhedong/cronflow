@@ -628,6 +628,57 @@ pub fn extract_signature_flags_from_sec_code(code_ref: *const std::ffi::c_void) 
     }
 }
 
+/// Main executable (`kSecCodeInfoMainExecutable`) of a static or dynamic `SecCodeRef`. For an app
+/// bundle this is `<bundle>/Contents/MacOS/<CFBundleExecutable>`, whereas `SecCodeCopyPath` returns
+/// the bundle directory.
+#[cfg(target_os = "macos")]
+pub fn extract_main_executable_from_sec_code(code_ref: *const std::ffi::c_void) -> Option<PathBuf> {
+    use std::ffi::{OsString, c_void};
+    use std::os::unix::ffi::OsStringExt;
+    use std::ptr;
+
+    #[link(name = "Security", kind = "framework")]
+    unsafe extern "C" {
+        static kSecCodeInfoMainExecutable: *const c_void;
+        fn SecCodeCopySigningInformation(
+            code: *const c_void,
+            flags: u32,
+            information: *mut *const c_void,
+        ) -> i32;
+    }
+    #[link(name = "CoreFoundation", kind = "framework")]
+    unsafe extern "C" {
+        fn CFDictionaryGetValue(dict: *const c_void, key: *const c_void) -> *const c_void;
+        fn CFURLGetFileSystemRepresentation(
+            url: *const c_void,
+            resolve_against_base: u8,
+            buffer: *mut u8,
+            max_buf_len: isize,
+        ) -> u8;
+        fn CFRelease(cf: *const c_void);
+    }
+
+    if code_ref.is_null() {
+        return None;
+    }
+    unsafe {
+        let mut info: *const c_void = ptr::null();
+        if SecCodeCopySigningInformation(code_ref, 0, &mut info) != 0 || info.is_null() {
+            return None;
+        }
+        let url = CFDictionaryGetValue(info, kSecCodeInfoMainExecutable);
+        let mut buf = vec![0u8; 4096];
+        let ok = !url.is_null()
+            && CFURLGetFileSystemRepresentation(url, 1, buf.as_mut_ptr(), buf.len() as isize) != 0;
+        CFRelease(info);
+        if !ok {
+            return None;
+        }
+        buf.truncate(buf.iter().position(|&b| b == 0).unwrap_or(buf.len()));
+        Some(PathBuf::from(OsString::from_vec(buf)))
+    }
+}
+
 /// Static code-signature flags of an on-disk executable (`None` when unsigned).
 #[cfg(target_os = "macos")]
 pub fn query_macos_file_signature_flags(path: &Path) -> Option<u32> {

@@ -438,27 +438,52 @@ async fn connect_daemon(
     None
 }
 
-/// Serves commands offline for `wait`; returns `false` once the GUI has shut down.
+/// Outcome of an offline wait slice in `bridge_loop`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum OfflineWait {
+    /// Timer expired normally; proceed with normal backoff reconnect.
+    Continue,
+    /// Privileged daemon setup completed; clear any blocklist and reconnect immediately.
+    ReconnectNow,
+    /// GUI command channel closed; terminate bridge loop.
+    Shutdown,
+}
+
+/// Serves commands offline for `wait` unless interrupted by `reconnect_rx` or channel shutdown.
 async fn serve_offline_for(
     wait: Duration,
     cmd_rx: &flume::Receiver<GuiCommand>,
     msg_tx: &flume::Sender<BridgeMessage>,
-) -> bool {
+    reconnect_rx: &mut mpsc::Receiver<()>,
+    reconnect_tx: &mpsc::Sender<()>,
+    setup_in_flight: &Arc<AtomicBool>,
+) -> OfflineWait {
     let deadline = tokio::time::Instant::now() + wait;
     loop {
         let remaining = deadline.saturating_duration_since(tokio::time::Instant::now());
         if remaining.is_zero() {
-            return true;
+            return OfflineWait::Continue;
         }
-        match tokio::time::timeout(remaining, cmd_rx.recv_async()).await {
-            Ok(Ok(cmd)) => {
-                let tx = msg_tx.clone();
-                tokio::spawn(async move {
-                    handle_offline_command(cmd, &tx).await;
-                });
+        tokio::select! {
+            reconn = reconnect_rx.recv() => {
+                if reconn.is_some() {
+                    return OfflineWait::ReconnectNow;
+                }
             }
-            Ok(Err(_)) => return false,
-            Err(_) => return true,
+            recv_res = tokio::time::timeout(remaining, cmd_rx.recv_async()) => {
+                match recv_res {
+                    Ok(Ok(cmd)) => {
+                        let tx = msg_tx.clone();
+                        let reconn_tx = reconnect_tx.clone();
+                        let in_flight = Arc::clone(setup_in_flight);
+                        tokio::spawn(async move {
+                            handle_offline_command_with_setup(cmd, &tx, &reconn_tx, &in_flight).await;
+                        });
+                    }
+                    Ok(Err(_)) => return OfflineWait::Shutdown,
+                    Err(_) => return OfflineWait::Continue,
+                }
+            }
         }
     }
 }
@@ -474,16 +499,25 @@ async fn bridge_loop(
     // After the privileged daemon refuses this client (e.g. a rebuilt or upgraded GUI that was not
     // re-authorized), prefer the user-mode daemon for a while instead of hammering the root socket.
     let mut privileged_blocked_until: Option<tokio::time::Instant> = None;
+    let (reconnect_tx, mut reconnect_rx) = mpsc::channel::<()>(4);
+    let setup_in_flight = Arc::new(AtomicBool::new(false));
 
     loop {
         if cmd_rx.is_disconnected() || msg_tx.is_disconnected() {
             break;
         }
+        if reconnect_rx.try_recv().is_ok() {
+            while reconnect_rx.try_recv().is_ok() {}
+            autostart_attempted = false;
+            privileged_blocked_until = None;
+            backoff_secs = 1;
+        }
         let skip_privileged =
             privileged_blocked_until.is_some_and(|until| tokio::time::Instant::now() < until);
 
         let mut connection = connect_daemon(skip_privileged).await;
-        if connection.is_none() && !autostart_attempted {
+        if connection.is_none() && !autostart_attempted && !setup_in_flight.load(Ordering::Relaxed)
+        {
             autostart_attempted = true;
             let started =
                 tokio::task::spawn_blocking(crate::macos_integration::try_autostart_user_daemon)
@@ -508,8 +542,24 @@ async fn bridge_loop(
                 ));
             }
             // Responsive offline wait: dispatch commands immediately without waiting for backoff sleep.
-            if !serve_offline_for(Duration::from_secs(backoff_secs), &cmd_rx, &msg_tx).await {
-                return;
+            match serve_offline_for(
+                Duration::from_secs(backoff_secs),
+                &cmd_rx,
+                &msg_tx,
+                &mut reconnect_rx,
+                &reconnect_tx,
+                &setup_in_flight,
+            )
+            .await
+            {
+                OfflineWait::Shutdown => return,
+                OfflineWait::ReconnectNow => {
+                    autostart_attempted = false;
+                    privileged_blocked_until = None;
+                    backoff_secs = 1;
+                    continue;
+                }
+                OfflineWait::Continue => {}
             }
             backoff_secs = (backoff_secs + 1).min(5);
             continue;
@@ -522,6 +572,9 @@ async fn bridge_loop(
             dev_token,
             &cmd_rx,
             &msg_tx,
+            &mut reconnect_rx,
+            &reconnect_tx,
+            &setup_in_flight,
             &user_daemon_autostarted,
         )
         .await
@@ -547,10 +600,25 @@ async fn bridge_loop(
                     });
                 }
                 // Windows has a single pipe name shared by both daemon modes: wait before retrying.
-                if cfg!(windows)
-                    && !serve_offline_for(Duration::from_secs(30), &cmd_rx, &msg_tx).await
-                {
-                    return;
+                if cfg!(windows) {
+                    match serve_offline_for(
+                        Duration::from_secs(30),
+                        &cmd_rx,
+                        &msg_tx,
+                        &mut reconnect_rx,
+                        &reconnect_tx,
+                        &setup_in_flight,
+                    )
+                    .await
+                    {
+                        OfflineWait::Shutdown => return,
+                        OfflineWait::ReconnectNow => {
+                            autostart_attempted = false;
+                            privileged_blocked_until = None;
+                            backoff_secs = 1;
+                        }
+                        OfflineWait::Continue => {}
+                    }
                 }
                 continue;
             }
@@ -1106,11 +1174,15 @@ async fn handle_offline_command(cmd: GuiCommand, msg_tx: &flume::Sender<BridgeMe
             });
         }
         GuiCommand::SetupPrivilegedDaemon { install } => {
-            let res = tokio::task::spawn_blocking(move || {
-                crate::macos_integration::run_privileged_daemon_setup(install)
-            })
-            .await
-            .unwrap_or_else(|e| Err(format!("提权任务异常: {e}")));
+            let res =
+                tokio::task::spawn_blocking(move || setup_privileged_daemon_and_wait(install))
+                    .await
+                    .unwrap_or_else(|e| {
+                        Err(coreflow_ir::trf!(
+                            "提权任务异常: {e}",
+                            "Privilege elevation task failed: {e}"
+                        ))
+                    });
             match res {
                 Ok(msg) => {
                     let _ = msg_tx.send(BridgeMessage::Notice {
@@ -1444,11 +1516,15 @@ async fn fetch_subscription_locally(
     }
 }
 
+#[allow(clippy::too_many_arguments)]
 async fn run_connected_session<S>(
     stream: S,
     dev_token: Option<String>,
     cmd_rx: &flume::Receiver<GuiCommand>,
     msg_tx: &flume::Sender<BridgeMessage>,
+    reconnect_rx: &mut mpsc::Receiver<()>,
+    reconnect_tx: &mpsc::Sender<()>,
+    setup_in_flight: &Arc<AtomicBool>,
     user_daemon_autostarted: &Arc<AtomicBool>,
 ) -> anyhow::Result<SessionExit>
 where
@@ -1460,7 +1536,6 @@ where
     let framed = Framed::new(stream, codec);
     let (mut sink, mut source) = framed.split::<tokio_util::bytes::Bytes>();
     let (out_tx, mut out_rx) = mpsc::channel::<IpcFrame>(64);
-    let (reconnect_tx, mut reconnect_rx) = mpsc::channel::<()>(2);
 
     let writer = tokio::spawn(async move {
         while let Some(frame) = out_rx.recv().await {
@@ -1704,52 +1779,16 @@ where
                     }
                     GuiCommand::SetupPrivilegedDaemon { install } => {
                         pending_reload = None;
-                        let out_tx_c = out_tx.clone();
-                        let msg_tx_c = msg_tx.clone();
-                        let reconn_c = reconnect_tx.clone();
-                        let was_unprivileged = !session_is_privileged;
-                        let autostarted_c = user_daemon_autostarted.clone();
-                        tokio::spawn(async move {
-                            // Cleanly stop any active proxy BEFORE both install and uninstall!
-                            let _ = send_req(&out_tx_c, IpcRequest::ProxyStop).await;
-                            if install && was_unprivileged {
-                                // Shut down the user-mode sidecar so it does not stay orphaned after root daemon starts.
-                                let _ = send_req(&out_tx_c, IpcRequest::DaemonShutdown).await;
-                                autostarted_c.store(false, Ordering::Relaxed);
-                            }
-                            tokio::time::sleep(Duration::from_millis(400)).await;
-
-                            let res = tokio::task::spawn_blocking(move || {
-                                crate::macos_integration::run_privileged_daemon_setup(install)
-                            })
-                            .await
-                            .unwrap_or_else(|e| Err(format!("提权任务异常: {e}")));
-                            match res {
-                                Ok(msg) => {
-                                    #[cfg(unix)]
-                                    if install {
-                                        let root_sock = PathBuf::from(DEFAULT_MACOS_SOCKET_PATH);
-                                        for _ in 0..20 {
-                                            if root_sock.exists() {
-                                                break;
-                                            }
-                                            tokio::time::sleep(Duration::from_millis(200)).await;
-                                        }
-                                    }
-                                    let _ = msg_tx_c.send(BridgeMessage::Notice {
-                                        message: msg,
-                                        is_error: false,
-                                    });
-                                    let _ = reconn_c.send(()).await;
-                                }
-                                Err(err) => {
-                                    let _ = msg_tx_c.send(BridgeMessage::Notice {
-                                        message: err,
-                                        is_error: true,
-                                    });
-                                }
-                            }
-                        });
+                        tokio::spawn(switch_privileged_daemon(
+                            install,
+                            !session_is_privileged,
+                            out_tx.clone(),
+                            msg_tx.clone(),
+                            reconnect_tx.clone(),
+                            Arc::clone(setup_in_flight),
+                            user_daemon_autostarted.clone(),
+                            setup_privileged_daemon_and_wait,
+                        ));
                     }
                     GuiCommand::SubscribeTelemetry {
                         enable_logs,
@@ -1888,6 +1927,124 @@ where
     Ok(exit_reason)
 }
 
+struct AtomicFlagResetGuard(Arc<AtomicBool>);
+
+impl Drop for AtomicFlagResetGuard {
+    fn drop(&mut self) {
+        self.0.store(false, Ordering::Relaxed);
+    }
+}
+
+async fn handle_offline_command_with_setup(
+    cmd: GuiCommand,
+    msg_tx: &flume::Sender<BridgeMessage>,
+    reconnect_tx: &mpsc::Sender<()>,
+    setup_in_flight: &Arc<AtomicBool>,
+) {
+    if let GuiCommand::SetupPrivilegedDaemon { install } = cmd {
+        setup_in_flight.store(install, Ordering::Relaxed);
+        let guard = AtomicFlagResetGuard(Arc::clone(setup_in_flight));
+        let res = tokio::task::spawn_blocking(move || setup_privileged_daemon_and_wait(install))
+            .await
+            .unwrap_or_else(|e| {
+                Err(coreflow_ir::trf!(
+                    "提权任务异常: {e}",
+                    "Privilege elevation task failed: {e}"
+                ))
+            });
+        drop(guard);
+        match res {
+            Ok(msg) => {
+                let _ = msg_tx.send(BridgeMessage::Notice {
+                    message: msg,
+                    is_error: false,
+                });
+                let _ = reconnect_tx.send(()).await;
+            }
+            Err(err) => {
+                let _ = msg_tx.send(BridgeMessage::Notice {
+                    message: err,
+                    is_error: true,
+                });
+            }
+        }
+        return;
+    }
+    handle_offline_command(cmd, msg_tx).await;
+}
+
+/// Runs the elevated (un)install and, after an install, waits up to 4 s for the privileged daemon
+/// socket.
+fn setup_privileged_daemon_and_wait(install: bool) -> Result<String, String> {
+    let msg = crate::macos_integration::run_privileged_daemon_setup(install)?;
+    #[cfg(unix)]
+    if install {
+        let root_sock = Path::new(DEFAULT_MACOS_SOCKET_PATH);
+        let linux_sock = Path::new("/run/coreflow/service.sock");
+        for _ in 0..20 {
+            if root_sock.exists() || linux_sock.exists() {
+                break;
+            }
+            std::thread::sleep(Duration::from_millis(200));
+        }
+    }
+    Ok(msg)
+}
+
+/// Elevated install / uninstall of the system daemon, requested from a connected session.
+#[allow(clippy::too_many_arguments)]
+async fn switch_privileged_daemon(
+    install: bool,
+    was_unprivileged: bool,
+    out_tx: mpsc::Sender<IpcFrame>,
+    msg_tx: flume::Sender<BridgeMessage>,
+    reconnect_tx: mpsc::Sender<()>,
+    setup_in_flight: Arc<AtomicBool>,
+    user_daemon_autostarted: Arc<AtomicBool>,
+    setup: impl FnOnce(bool) -> Result<String, String> + Send + 'static,
+) {
+    setup_in_flight.store(install, Ordering::Relaxed);
+    let guard = AtomicFlagResetGuard(setup_in_flight);
+
+    // Cleanly stop any active proxy BEFORE both install and uninstall, while keeping any
+    // user-mode daemon alive until the elevation prompt actually succeeds.
+    let _ = send_req(&out_tx, IpcRequest::ProxyStop).await;
+    tokio::time::sleep(Duration::from_millis(400)).await;
+
+    let res = tokio::task::spawn_blocking(move || setup(install))
+        .await
+        .unwrap_or_else(|e| {
+            Err(coreflow_ir::trf!(
+                "提权任务异常: {e}",
+                "Privilege elevation task failed: {e}"
+            ))
+        });
+    drop(guard);
+
+    match res {
+        Ok(msg) => {
+            if install && was_unprivileged {
+                // Retire the user-mode sidecar only after the privileged daemon is installed, and
+                // wait for the session writer to close once it exits so `DaemonShutdown` is flushed.
+                user_daemon_autostarted.store(false, Ordering::Relaxed);
+                let _ = send_req(&out_tx, IpcRequest::DaemonShutdown).await;
+                let _ = tokio::time::timeout(Duration::from_secs(2), out_tx.closed()).await;
+            }
+            let _ = msg_tx.send(BridgeMessage::Notice {
+                message: msg,
+                is_error: false,
+            });
+            let _ = reconnect_tx.send(()).await;
+        }
+        Err(err) => {
+            let _ = msg_tx.send(BridgeMessage::Notice {
+                message: err,
+                is_error: true,
+            });
+        }
+    }
+}
+
 fn running_proxy_port(st: &ServiceStatus) -> Option<u16> {
     (st.state == coreflow_ir::ProxyRunState::Running && st.mixed_port > 0).then_some(st.mixed_port)
 }
@@ -1971,5 +2128,171 @@ fn dispatch_response(
             let _ = msg_tx.send(BridgeMessage::AppUpdateChecked(status));
         }
         _ => {}
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn drain_requests(rx: &mut mpsc::Receiver<IpcFrame>) -> Vec<String> {
+        let mut methods = Vec::new();
+        while let Ok(frame) = rx.try_recv() {
+            if let IpcFrame::Request { payload, .. } = frame {
+                let json = serde_json::to_value(&payload).unwrap();
+                methods.push(json["method"].as_str().unwrap().to_string());
+            }
+        }
+        methods
+    }
+
+    /// The user-mode daemon has to serve the session while the authorization dialog is open:
+    /// retiring it earlier ends the session, the bridge respawns it, and the reconnect that should
+    /// move the client onto the privileged daemon reaches a session that no longer exists.
+    #[tokio::test]
+    async fn test_privileged_install_retires_user_daemon_only_after_setup_succeeds() {
+        let (out_tx, out_rx) = mpsc::channel::<IpcFrame>(8);
+        let out_rx = Arc::new(tokio::sync::Mutex::new(out_rx));
+        let (msg_tx, msg_rx) = flume::unbounded();
+        let (reconnect_tx, mut reconnect_rx) = mpsc::channel::<()>(2);
+        let autostarted = Arc::new(AtomicBool::new(true));
+        let setup_in_flight = Arc::new(AtomicBool::new(false));
+        let (before_tx, before_rx) = flume::bounded(1);
+
+        let rx_in_setup = Arc::clone(&out_rx);
+        let in_flight_check = Arc::clone(&setup_in_flight);
+        let task = tokio::spawn(switch_privileged_daemon(
+            true,
+            true,
+            out_tx,
+            msg_tx,
+            reconnect_tx,
+            Arc::clone(&setup_in_flight),
+            Arc::clone(&autostarted),
+            move |install| {
+                assert!(install);
+                assert!(in_flight_check.load(Ordering::Relaxed));
+                let _ = before_tx.send(drain_requests(&mut rx_in_setup.blocking_lock()));
+                Ok("installed".to_string())
+            },
+        ));
+
+        let before_setup = before_rx.recv_async().await.unwrap();
+        assert_eq!(before_setup, ["proxy_stop"]);
+        assert!(reconnect_rx.try_recv().is_err());
+
+        // The daemon acts on the shutdown request and its exit closes the session.
+        let mut rx = out_rx.lock().await;
+        let frame = tokio::time::timeout(Duration::from_secs(5), rx.recv())
+            .await
+            .unwrap();
+        assert!(matches!(
+            frame,
+            Some(IpcFrame::Request {
+                payload: IpcRequest::DaemonShutdown,
+                ..
+            })
+        ));
+        rx.close();
+        drop(rx);
+
+        task.await.unwrap();
+        assert!(!setup_in_flight.load(Ordering::Relaxed));
+        assert!(!autostarted.load(Ordering::Relaxed));
+        assert!(reconnect_rx.try_recv().is_ok());
+        assert!(matches!(
+            msg_rx.try_recv(),
+            Ok(BridgeMessage::Notice {
+                is_error: false,
+                ..
+            })
+        ));
+    }
+
+    #[tokio::test]
+    async fn test_cancelled_privileged_install_keeps_the_user_daemon() {
+        let (out_tx, mut out_rx) = mpsc::channel::<IpcFrame>(8);
+        let (msg_tx, msg_rx) = flume::unbounded();
+        let (reconnect_tx, mut reconnect_rx) = mpsc::channel::<()>(2);
+        let setup_in_flight = Arc::new(AtomicBool::new(false));
+        let autostarted = Arc::new(AtomicBool::new(true));
+
+        switch_privileged_daemon(
+            true,
+            true,
+            out_tx,
+            msg_tx,
+            reconnect_tx,
+            Arc::clone(&setup_in_flight),
+            Arc::clone(&autostarted),
+            |_| Err("已取消管理员授权".to_string()),
+        )
+        .await;
+
+        assert_eq!(drain_requests(&mut out_rx), ["proxy_stop"]);
+        assert!(!setup_in_flight.load(Ordering::Relaxed));
+        assert!(reconnect_rx.try_recv().is_err());
+        assert!(autostarted.load(Ordering::Relaxed));
+        assert!(matches!(
+            msg_rx.try_recv(),
+            Ok(BridgeMessage::Notice { is_error: true, .. })
+        ));
+    }
+
+    #[tokio::test]
+    async fn test_privileged_reinstall_from_privileged_session_skips_daemon_shutdown() {
+        let (out_tx, mut out_rx) = mpsc::channel::<IpcFrame>(8);
+        let (msg_tx, msg_rx) = flume::unbounded();
+        let (reconnect_tx, mut reconnect_rx) = mpsc::channel::<()>(2);
+        let setup_in_flight = Arc::new(AtomicBool::new(false));
+        let autostarted = Arc::new(AtomicBool::new(false));
+
+        switch_privileged_daemon(
+            true,
+            false,
+            out_tx,
+            msg_tx,
+            reconnect_tx,
+            Arc::clone(&setup_in_flight),
+            Arc::clone(&autostarted),
+            |install| {
+                assert!(install);
+                Ok("upgraded".to_string())
+            },
+        )
+        .await;
+
+        assert_eq!(drain_requests(&mut out_rx), ["proxy_stop"]);
+        assert!(!setup_in_flight.load(Ordering::Relaxed));
+        assert!(reconnect_rx.try_recv().is_ok());
+        assert!(matches!(
+            msg_rx.try_recv(),
+            Ok(BridgeMessage::Notice {
+                is_error: false,
+                ..
+            })
+        ));
+    }
+
+    #[tokio::test]
+    async fn test_serve_offline_for_wakes_immediately_on_reconnect_signal() {
+        let (_cmd_tx, cmd_rx) = flume::unbounded::<GuiCommand>();
+        let (msg_tx, _msg_rx) = flume::unbounded::<BridgeMessage>();
+        let (reconnect_tx, mut reconnect_rx) = mpsc::channel::<()>(2);
+        let setup_in_flight = Arc::new(AtomicBool::new(false));
+
+        reconnect_tx.send(()).await.unwrap();
+        let started = tokio::time::Instant::now();
+        let outcome = serve_offline_for(
+            Duration::from_secs(30),
+            &cmd_rx,
+            &msg_tx,
+            &mut reconnect_rx,
+            &reconnect_tx,
+            &setup_in_flight,
+        )
+        .await;
+        assert_eq!(outcome, OfflineWait::ReconnectNow);
+        assert!(started.elapsed() < Duration::from_secs(1));
     }
 }
