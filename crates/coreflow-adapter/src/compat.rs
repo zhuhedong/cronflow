@@ -1,9 +1,16 @@
 use std::collections::{HashMap, HashSet};
 
 use coreflow_ir::{
-    CompatDiagnostic, CoreKind, DiagnosticSeverity, EngineMode, GroupId, NodeId, OutboundTarget,
-    ProtocolConfig, ProtocolKind, ProxyGroup, ProxyGroupKind, RuleProvider, StandaloneNode,
-    TrafficRuleKind, TransportSettings, UnifiedIrBundle, normalize_ruleset_format,
+    ChainId, CompatDiagnostic, CoreKind, DiagnosticSeverity, EngineMode, GroupId, NodeId,
+    OutboundTarget, ProtocolConfig, ProtocolKind, ProxyChain, ProxyGroup, ProxyGroupKind,
+    RoutingMode, RuleProvider, StandaloneNode, TrafficRuleKind, TransportSettings, UnifiedIrBundle,
+    node_is_tcp_only_relay, node_requires_udp_dial, normalize_ruleset_format,
+};
+
+use crate::compiler::{
+    GroupDefaultDisposition, active_default_outbound_sub_id, collect_group_compatible_nodes,
+    is_traffic_rule_active_for_default_sub, resolve_group_default_disposition,
+    should_redirect_sub_group_rule,
 };
 
 /// Returns whether a standalone node can be natively compiled into `target_core` without
@@ -99,20 +106,191 @@ pub fn is_singbox_supported_rule_provider(provider: &RuleProvider) -> bool {
     normalize_ruleset_format(&provider.format, hint) == Some("srs")
 }
 
-/// Collects the set of `NodeId`s whose incompatibility must block compilation (`Error`) rather than
-/// gracefully skipping with a `Warning`:
-/// - Direct `OutboundTarget::Node` in `default_outbound`, enabled `AppRule`s, or enabled `TrafficRule`s
-/// - Any hop inside a `ProxyChain`
-/// - Explicit `ProxyGroup.selected == Some(Node(id))` on a referenced group
-/// - Every member of a referenced `ProxyGroup` that has 0 compatible alternative members
-pub fn collect_blocking_referenced_nodes(
+#[derive(Debug, Clone)]
+pub(crate) enum DialerValidationIssue {
+    Cycle,
+    InvalidTargetKind,
+    MissingTarget(String),
+    XrayWireGuardUnsupported,
+    TargetIncompatible(String, Option<CoreKind>),
+    TransportMismatch {
+        relay_name: String,
+        relay_proto: String,
+    },
+}
+
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn validate_node_dialer(
+    node: &StandaloneNode,
+    target_core: CoreKind,
+    node_map: &HashMap<NodeId, &StandaloneNode>,
+    group_map: &HashMap<GroupId, &ProxyGroup>,
+    chain_map: &HashMap<ChainId, &ProxyChain>,
+    resolved_group_nodes: &HashMap<GroupId, Vec<NodeId>>,
+    core_compatible_nodes: &HashSet<NodeId>,
+    valid_chain_ids: &HashSet<ChainId>,
+    group_dispositions: &HashMap<GroupId, GroupDefaultDisposition>,
+) -> Option<DialerValidationIssue> {
+    let dialer = node.dial_opts.dialer.as_ref()?;
+
+    if target_core == CoreKind::Xray && matches!(node.protocol, ProtocolConfig::WireGuard(_)) {
+        return Some(DialerValidationIssue::XrayWireGuardUnsupported);
+    }
+
+    // Detect node -> node dialer cycles
+    if let &OutboundTarget::Node(mut cur) = dialer {
+        if cur == node.id {
+            return Some(DialerValidationIssue::Cycle);
+        }
+        let mut seen = HashSet::new();
+        seen.insert(node.id);
+        while seen.insert(cur) {
+            if let Some(next_node) = node_map.get(&cur)
+                && let Some(OutboundTarget::Node(next_id)) = next_node.dial_opts.dialer
+            {
+                if next_id == node.id {
+                    return Some(DialerValidationIssue::Cycle);
+                }
+                cur = next_id;
+            } else {
+                break;
+            }
+        }
+    }
+
+    let rec_for_node = |n: &StandaloneNode| -> CoreKind {
+        if matches!(
+            n.protocol_kind(),
+            ProtocolKind::Ssr | ProtocolKind::Snell | ProtocolKind::Mieru
+        ) {
+            CoreKind::Mihomo
+        } else if node_uses_xhttp(n) {
+            CoreKind::Xray
+        } else {
+            CoreKind::SingBox
+        }
+    };
+
+    match dialer {
+        OutboundTarget::Direct | OutboundTarget::Block | OutboundTarget::DefaultOutbound => {
+            Some(DialerValidationIssue::InvalidTargetKind)
+        }
+        OutboundTarget::Node(dn_id) => {
+            let Some(dnode) = node_map.get(dn_id) else {
+                return Some(DialerValidationIssue::MissingTarget(dn_id.to_string()));
+            };
+            if !core_compatible_nodes.contains(dn_id) {
+                return Some(DialerValidationIssue::TargetIncompatible(
+                    dnode.name.clone(),
+                    Some(rec_for_node(dnode)),
+                ));
+            }
+            if node_is_tcp_only_relay(dnode) && node_requires_udp_dial(node) {
+                return Some(DialerValidationIssue::TransportMismatch {
+                    relay_name: dnode.name.clone(),
+                    relay_proto: dnode.protocol_kind().display_name().to_string(),
+                });
+            }
+            None
+        }
+        OutboundTarget::Chain(dc_id) => {
+            let Some(dchain) = chain_map.get(dc_id) else {
+                return Some(DialerValidationIssue::MissingTarget(dc_id.to_string()));
+            };
+            if dchain.contains_node(&node.id) {
+                return Some(DialerValidationIssue::Cycle);
+            }
+            if !valid_chain_ids.contains(dc_id) {
+                return Some(DialerValidationIssue::TargetIncompatible(
+                    dchain.name.clone(),
+                    Some(CoreKind::SingBox),
+                ));
+            }
+            None
+        }
+        OutboundTarget::Group(dg_id) => {
+            let Some(dgrp) = group_map.get(dg_id) else {
+                return Some(DialerValidationIssue::MissingTarget(dg_id.to_string()));
+            };
+            if resolved_group_nodes
+                .get(dg_id)
+                .is_some_and(|m| m.contains(&node.id))
+            {
+                return Some(DialerValidationIssue::Cycle);
+            }
+            let disp = group_dispositions
+                .get(dg_id)
+                .copied()
+                .unwrap_or(GroupDefaultDisposition::Direct);
+            let proxy_nodes = collect_group_compatible_nodes(
+                *dg_id,
+                group_map,
+                resolved_group_nodes,
+                core_compatible_nodes,
+            );
+            let has_valid_chain = dgrp.chains.iter().any(|cid| valid_chain_ids.contains(cid));
+            let unusable = if target_core == CoreKind::Xray {
+                // On Xray, a group statically resolves to a single outbound; dialing `Direct` or
+                // `Block` would either fail or bypass the intended relay.
+                disp != GroupDefaultDisposition::Proxy
+                    || (proxy_nodes.is_empty() && !has_valid_chain)
+            } else {
+                disp == GroupDefaultDisposition::Block
+                    || (proxy_nodes.is_empty() && !has_valid_chain && !dgrp.include_direct)
+            };
+            if unusable {
+                return Some(DialerValidationIssue::TargetIncompatible(
+                    dgrp.name.clone(),
+                    Some(CoreKind::SingBox),
+                ));
+            }
+            None
+        }
+    }
+}
+
+/// Computes `(blocking_nodes, reachable_chains, reachable_groups)` strictly scoped to entities
+/// reachable in `bundle.runtime.routing_mode` across enabled subscriptions.
+pub(crate) fn collect_reachable_entities(
     bundle: &UnifiedIrBundle,
     target_core: CoreKind,
     resolved_group_nodes: &HashMap<GroupId, Vec<NodeId>>,
-    compatible_node_ids: &HashSet<NodeId>,
-) -> HashSet<NodeId> {
-    let mut hard_nodes = HashSet::new();
-    let mut ref_groups = HashSet::new();
+    usable_node_ids: &HashSet<NodeId>,
+    valid_chain_ids: &HashSet<ChainId>,
+) -> (HashSet<NodeId>, HashSet<ChainId>, HashSet<GroupId>) {
+    let mut hard_nodes: HashSet<NodeId> = HashSet::new();
+    let mut ref_chains: HashSet<ChainId> = HashSet::new();
+    let mut ref_groups: HashSet<GroupId> = HashSet::new();
+
+    if bundle.runtime.routing_mode == RoutingMode::Direct {
+        return (hard_nodes, ref_chains, ref_groups);
+    }
+
+    let node_map: HashMap<NodeId, &StandaloneNode> =
+        bundle.nodes.iter().map(|n| (n.id, n)).collect();
+    let group_map: HashMap<GroupId, &ProxyGroup> =
+        bundle.proxy_groups.iter().map(|g| (g.id, g)).collect();
+    let chain_map: HashMap<ChainId, &ProxyChain> =
+        bundle.chains.iter().map(|c| (c.id, c)).collect();
+
+    let group_dispositions: HashMap<GroupId, GroupDefaultDisposition> = bundle
+        .proxy_groups
+        .iter()
+        .map(|g| {
+            let mut vis = HashSet::new();
+            (
+                g.id,
+                resolve_group_default_disposition(
+                    g.id,
+                    &group_map,
+                    resolved_group_nodes,
+                    usable_node_ids,
+                    valid_chain_ids,
+                    &mut vis,
+                ),
+            )
+        })
+        .collect();
 
     let mut visit_target = |t: &OutboundTarget| match t {
         OutboundTarget::Node(nid) => {
@@ -121,80 +299,285 @@ pub fn collect_blocking_referenced_nodes(
         OutboundTarget::Group(gid) => {
             ref_groups.insert(*gid);
         }
+        OutboundTarget::Chain(cid) => {
+            ref_chains.insert(*cid);
+        }
+        OutboundTarget::DefaultOutbound => match &bundle.runtime.default_outbound {
+            OutboundTarget::Node(nid) => {
+                hard_nodes.insert(*nid);
+            }
+            OutboundTarget::Group(gid) => {
+                ref_groups.insert(*gid);
+            }
+            OutboundTarget::Chain(cid) => {
+                ref_chains.insert(*cid);
+            }
+            _ => {}
+        },
         _ => {}
     };
 
-    visit_target(&bundle.runtime.default_outbound);
-    for r in bundle.app_rules.iter().filter(|r| r.enabled) {
-        visit_target(&r.target);
-    }
-    for r in bundle.traffic_rules.iter().filter(|r| r.enabled) {
-        visit_target(&r.target);
-    }
-    for chain in &bundle.chains {
-        hard_nodes.extend(chain.hops.iter().copied());
-    }
-
-    // Transitively expand referenced sub_groups
-    let group_map: HashMap<GroupId, &ProxyGroup> =
-        bundle.proxy_groups.iter().map(|g| (g.id, g)).collect();
-    let mut queue: Vec<GroupId> = ref_groups.iter().copied().collect();
-    while let Some(gid) = queue.pop() {
-        if let Some(grp) = group_map.get(&gid) {
-            if let Some(OutboundTarget::Node(sel_nid)) = &grp.selected {
-                hard_nodes.insert(*sel_nid);
-            } else if let Some(OutboundTarget::Group(sel_gid)) = &grp.selected
-                && ref_groups.insert(*sel_gid)
-            {
-                queue.push(*sel_gid);
+    match bundle.runtime.routing_mode {
+        RoutingMode::Direct => return (hard_nodes, ref_chains, ref_groups),
+        RoutingMode::Global => {
+            visit_target(&bundle.runtime.default_outbound);
+        }
+        RoutingMode::Rule => {
+            let any_app_uses_default = bundle
+                .app_rules
+                .iter()
+                .any(|r| r.enabled && r.target == OutboundTarget::DefaultOutbound);
+            if !bundle.runtime.app_whitelist_only || any_app_uses_default {
+                visit_target(&bundle.runtime.default_outbound);
             }
-            for child in &grp.sub_groups {
-                if ref_groups.insert(*child) {
-                    queue.push(*child);
+            for r in bundle.app_rules.iter().filter(|r| r.enabled) {
+                visit_target(&r.target);
+            }
+            if !bundle.runtime.app_whitelist_only {
+                let active_default_sub = active_default_outbound_sub_id(bundle);
+                for r in bundle
+                    .traffic_rules
+                    .iter()
+                    .filter(|r| is_traffic_rule_active_for_default_sub(r, active_default_sub))
+                {
+                    if should_redirect_sub_group_rule(
+                        &bundle.runtime.default_outbound,
+                        r,
+                        &group_map,
+                        &group_dispositions,
+                    ) {
+                        visit_target(&bundle.runtime.default_outbound);
+                    } else {
+                        visit_target(&r.target);
+                    }
                 }
             }
         }
     }
 
-    // If a referenced group has >=1 resolved member(s) and NONE of them are compatible,
-    // mark those members blocking so the user gets an explicit Error instead of silent Direct fallback.
-    for gid in &ref_groups {
-        if let Some(grp) = group_map.get(gid)
-            && let Some(members) = resolved_group_nodes.get(gid)
-            && !members.is_empty()
-            && !grp.include_direct
-            && !grp.include_reject
-            && !members.iter().any(|mid| compatible_node_ids.contains(mid))
-        {
-            hard_nodes.extend(members.iter().copied());
+    // Fixed-point transitive expansion across groups, chains, and `node.dial_opts.dialer`.
+    loop {
+        let prev_counts = (hard_nodes.len(), ref_chains.len(), ref_groups.len());
+
+        let cur_groups: Vec<GroupId> = ref_groups.iter().copied().collect();
+        for gid in cur_groups {
+            let Some(grp) = group_map.get(&gid) else {
+                continue;
+            };
+            if let Some(sel) = &grp.selected {
+                match sel {
+                    OutboundTarget::Node(sel_nid) => {
+                        hard_nodes.insert(*sel_nid);
+                    }
+                    OutboundTarget::Group(sel_gid) => {
+                        ref_groups.insert(*sel_gid);
+                    }
+                    OutboundTarget::Chain(sel_cid) => {
+                        ref_chains.insert(*sel_cid);
+                    }
+                    _ => {}
+                }
+            }
+            for child in &grp.sub_groups {
+                ref_groups.insert(*child);
+            }
+
+            let members = resolved_group_nodes.get(&gid);
+            let has_usable_node =
+                members.is_some_and(|m| m.iter().any(|mid| usable_node_ids.contains(mid)));
+            let has_valid_chain = grp.chains.iter().any(|cid| valid_chain_ids.contains(cid));
+            let has_valid_sub = grp.sub_groups.iter().any(|sg| {
+                group_dispositions
+                    .get(sg)
+                    .is_some_and(|d| *d == GroupDefaultDisposition::Proxy)
+                    || group_map
+                        .get(sg)
+                        .is_some_and(|cg| cg.include_direct || cg.include_reject)
+            });
+
+            if let Some(OutboundTarget::Chain(first_cid)) = grp.effective_ordered_entries().first()
+                && grp.selected.is_none()
+                && !has_usable_node
+                && !grp.include_direct
+                && !grp.include_reject
+            {
+                ref_chains.insert(*first_cid);
+            }
+
+            if !has_usable_node
+                && !has_valid_chain
+                && !has_valid_sub
+                && !grp.include_direct
+                && !grp.include_reject
+            {
+                if let Some(m) = members {
+                    hard_nodes.extend(m.iter().copied());
+                }
+                ref_chains.extend(grp.chains.iter().copied());
+            }
+        }
+
+        let cur_chains: Vec<ChainId> = ref_chains.iter().copied().collect();
+        for cid in cur_chains {
+            if let Some(chain) = chain_map.get(&cid) {
+                for hop in chain.effective_hop_targets() {
+                    match hop {
+                        OutboundTarget::Node(nid) => {
+                            hard_nodes.insert(nid);
+                        }
+                        OutboundTarget::Group(gid) => {
+                            ref_groups.insert(gid);
+                        }
+                        _ => {}
+                    }
+                }
+            }
+        }
+
+        let cur_nodes: Vec<NodeId> = hard_nodes.iter().copied().collect();
+        for nid in cur_nodes {
+            if let Some(node) = node_map.get(&nid)
+                && let Some(dialer) = &node.dial_opts.dialer
+            {
+                match dialer {
+                    OutboundTarget::Node(dn) => {
+                        hard_nodes.insert(*dn);
+                    }
+                    OutboundTarget::Group(dg) => {
+                        ref_groups.insert(*dg);
+                    }
+                    OutboundTarget::Chain(dc) => {
+                        ref_chains.insert(*dc);
+                    }
+                    _ => {}
+                }
+            }
+        }
+
+        if (hard_nodes.len(), ref_chains.len(), ref_groups.len()) == prev_counts {
+            break;
         }
     }
 
-    // If the entire non-empty node pool has 0 compatible nodes for `target_core`, or no explicit
-    // routing target (`default_outbound`, rules, chains) has been configured yet (raw capability check),
-    // treat incompatible nodes as blocking.
-    let unconfigured_routing = hard_nodes.is_empty()
-        && ref_groups.is_empty()
-        && bundle.runtime.routing_mode != coreflow_ir::RoutingMode::Direct;
-    if !bundle.nodes.is_empty() && (compatible_node_ids.is_empty() || unconfigured_routing) {
+    // Raw capability check when routing has not been configured yet at all
+    // (`default_outbound == Direct` and zero rules/groups/chains).
+    let unconfigured_routing = bundle.runtime.default_outbound == OutboundTarget::Direct
+        && bundle.app_rules.is_empty()
+        && bundle.traffic_rules.is_empty()
+        && bundle.proxy_groups.is_empty()
+        && bundle.chains.is_empty();
+    if !bundle.nodes.is_empty() && unconfigured_routing {
         for n in &bundle.nodes {
-            if !is_node_compatible_with_core(n, target_core) {
+            if !usable_node_ids.contains(&n.id) || !is_node_compatible_with_core(n, target_core) {
                 hard_nodes.insert(n.id);
             }
         }
     }
 
-    hard_nodes
+    (hard_nodes, ref_chains, ref_groups)
+}
+
+/// Collects the set of `NodeId`s whose incompatibility must block compilation (`Error`) rather than
+/// gracefully skipping with a `Warning`.
+pub fn collect_blocking_referenced_nodes(
+    bundle: &UnifiedIrBundle,
+    target_core: CoreKind,
+    resolved_group_nodes: &HashMap<GroupId, Vec<NodeId>>,
+    compatible_node_ids: &HashSet<NodeId>,
+) -> HashSet<NodeId> {
+    let active = bundle.without_disabled_subscriptions();
+    let node_map: HashMap<NodeId, &StandaloneNode> =
+        active.nodes.iter().map(|n| (n.id, n)).collect();
+    let group_map: HashMap<GroupId, &ProxyGroup> =
+        active.proxy_groups.iter().map(|g| (g.id, g)).collect();
+    let chain_map: HashMap<ChainId, &ProxyChain> =
+        active.chains.iter().map(|c| (c.id, c)).collect();
+
+    let valid_chain_ids: HashSet<ChainId> = active
+        .chains
+        .iter()
+        .filter(|c| {
+            c.validate_ref(&node_map).is_ok()
+                && c.effective_hop_targets().iter().all(|t| match t {
+                    OutboundTarget::Node(nid) => compatible_node_ids.contains(nid),
+                    OutboundTarget::Group(gid) => !collect_group_compatible_nodes(
+                        *gid,
+                        &group_map,
+                        resolved_group_nodes,
+                        compatible_node_ids,
+                    )
+                    .is_empty(),
+                    _ => false,
+                })
+        })
+        .map(|c| c.id)
+        .collect();
+
+    let prelim_dispositions: HashMap<GroupId, GroupDefaultDisposition> = active
+        .proxy_groups
+        .iter()
+        .map(|g| {
+            let mut vis = HashSet::new();
+            (
+                g.id,
+                resolve_group_default_disposition(
+                    g.id,
+                    &group_map,
+                    resolved_group_nodes,
+                    compatible_node_ids,
+                    &valid_chain_ids,
+                    &mut vis,
+                ),
+            )
+        })
+        .collect();
+
+    let usable_node_ids: HashSet<NodeId> = active
+        .nodes
+        .iter()
+        .filter(|n| {
+            compatible_node_ids.contains(&n.id)
+                && validate_node_dialer(
+                    n,
+                    target_core,
+                    &node_map,
+                    &group_map,
+                    &chain_map,
+                    resolved_group_nodes,
+                    compatible_node_ids,
+                    &valid_chain_ids,
+                    &prelim_dispositions,
+                )
+                .is_none()
+        })
+        .map(|n| n.id)
+        .collect();
+
+    collect_reachable_entities(
+        &active,
+        target_core,
+        resolved_group_nodes,
+        &usable_node_ids,
+        &valid_chain_ids,
+    )
+    .0
 }
 
 /// Evaluates static compatibility of all nodes, chains, proxy groups, and rules against the target proxy core.
 pub fn check_compatibility(
-    bundle: &UnifiedIrBundle,
+    raw_bundle: &UnifiedIrBundle,
     target_core: CoreKind,
 ) -> Vec<CompatDiagnostic> {
+    let active_bundle = raw_bundle.without_disabled_subscriptions();
+    let bundle = &active_bundle;
+
     let mut diagnostics = Vec::new();
     let node_map: HashMap<NodeId, &StandaloneNode> =
         bundle.nodes.iter().map(|n| (n.id, n)).collect();
+    let group_map: HashMap<GroupId, &ProxyGroup> =
+        bundle.proxy_groups.iter().map(|g| (g.id, g)).collect();
+    let chain_map: HashMap<ChainId, &ProxyChain> =
+        bundle.chains.iter().map(|c| (c.id, c)).collect();
     let name_index: HashMap<NodeId, &str> = bundle
         .nodes
         .iter()
@@ -219,11 +602,72 @@ pub fn check_compatibility(
         })
         .collect();
 
-    let blocking_nodes = collect_blocking_referenced_nodes(
+    let valid_chain_ids: HashSet<ChainId> = bundle
+        .chains
+        .iter()
+        .filter(|c| {
+            c.validate_ref(&node_map).is_ok()
+                && c.effective_hop_targets().iter().all(|t| match t {
+                    OutboundTarget::Node(nid) => compatible_node_ids.contains(nid),
+                    OutboundTarget::Group(gid) => !collect_group_compatible_nodes(
+                        *gid,
+                        &group_map,
+                        &resolved_group_nodes,
+                        &compatible_node_ids,
+                    )
+                    .is_empty(),
+                    _ => false,
+                })
+        })
+        .map(|c| c.id)
+        .collect();
+
+    let group_dispositions: HashMap<GroupId, GroupDefaultDisposition> = bundle
+        .proxy_groups
+        .iter()
+        .map(|g| {
+            let mut vis = HashSet::new();
+            (
+                g.id,
+                resolve_group_default_disposition(
+                    g.id,
+                    &group_map,
+                    &resolved_group_nodes,
+                    &compatible_node_ids,
+                    &valid_chain_ids,
+                    &mut vis,
+                ),
+            )
+        })
+        .collect();
+
+    let usable_node_ids: HashSet<NodeId> = bundle
+        .nodes
+        .iter()
+        .filter(|n| {
+            compatible_node_ids.contains(&n.id)
+                && validate_node_dialer(
+                    n,
+                    target_core,
+                    &node_map,
+                    &group_map,
+                    &chain_map,
+                    &resolved_group_nodes,
+                    &compatible_node_ids,
+                    &valid_chain_ids,
+                    &group_dispositions,
+                )
+                .is_none()
+        })
+        .map(|n| n.id)
+        .collect();
+
+    let (blocking_nodes, reachable_chains, _reachable_groups) = collect_reachable_entities(
         bundle,
         target_core,
         &resolved_group_nodes,
-        &compatible_node_ids,
+        &usable_node_ids,
+        &valid_chain_ids,
     );
 
     let sev_for = |nid: NodeId| -> DiagnosticSeverity {
@@ -429,6 +873,110 @@ pub fn check_compatibility(
             });
         }
 
+        if let Some(issue) = validate_node_dialer(
+            node,
+            target_core,
+            &node_map,
+            &group_map,
+            &chain_map,
+            &resolved_group_nodes,
+            &compatible_node_ids,
+            &valid_chain_ids,
+            &group_dispositions,
+        ) {
+            match issue {
+                DialerValidationIssue::Cycle => {
+                    diagnostics.push(CompatDiagnostic {
+                        severity: node_sev,
+                        node_id: Some(node.id),
+                        chain_id: None,
+                        code: "DIALER_PROXY_CYCLE".to_string(),
+                        message: coreflow_ir::trf!(
+                            "节点「{}」的前置拨号代理 (dialer-proxy) 存在自引用或环路。{skip_suffix}",
+                            "Node \"{}\" has a self-referencing or cyclic dialer-proxy.{skip_suffix}",
+                            node.name
+                        ),
+                        recommended_core: None,
+                    });
+                }
+                DialerValidationIssue::InvalidTargetKind => {
+                    diagnostics.push(CompatDiagnostic {
+                        severity: node_sev,
+                        node_id: Some(node.id),
+                        chain_id: None,
+                        code: "DIALER_TARGET_INVALID".to_string(),
+                        message: coreflow_ir::trf!(
+                            "节点「{}」的前置拨号代理目标类型无效（仅支持有效节点、策略组或链路，禁止剥离降级为直连）。{skip_suffix}",
+                            "Node \"{}\" has an invalid dialer-proxy target kind (only valid nodes, groups, or chains are allowed; refusing to strip to Direct).{skip_suffix}",
+                            node.name
+                        ),
+                        recommended_core: None,
+                    });
+                }
+                DialerValidationIssue::MissingTarget(missing_id) => {
+                    diagnostics.push(CompatDiagnostic {
+                        severity: node_sev,
+                        node_id: Some(node.id),
+                        chain_id: None,
+                        code: "DIALER_TARGET_MISSING".to_string(),
+                        message: coreflow_ir::trf!(
+                            "节点「{}」引用的前置拨号代理 ({missing_id}) 不存在或所属订阅已禁用（禁止静默剥离直连）。{skip_suffix}",
+                            "Node \"{}\" references a missing or disabled dialer-proxy ({missing_id}); refusing to strip it and dial directly.{skip_suffix}",
+                            node.name
+                        ),
+                        recommended_core: None,
+                    });
+                }
+                DialerValidationIssue::XrayWireGuardUnsupported => {
+                    diagnostics.push(CompatDiagnostic {
+                        severity: node_sev,
+                        node_id: Some(node.id),
+                        chain_id: None,
+                        code: "XRAY_WIREGUARD_DIALER_UNSUPPORTED".to_string(),
+                        message: coreflow_ir::trf!(
+                            "节点「{}」为 WireGuard 且配置了前置拨号代理 (dialer-proxy)，Xray-core 的 WireGuard 出站不支持 sockopt.dialerProxy，请切换至 sing-box 或 Mihomo。{skip_suffix}",
+                            "Node \"{}\" is a WireGuard outbound with dialer-proxy, which Xray-core does not support; switch to sing-box or Mihomo.{skip_suffix}",
+                            node.name
+                        ),
+                        recommended_core: Some(CoreKind::SingBox),
+                    });
+                }
+                DialerValidationIssue::TargetIncompatible(target_name, rec) => {
+                    diagnostics.push(CompatDiagnostic {
+                        severity: node_sev,
+                        node_id: Some(node.id),
+                        chain_id: None,
+                        code: "DIALER_TARGET_INCOMPATIBLE".to_string(),
+                        message: coreflow_ir::trf!(
+                            "节点「{}」的前置拨号代理「{target_name}」在 {} 下不可用或不兼容（禁止静默剥离直连）。{skip_suffix}",
+                            "Node \"{}\" uses dialer-proxy \"{target_name}\", which is unavailable or incompatible with {} (refusing to strip to Direct).{skip_suffix}",
+                            node.name,
+                            target_core.display_name()
+                        ),
+                        recommended_core: rec,
+                    });
+                }
+                DialerValidationIssue::TransportMismatch {
+                    relay_name,
+                    relay_proto,
+                } => {
+                    diagnostics.push(CompatDiagnostic {
+                        severity: node_sev,
+                        node_id: Some(node.id),
+                        chain_id: None,
+                        code: "DIALER_TRANSPORT_MISMATCH".to_string(),
+                        message: coreflow_ir::trf!(
+                            "节点「{}」({}) 需要 UDP/QUIC 承载，但其前置拨号代理「{relay_name}」({relay_proto}) 仅支持 TCP。{skip_suffix}",
+                            "Node \"{}\" ({}) requires UDP/QUIC, but its dialer-proxy \"{relay_name}\" ({relay_proto}) only forwards TCP.{skip_suffix}",
+                            node.name,
+                            node.protocol_kind().display_name()
+                        ),
+                        recommended_core: None,
+                    });
+                }
+            }
+        }
+
         let uot_unsupported = node.dial_opts.udp_over_tcp
             && (target_core == CoreKind::Xray
                 || (target_core == CoreKind::SingBox
@@ -457,11 +1005,21 @@ pub fn check_compatibility(
         }
     }
 
-    // Validate chains (including adjacent-hop TCP-relay -> UDP/QUIC check via `validate_ref`) without cloning nodes.
+    // Validate chains (including adjacent-hop TCP-relay -> UDP/QUIC check via `validate_ref` and `[Group/Node, ...]`)
     for chain in &bundle.chains {
+        let is_reachable_chain = reachable_chains.contains(&chain.id);
+        let dag_sev = if bundle.runtime.routing_mode == RoutingMode::Direct {
+            DiagnosticSeverity::Warning
+        } else if is_reachable_chain
+            || (bundle.runtime.routing_mode == RoutingMode::Rule && chain.source_sub_id.is_none())
+        {
+            DiagnosticSeverity::Error
+        } else {
+            DiagnosticSeverity::Warning
+        };
         if let Err(err) = chain.validate_ref(&node_map) {
             diagnostics.push(CompatDiagnostic {
-                severity: DiagnosticSeverity::Error,
+                severity: dag_sev,
                 node_id: None,
                 chain_id: Some(chain.id),
                 code: "INVALID_CHAIN_DAG".to_string(),
@@ -475,41 +1033,85 @@ pub fn check_compatibility(
             });
             continue;
         }
-        for hop_id in &chain.hops {
-            if let Some(hop) = node_map.get(hop_id)
-                && !is_node_compatible_with_core(hop, target_core)
-            {
-                let rec = if matches!(
-                    hop.protocol_kind(),
-                    ProtocolKind::Ssr | ProtocolKind::Snell | ProtocolKind::Mieru
-                ) {
-                    CoreKind::Mihomo
-                } else {
-                    CoreKind::SingBox
-                };
-                diagnostics.push(CompatDiagnostic {
-                    severity: DiagnosticSeverity::Error,
-                    node_id: Some(hop.id),
-                    chain_id: Some(chain.id),
-                    code: "CHAIN_HOP_INCOMPATIBLE".to_string(),
-                    message: coreflow_ir::trf!(
-                        "链式代理「{}」包含与 {} 不兼容的节点「{}」({})。",
-"Proxy chain \"{}\" contains node \"{2}\" ({3}), which is incompatible with {1}.",
-                        chain.name,
-                        target_core.display_name(),
-                        hop.name,
-                        hop.protocol_kind().display_name(),
-                    ),
-                    recommended_core: Some(rec),
-                });
+        let hop_sev = if is_reachable_chain {
+            DiagnosticSeverity::Error
+        } else {
+            DiagnosticSeverity::Warning
+        };
+        for hop_target in chain.effective_hop_targets() {
+            match hop_target {
+                OutboundTarget::Node(hop_id) => {
+                    if let Some(hop) = node_map.get(&hop_id)
+                        && !is_node_compatible_with_core(hop, target_core)
+                    {
+                        let rec = if matches!(
+                            hop.protocol_kind(),
+                            ProtocolKind::Ssr | ProtocolKind::Snell | ProtocolKind::Mieru
+                        ) {
+                            CoreKind::Mihomo
+                        } else if node_uses_xhttp(hop) {
+                            CoreKind::Xray
+                        } else {
+                            CoreKind::SingBox
+                        };
+                        diagnostics.push(CompatDiagnostic {
+                            severity: hop_sev,
+                            node_id: Some(hop.id),
+                            chain_id: Some(chain.id),
+                            code: "CHAIN_HOP_INCOMPATIBLE".to_string(),
+                            message: coreflow_ir::trf!(
+                                "链式代理「{}」包含与 {} 不兼容的节点「{}」({})。",
+                                "Proxy chain \"{}\" contains node \"{2}\" ({3}), which is incompatible with {1}.",
+                                chain.name,
+                                target_core.display_name(),
+                                hop.name,
+                                hop.protocol_kind().display_name(),
+                            ),
+                            recommended_core: Some(rec),
+                        });
+                    }
+                }
+                OutboundTarget::Group(gid) => {
+                    let grp_nodes = collect_group_compatible_nodes(
+                        gid,
+                        &group_map,
+                        &resolved_group_nodes,
+                        &compatible_node_ids,
+                    );
+                    if grp_nodes.is_empty() {
+                        let gname = group_map
+                            .get(&gid)
+                            .map(|g| g.name.as_str())
+                            .unwrap_or("unknown");
+                        diagnostics.push(CompatDiagnostic {
+                            severity: hop_sev,
+                            node_id: None,
+                            chain_id: Some(chain.id),
+                            code: "CHAIN_HOP_INCOMPATIBLE".to_string(),
+                            message: coreflow_ir::trf!(
+                                "链式代理「{}」引用的策略组「{gname}」在 {} 下没有可用兼容节点。",
+                                "Proxy chain \"{}\" references group \"{gname}\", which has no compatible nodes for {}.",
+                                chain.name,
+                                target_core.display_name(),
+                            ),
+                            recommended_core: Some(CoreKind::SingBox),
+                        });
+                    }
+                }
+                _ => {}
             }
         }
     }
 
     // Validate nested proxy group DAG & member availability.
     if let Err(err) = ProxyGroup::validate_dag(&bundle.proxy_groups) {
+        let cycle_sev = if bundle.runtime.routing_mode == RoutingMode::Direct {
+            DiagnosticSeverity::Warning
+        } else {
+            DiagnosticSeverity::Error
+        };
         diagnostics.push(CompatDiagnostic {
-            severity: DiagnosticSeverity::Error,
+            severity: cycle_sev,
             node_id: None,
             chain_id: None,
             code: "PROXY_GROUP_CYCLE".to_string(),
@@ -595,18 +1197,24 @@ pub fn check_compatibility(
 
         let valid_nodes = resolved_group_nodes
             .get(&group.id)
-            .map(|v| {
-                v.iter()
-                    .filter(|id| compatible_node_ids.contains(id))
-                    .count()
-            })
+            .map(|v| v.iter().filter(|id| usable_node_ids.contains(id)).count())
             .unwrap_or(0);
         let valid_subs = group
             .sub_groups
             .iter()
             .filter(|gid| group_id_set.contains(gid))
             .count();
-        if valid_nodes == 0 && valid_subs == 0 && !group.include_direct && !group.include_reject {
+        let valid_chains = group
+            .chains
+            .iter()
+            .filter(|cid| valid_chain_ids.contains(cid))
+            .count();
+        if valid_nodes == 0
+            && valid_subs == 0
+            && valid_chains == 0
+            && !group.include_direct
+            && !group.include_reject
+        {
             diagnostics.push(CompatDiagnostic {
                 severity: DiagnosticSeverity::Warning,
                 node_id: None,
@@ -622,38 +1230,117 @@ pub fn check_compatibility(
         }
     }
 
-    let mut missing_groups = HashSet::new();
-    let targets_iter = std::iter::once(&bundle.runtime.default_outbound)
-        .chain(
-            bundle
-                .app_rules
-                .iter()
-                .filter(|r| r.enabled)
-                .map(|r| &r.target),
-        )
-        .chain(
-            bundle
-                .traffic_rules
-                .iter()
-                .filter(|r| r.enabled)
-                .map(|r| &r.target),
-        );
-    for target in targets_iter {
-        if let OutboundTarget::Group(gid) = target
-            && !group_id_set.contains(gid)
-            && missing_groups.insert(*gid)
-        {
-            diagnostics.push(CompatDiagnostic {
-                severity: DiagnosticSeverity::Warning,
-                node_id: None,
-                chain_id: None,
-                code: "MISSING_PROXY_GROUP".to_string(),
-                message: coreflow_ir::trf!(
-                    "引用的策略组 ({gid}) 不存在，将自动回退至直连。",
-                    "The referenced group ({gid}) does not exist; falling back to Direct."
-                ),
-                recommended_core: None,
-            });
+    let active_default_sub = active_default_outbound_sub_id(bundle);
+
+    if bundle.runtime.routing_mode != RoutingMode::Direct {
+        let chain_id_set: HashSet<ChainId> = bundle.chains.iter().map(|c| c.id).collect();
+        let mut missing_groups = HashSet::new();
+        let mut missing_nodes = HashSet::new();
+        let mut missing_chains = HashSet::new();
+
+        let default_is_blocking = bundle.runtime.routing_mode == RoutingMode::Global
+            || (bundle.runtime.routing_mode == RoutingMode::Rule
+                && !bundle.runtime.app_whitelist_only);
+
+        let mut active_targets: Vec<(&OutboundTarget, bool)> =
+            vec![(&bundle.runtime.default_outbound, default_is_blocking)];
+        if bundle.runtime.routing_mode == RoutingMode::Rule {
+            active_targets.extend(
+                bundle
+                    .app_rules
+                    .iter()
+                    .filter(|r| r.enabled)
+                    .map(|r| (&r.target, false)),
+            );
+            if !bundle.runtime.app_whitelist_only {
+                active_targets.extend(
+                    bundle
+                        .traffic_rules
+                        .iter()
+                        .filter(|r| is_traffic_rule_active_for_default_sub(r, active_default_sub))
+                        .map(|r| (&r.target, false)),
+                );
+            }
+        }
+
+        for (target, is_blocking_default) in active_targets {
+            let sev = if is_blocking_default {
+                DiagnosticSeverity::Error
+            } else {
+                DiagnosticSeverity::Warning
+            };
+            match target {
+                OutboundTarget::Group(gid)
+                    if !group_id_set.contains(gid) && missing_groups.insert(*gid) =>
+                {
+                    let message = if is_blocking_default {
+                        coreflow_ir::trf!(
+                            "当前默认出口引用的策略组 ({gid}) 不存在或所属订阅已禁用，已阻止降级为直连；请重新选择有效出口或启用对应订阅。",
+                            "The default outbound references a missing or disabled group ({gid}); refusing to fall back to Direct. Pick an active outbound or re-enable that subscription."
+                        )
+                    } else {
+                        coreflow_ir::trf!(
+                            "引用的策略组 ({gid}) 不存在或已禁用，将自动回退至直连。",
+                            "The referenced group ({gid}) does not exist or is disabled; falling back to Direct."
+                        )
+                    };
+                    diagnostics.push(CompatDiagnostic {
+                        severity: sev,
+                        node_id: None,
+                        chain_id: None,
+                        code: "MISSING_PROXY_GROUP".to_string(),
+                        message,
+                        recommended_core: None,
+                    });
+                }
+                OutboundTarget::Node(nid)
+                    if !node_map.contains_key(nid) && missing_nodes.insert(*nid) =>
+                {
+                    let message = if is_blocking_default {
+                        coreflow_ir::trf!(
+                            "当前默认出口引用的节点 ({nid}) 不存在或所属订阅已禁用，已阻止降级为直连；请重新选择有效节点或启用对应订阅。",
+                            "The default outbound references a missing or disabled node ({nid}); refusing to fall back to Direct. Pick an active node or re-enable that subscription."
+                        )
+                    } else {
+                        coreflow_ir::trf!(
+                            "引用的节点 ({nid}) 不存在或已禁用，将自动回退至直连。",
+                            "The referenced node ({nid}) does not exist or is disabled; falling back to Direct."
+                        )
+                    };
+                    diagnostics.push(CompatDiagnostic {
+                        severity: sev,
+                        node_id: Some(*nid),
+                        chain_id: None,
+                        code: "MISSING_TARGET_NODE".to_string(),
+                        message,
+                        recommended_core: None,
+                    });
+                }
+                OutboundTarget::Chain(cid)
+                    if !chain_id_set.contains(cid) && missing_chains.insert(*cid) =>
+                {
+                    let message = if is_blocking_default {
+                        coreflow_ir::trf!(
+                            "当前默认出口引用的链式代理 ({cid}) 不存在或所属订阅已禁用，已阻止降级为直连；请重新选择有效出口或启用对应订阅。",
+                            "The default outbound references a missing or disabled proxy chain ({cid}); refusing to fall back to Direct. Pick an active outbound or re-enable that subscription."
+                        )
+                    } else {
+                        coreflow_ir::trf!(
+                            "引用的链式代理 ({cid}) 不存在或已禁用，将自动回退至直连。",
+                            "The referenced proxy chain ({cid}) does not exist or is disabled; falling back to Direct."
+                        )
+                    };
+                    diagnostics.push(CompatDiagnostic {
+                        severity: sev,
+                        node_id: None,
+                        chain_id: Some(*cid),
+                        code: "MISSING_PROXY_CHAIN".to_string(),
+                        message,
+                        recommended_core: None,
+                    });
+                }
+                _ => {}
+            }
         }
     }
 
@@ -704,7 +1391,8 @@ pub fn check_compatibility(
             .traffic_rules
             .iter()
             .filter(|r| {
-                r.enabled && matches!(r.kind, TrafficRuleKind::IpAsn | TrafficRuleKind::IpSuffix)
+                is_traffic_rule_active_for_default_sub(r, active_default_sub)
+                    && matches!(r.kind, TrafficRuleKind::IpAsn | TrafficRuleKind::IpSuffix)
             })
             .count();
         if unsupported_sb_rules > 0 {
@@ -725,7 +1413,7 @@ pub fn check_compatibility(
             .traffic_rules
             .iter()
             .filter(|r| {
-                r.enabled
+                is_traffic_rule_active_for_default_sub(r, active_default_sub)
                     && matches!(
                         r.kind,
                         TrafficRuleKind::IpAsn

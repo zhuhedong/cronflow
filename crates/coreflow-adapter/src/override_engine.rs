@@ -164,9 +164,9 @@ pub const OVERRIDE_HUB_TEMPLATES: &[OverrideTemplate] = &[
   }
   if (createdNames.length > 0) {
     for (const g of config["proxy-groups"]) {
-      if (g && g.type === "select" && Array.isArray(g.proxies) && !createdNames.includes(g.name)) {
+      if (g && g.type === "select" && g.name !== "GLOBAL" && Array.isArray(g.proxies) && !createdNames.includes(g.name)) {
         const toAdd = createdNames.filter(n => !g.proxies.includes(n));
-        g.proxies.unshift(...toAdd);
+        g.proxies.push(...toAdd);
       }
     }
   }

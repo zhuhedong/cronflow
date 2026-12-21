@@ -1405,6 +1405,12 @@ async fn terminate_process_tree(pid: u32) {
             .creation_flags(0x0800_0000)
             .output()
             .await;
+        for _ in 0..60 {
+            if live_process_exe_path(pid).is_none() {
+                return;
+            }
+            tokio::time::sleep(Duration::from_millis(25)).await;
+        }
     }
 }
 

@@ -2,16 +2,21 @@ use std::collections::{HashMap, HashSet};
 use std::net::IpAddr;
 
 use coreflow_ir::{
-    CoreKind, GroupId, NodeDialOptions, NodeId, OutboundTarget, ProtocolConfig, ProxyGroup,
-    RoutingMode, SnifferConfig, StandaloneNode, TlsSettings, TrafficRuleKind, TransportSettings,
-    UnifiedIrBundle,
+    ChainId, CoreKind, GroupId, NodeDialOptions, NodeId, OutboundTarget, ProtocolConfig,
+    ProxyGroup, RoutingMode, SnifferConfig, StandaloneNode, TlsSettings, TrafficRuleKind,
+    TransportSettings, UnifiedIrBundle,
 };
 use serde_json::{Value, json};
 
-use crate::compat::{collect_blocking_referenced_nodes, is_node_compatible_with_core};
+use crate::compat::{
+    collect_blocking_referenced_nodes, collect_reachable_entities, is_node_compatible_with_core,
+};
 use crate::compiler::{
-    CompileOptions, CompiledArtifact, CoreCompiler, OutboundIndex,
-    build_dynamic_inbound_map_for_core, chain_hop_tag, group_tag, node_tag, resolve_dialer_tag,
+    CompileOptions, CompiledArtifact, CoreCompiler, GroupDefaultDisposition, OutboundIndex,
+    active_default_outbound_sub_id, build_dynamic_inbound_map_with_options, chain_hop_tag,
+    collect_group_compatible_nodes, group_tag, is_traffic_rule_active_for_default_sub, node_tag,
+    resolve_dialer_tag, resolve_group_default_disposition, resolved_group_ordered_entries,
+    should_redirect_sub_group_rule,
 };
 use crate::override_engine::{deep_merge_json, run_js_override};
 use crate::{AdapterError, Result};
@@ -27,11 +32,11 @@ enum XrayGroupResolved<'a> {
 
 fn resolve_xray_group<'a>(
     group: &ProxyGroup,
-    bundle: &'a UnifiedIrBundle,
     nodes_by_id: &HashMap<NodeId, &'a StandaloneNode>,
     groups_by_id: &HashMap<GroupId, &'a ProxyGroup>,
     resolved_group_nodes: &HashMap<GroupId, Vec<NodeId>>,
     compiled_node_ids: &HashSet<NodeId>,
+    compiled_chain_ids: &HashSet<ChainId>,
     visited: &mut HashSet<GroupId>,
 ) -> XrayGroupResolved<'a> {
     if !visited.insert(group.id) {
@@ -40,10 +45,10 @@ fn resolve_xray_group<'a>(
 
     if let Some(sel) = &group.selected {
         match sel {
-            OutboundTarget::Direct => return XrayGroupResolved::Direct,
-            OutboundTarget::Block => return XrayGroupResolved::Block,
+            OutboundTarget::Direct if group.include_direct => return XrayGroupResolved::Direct,
+            OutboundTarget::Block if group.include_reject => return XrayGroupResolved::Block,
             OutboundTarget::Chain(cid) => {
-                if bundle.chains.iter().any(|c| c.id == *cid) {
+                if compiled_chain_ids.contains(cid) {
                     return XrayGroupResolved::Chain(*cid);
                 }
             }
@@ -58,61 +63,60 @@ fn resolve_xray_group<'a>(
                 if let Some(child) = groups_by_id.get(gid) {
                     return resolve_xray_group(
                         child,
-                        bundle,
                         nodes_by_id,
                         groups_by_id,
                         resolved_group_nodes,
                         compiled_node_ids,
+                        compiled_chain_ids,
                         visited,
                     );
+                }
+            }
+            _ => {}
+        }
+    }
+
+    let ordered = resolved_group_ordered_entries(group, resolved_group_nodes.get(&group.id));
+    for entry in ordered {
+        match entry {
+            OutboundTarget::Direct => return XrayGroupResolved::Direct,
+            OutboundTarget::Block => return XrayGroupResolved::Block,
+            OutboundTarget::Node(mid) => {
+                if compiled_node_ids.contains(&mid)
+                    && let Some(node) = nodes_by_id.get(&mid).copied()
+                {
+                    return XrayGroupResolved::Node(node);
+                }
+            }
+            OutboundTarget::Chain(cid) => {
+                if compiled_chain_ids.contains(&cid) {
+                    return XrayGroupResolved::Chain(cid);
+                }
+            }
+            OutboundTarget::Group(child_gid) => {
+                if let Some(child) = groups_by_id.get(&child_gid) {
+                    let sub = resolve_xray_group(
+                        child,
+                        nodes_by_id,
+                        groups_by_id,
+                        resolved_group_nodes,
+                        compiled_node_ids,
+                        compiled_chain_ids,
+                        visited,
+                    );
+                    if !matches!(sub, XrayGroupResolved::Direct)
+                        || child.include_direct
+                        || !child.ordered_entries.is_empty()
+                    {
+                        return sub;
+                    }
                 }
             }
             OutboundTarget::DefaultOutbound => {}
         }
     }
 
-    if let Some(member_ids) = resolved_group_nodes.get(&group.id)
-        && let Some(node) = member_ids
-            .iter()
-            .filter(|id| compiled_node_ids.contains(id))
-            .find_map(|mid| nodes_by_id.get(mid).copied())
-    {
-        return XrayGroupResolved::Node(node);
-    }
-
-    if let Some(cid) = group.chains.iter().find(|cid| {
-        bundle
-            .chains
-            .iter()
-            .any(|c| c.id == **cid && !c.hops.is_empty())
-    }) {
-        return XrayGroupResolved::Chain(*cid);
-    }
-
-    for child_gid in &group.sub_groups {
-        if let Some(child) = groups_by_id.get(child_gid) {
-            let sub = resolve_xray_group(
-                child,
-                bundle,
-                nodes_by_id,
-                groups_by_id,
-                resolved_group_nodes,
-                compiled_node_ids,
-                visited,
-            );
-            if !matches!(sub, XrayGroupResolved::Direct) || child.include_direct {
-                return sub;
-            }
-        }
-    }
-
-    if group.include_direct {
-        XrayGroupResolved::Direct
-    } else if group.include_reject {
-        XrayGroupResolved::Block
-    } else {
-        XrayGroupResolved::Direct
-    }
+    XrayGroupResolved::Direct
 }
 
 fn normalize_xray_dns_server(raw: &str) -> String {
@@ -223,7 +227,11 @@ impl CoreCompiler for XrayCompiler {
         CoreKind::Xray
     }
 
-    fn compile(&self, bundle: &UnifiedIrBundle, opts: &CompileOptions) -> Result<CompiledArtifact> {
+    fn compile(
+        &self,
+        raw_bundle: &UnifiedIrBundle,
+        opts: &CompileOptions,
+    ) -> Result<CompiledArtifact> {
         if opts.control_api_secret.trim().is_empty() {
             return Err(AdapterError::Compile(
                 coreflow_ir::i18n::tr(
@@ -234,10 +242,13 @@ impl CoreCompiler for XrayCompiler {
             ));
         }
 
+        let active_bundle = raw_bundle.without_disabled_subscriptions();
+        let bundle = &active_bundle;
         let rt = &bundle.runtime;
-        let outbound_index = OutboundIndex::from_bundle(bundle);
         let nodes_by_id: HashMap<NodeId, &StandaloneNode> =
             bundle.nodes.iter().map(|n| (n.id, n)).collect();
+        let groups_by_id: HashMap<GroupId, &ProxyGroup> =
+            bundle.proxy_groups.iter().map(|g| (g.id, g)).collect();
         let name_index: HashMap<NodeId, &str> = bundle
             .nodes
             .iter()
@@ -266,17 +277,6 @@ impl CoreCompiler for XrayCompiler {
             &resolved_group_nodes,
             &compatible_node_ids,
         );
-
-        // Xray-core always generates dynamic local SOCKS5 inbounds when AppRules exist
-        // so `coreflow-divert` achieves identical per-app independent outbounds across all 3 cores.
-        let dynamic_inbounds = build_dynamic_inbound_map_for_core(
-            bundle,
-            CoreKind::Xray,
-            &outbound_index,
-            opts.dynamic_port_base,
-            "direct",
-            "block",
-        )?;
 
         let socks_sniffing = build_xray_sniffing(&rt.sniffer, true);
         let http_sniffing = build_xray_sniffing(&rt.sniffer, false);
@@ -313,24 +313,6 @@ impl CoreCompiler for XrayCompiler {
             }),
         ];
 
-        for dyn_in in &dynamic_inbounds {
-            inbounds.push(json!({
-                "tag": dyn_in.inbound_tag,
-                "listen": dyn_in.listen_addr,
-                "port": dyn_in.listen_port,
-                "protocol": "socks",
-                "settings": {
-                    "auth": "password",
-                    "accounts": [{
-                        "user": dyn_in.socks_user,
-                        "pass": dyn_in.socks_pass
-                    }],
-                    "udp": true
-                },
-                "sniffing": socks_sniffing.clone()
-            }));
-        }
-
         let outbound_iface = opts.outbound_interface.as_deref();
         let mut outbounds: Vec<Value> = Vec::new();
         let mut compiled_node_ids: HashSet<NodeId> = HashSet::new();
@@ -347,62 +329,227 @@ impl CoreCompiler for XrayCompiler {
                 }
             }
         }
+
+        let prelim_valid_chains: HashSet<ChainId> = bundle
+            .chains
+            .iter()
+            .filter(|c| {
+                c.validate_ref(&nodes_by_id).is_ok()
+                    && c.effective_hop_targets().iter().all(|t| match t {
+                        OutboundTarget::Node(nid) => compiled_node_ids.contains(nid),
+                        OutboundTarget::Group(gid) => !collect_group_compatible_nodes(
+                            *gid,
+                            &groups_by_id,
+                            &resolved_group_nodes,
+                            &compiled_node_ids,
+                        )
+                        .is_empty(),
+                        _ => false,
+                    })
+            })
+            .map(|c| c.id)
+            .collect();
+        let (_, reachable_chains, _) = collect_reachable_entities(
+            bundle,
+            CoreKind::Xray,
+            &resolved_group_nodes,
+            &compiled_node_ids,
+            &prelim_valid_chains,
+        );
+
+        let mut compiled_chain_ids: HashSet<ChainId> = HashSet::new();
+        let mut chain_exit_node_by_id: HashMap<ChainId, &StandaloneNode> = HashMap::new();
+        let empty_chain_set: HashSet<ChainId> = HashSet::new();
+
         for chain in &bundle.chains {
-            for (idx, hop_id) in chain.hops.iter().enumerate() {
-                let node = nodes_by_id.get(hop_id).ok_or_else(|| {
-                    AdapterError::Compile(coreflow_ir::trf!(
-                        "链路节点 {hop_id} 不存在",
-                        "Chain hop node {hop_id} does not exist"
-                    ))
-                })?;
+            let hop_targets = chain.effective_hop_targets();
+            if hop_targets.len() < 2 {
+                if reachable_chains.contains(&chain.id) {
+                    return Err(AdapterError::Compile(coreflow_ir::trf!(
+                        "链式代理「{}」至少需要 2 跳",
+                        "Proxy chain \"{}\" needs at least 2 hops",
+                        chain.name
+                    )));
+                }
+                continue;
+            }
+            if let Err(err) = chain.validate_ref(&nodes_by_id) {
+                if reachable_chains.contains(&chain.id) {
+                    return Err(AdapterError::Compile(err.to_string()));
+                }
+                continue;
+            }
+
+            let mut c_outs: Vec<Value> = Vec::new();
+            let mut last_resolved_node: Option<&StandaloneNode> = None;
+            let mut chain_err: Option<AdapterError> = None;
+
+            for (idx, hop_target) in hop_targets.iter().enumerate() {
+                let resolved_node = match hop_target {
+                    OutboundTarget::Node(hop_id) => nodes_by_id.get(hop_id).copied(),
+                    OutboundTarget::Group(gid) => {
+                        if let Some(grp) = groups_by_id.get(gid) {
+                            let mut vis = HashSet::new();
+                            match resolve_xray_group(
+                                grp,
+                                &nodes_by_id,
+                                &groups_by_id,
+                                &resolved_group_nodes,
+                                &compiled_node_ids,
+                                &empty_chain_set,
+                                &mut vis,
+                            ) {
+                                XrayGroupResolved::Node(n) => Some(n),
+                                _ => collect_group_compatible_nodes(
+                                    *gid,
+                                    &groups_by_id,
+                                    &resolved_group_nodes,
+                                    &compiled_node_ids,
+                                )
+                                .first()
+                                .and_then(|nid| nodes_by_id.get(nid).copied()),
+                            }
+                        } else {
+                            None
+                        }
+                    }
+                    _ => None,
+                };
+
+                let Some(node) = resolved_node else {
+                    chain_err = Some(AdapterError::Incompatible(coreflow_ir::trf!(
+                        "链式代理「{}」第 {} 跳在 Xray-core 下没有可用兼容节点",
+                        "Hop {1} of chain \"{0}\" has no compatible node on Xray-core",
+                        chain.name,
+                        idx + 1
+                    )));
+                    break;
+                };
+                if matches!(node.protocol, ProtocolConfig::WireGuard(_)) && idx > 0 {
+                    chain_err = Some(AdapterError::Incompatible(coreflow_ir::trf!(
+                        "Xray-core 的 WireGuard 出站「{}」不支持作为链式代理落地跳",
+                        "Xray-core WireGuard outbound \"{}\" cannot be used as a chained exit hop",
+                        node.name
+                    )));
+                    break;
+                }
                 let tag = chain_hop_tag(chain.id, idx);
                 let proxy_tag = if idx > 0 {
                     Some(chain_hop_tag(chain.id, idx - 1))
                 } else {
                     None
                 };
-                outbounds.push(compile_xray_outbound(node, tag, proxy_tag, outbound_iface)?);
+                match compile_xray_outbound(node, tag, proxy_tag, outbound_iface) {
+                    Ok(v) => {
+                        c_outs.push(v);
+                        last_resolved_node = Some(node);
+                    }
+                    Err(e) => {
+                        chain_err = Some(e);
+                        break;
+                    }
+                }
             }
+
+            if let Some(err) = chain_err {
+                if reachable_chains.contains(&chain.id) {
+                    return Err(err);
+                }
+                continue;
+            }
+            if let Some(last_n) = last_resolved_node {
+                chain_exit_node_by_id.insert(chain.id, last_n);
+            }
+            outbounds.extend(c_outs);
+            compiled_chain_ids.insert(chain.id);
         }
 
-        // Mihomo `dialer-proxy` imports via `sockopt.dialerProxy`.
-        let all_group_ids: HashSet<GroupId> = bundle.proxy_groups.iter().map(|g| g.id).collect();
-        let dialer_tag_of = |node: &StandaloneNode| {
-            resolve_dialer_tag(
-                node,
-                bundle,
-                &compiled_node_ids,
-                &resolved_group_nodes,
-                &all_group_ids,
-            )
-        };
-        for node in bundle
+        let group_dispositions: HashMap<GroupId, GroupDefaultDisposition> = bundle
+            .proxy_groups
+            .iter()
+            .map(|g| {
+                let mut vis = HashSet::new();
+                (
+                    g.id,
+                    resolve_group_default_disposition(
+                        g.id,
+                        &groups_by_id,
+                        &resolved_group_nodes,
+                        &compiled_node_ids,
+                        &compiled_chain_ids,
+                        &mut vis,
+                    ),
+                )
+            })
+            .collect();
+
+        // Only groups that actually resolve to a proxy (`Node` or `Chain`) are valid `dialerProxy` targets on Xray.
+        let valid_dialer_group_ids: HashSet<GroupId> = group_dispositions
+            .iter()
+            .filter_map(|(&gid, &disp)| (disp == GroupDefaultDisposition::Proxy).then_some(gid))
+            .collect();
+
+        let dial_candidate_ids: Vec<NodeId> = bundle
             .nodes
             .iter()
-            .filter(|n| compiled_node_ids.contains(&n.id))
-        {
-            let Some(dialer) = dialer_tag_of(node) else {
+            .filter(|n| compiled_node_ids.contains(&n.id) && n.dial_opts.dialer.is_some())
+            .map(|n| n.id)
+            .collect();
+        for nid in dial_candidate_ids {
+            let node = nodes_by_id[&nid];
+            let tag = node_tag(node.id);
+            let wg_unsupported = matches!(node.protocol, ProtocolConfig::WireGuard(_));
+            let resolved_dialer = if wg_unsupported {
+                None
+            } else {
+                resolve_dialer_tag(
+                    node,
+                    bundle,
+                    &compiled_node_ids,
+                    &compiled_chain_ids,
+                    &resolved_group_nodes,
+                    &valid_dialer_group_ids,
+                )
+            };
+            let Some(dialer) = resolved_dialer else {
+                if blocking_nodes.contains(&node.id) {
+                    return Err(AdapterError::Incompatible(coreflow_ir::trf!(
+                        "节点「{}」的前置拨号代理 (dialer-proxy) 在 Xray-core 下无效或不兼容，禁止降级为直连",
+                        "Node \"{}\" has an invalid or incompatible dialer-proxy on Xray-core; refusing to strip it and dial directly",
+                        node.name
+                    )));
+                }
+                compiled_node_ids.remove(&node.id);
+                outbounds.retain(|o| o["tag"] != tag.as_str());
                 continue;
             };
-            let tag = node_tag(node.id);
             let compiled = compile_xray_outbound(node, tag.clone(), Some(dialer), outbound_iface)?;
             if let Some(slot) = outbounds.iter_mut().find(|o| o["tag"] == tag.as_str()) {
                 *slot = compiled;
             }
         }
 
-        let groups_by_id: HashMap<GroupId, &ProxyGroup> =
-            bundle.proxy_groups.iter().map(|g| (g.id, g)).collect();
+        let dialer_tag_of = |node: &StandaloneNode| {
+            resolve_dialer_tag(
+                node,
+                bundle,
+                &compiled_node_ids,
+                &compiled_chain_ids,
+                &resolved_group_nodes,
+                &valid_dialer_group_ids,
+            )
+        };
+
         for group in &bundle.proxy_groups {
             let g_tag = group_tag(group.id);
             let mut visited = HashSet::new();
             match resolve_xray_group(
                 group,
-                bundle,
                 &nodes_by_id,
                 &groups_by_id,
                 &resolved_group_nodes,
                 &compiled_node_ids,
+                &compiled_chain_ids,
                 &mut visited,
             ) {
                 XrayGroupResolved::Node(chosen) => {
@@ -415,11 +562,10 @@ impl CoreCompiler for XrayCompiler {
                 }
                 XrayGroupResolved::Chain(cid) => {
                     if let Some(chain) = bundle.chains.iter().find(|c| c.id == cid)
-                        && let Some(last_hop_id) = chain.hops.last()
-                        && let Some(last_node) = nodes_by_id.get(last_hop_id).copied()
+                        && let Some(&last_node) = chain_exit_node_by_id.get(&cid)
                     {
-                        let prev_tag = if chain.hops.len() >= 2 {
-                            Some(chain_hop_tag(chain.id, chain.hops.len() - 2))
+                        let prev_tag = if chain.hop_len() >= 2 {
+                            Some(chain_hop_tag(chain.id, chain.hop_len() - 2))
                         } else {
                             None
                         };
@@ -457,30 +603,55 @@ impl CoreCompiler for XrayCompiler {
             outbound_iface,
         ));
 
-        let raw_default_tag = match rt.routing_mode {
-            RoutingMode::Direct => "direct".to_string(),
-            RoutingMode::Global => outbound_index.resolve_tag(
+        let outbound_index =
+            OutboundIndex::from_compiled(bundle, &compiled_node_ids, &compiled_chain_ids);
+        let dynamic_inbounds = build_dynamic_inbound_map_with_options(
+            bundle,
+            CoreKind::Xray,
+            &outbound_index,
+            opts.dynamic_port_base,
+            "direct",
+            "block",
+            &opts.reuse_dynamic_inbounds,
+            opts.local_dns_listen_port,
+        )?;
+        for dyn_in in &dynamic_inbounds {
+            inbounds.push(json!({
+                "tag": dyn_in.inbound_tag,
+                "listen": dyn_in.listen_addr,
+                "port": dyn_in.listen_port,
+                "protocol": "socks",
+                "settings": {
+                    "auth": "password",
+                    "accounts": [{
+                        "user": dyn_in.socks_user,
+                        "pass": dyn_in.socks_pass
+                    }],
+                    "udp": true
+                },
+                "sniffing": socks_sniffing.clone()
+            }));
+        }
+
+        let default_outbound_tag = match rt.default_outbound {
+            OutboundTarget::Node(nid) if !compiled_node_ids.contains(&nid) => "direct".to_string(),
+            _ => outbound_index.resolve_tag(
                 &rt.default_outbound,
                 &rt.default_outbound,
                 "direct",
                 "block",
             ),
+        };
+        let default_tag = match rt.routing_mode {
+            RoutingMode::Direct => "direct".to_string(),
+            RoutingMode::Global => default_outbound_tag.clone(),
             RoutingMode::Rule => {
                 if rt.app_whitelist_only {
                     "direct".to_string()
                 } else {
-                    outbound_index.resolve_tag(
-                        &rt.default_outbound,
-                        &rt.default_outbound,
-                        "direct",
-                        "block",
-                    )
+                    default_outbound_tag.clone()
                 }
             }
-        };
-        let default_tag = match rt.default_outbound {
-            OutboundTarget::Node(nid) if !compiled_node_ids.contains(&nid) => "direct".to_string(),
-            _ => raw_default_tag,
         };
 
         // Ensure `default_tag` sits at `outbounds[0]` (Xray's implicit default outbound).
@@ -518,6 +689,7 @@ impl CoreCompiler for XrayCompiler {
         if rt.routing_mode != RoutingMode::Direct {
             for dyn_in in &dynamic_inbounds {
                 if rt.routing_mode == RoutingMode::Rule
+                    && !rt.app_whitelist_only
                     && dyn_in.target == OutboundTarget::DefaultOutbound
                 {
                     continue;
@@ -531,21 +703,27 @@ impl CoreCompiler for XrayCompiler {
         }
 
         if rt.routing_mode == RoutingMode::Rule && !rt.app_whitelist_only {
-            let mut sorted_traffic: Vec<_> =
-                bundle.traffic_rules.iter().filter(|r| r.enabled).collect();
+            let active_default_sub = active_default_outbound_sub_id(bundle);
+            let mut sorted_traffic: Vec<_> = bundle
+                .traffic_rules
+                .iter()
+                .filter(|r| is_traffic_rule_active_for_default_sub(r, active_default_sub))
+                .collect();
             sorted_traffic.sort_by_key(|r| r.priority);
             for tr in sorted_traffic {
                 let p = tr.payload.trim();
                 if p.is_empty() {
                     continue;
                 }
-                let raw_out =
-                    outbound_index.resolve_tag(&tr.target, &rt.default_outbound, "direct", "block");
-                let out_tag = match tr.target {
-                    OutboundTarget::Node(nid) if !compiled_node_ids.contains(&nid) => {
-                        "direct".to_string()
-                    }
-                    _ => raw_out,
+                let out_tag = if should_redirect_sub_group_rule(
+                    &rt.default_outbound,
+                    tr,
+                    &groups_by_id,
+                    &group_dispositions,
+                ) {
+                    default_outbound_tag.clone()
+                } else {
+                    outbound_index.resolve_tag(&tr.target, &rt.default_outbound, "direct", "block")
                 };
                 let rule_obj = match tr.kind {
                     TrafficRuleKind::Domain => json!({
@@ -756,8 +934,8 @@ impl CoreCompiler for XrayCompiler {
         });
 
         if rt.config_override.enabled && !rt.config_override.json_patch.trim().is_empty() {
-            let patch: Value =
-                serde_json::from_str(rt.config_override.json_patch.trim()).map_err(|e| {
+            let mut patch: Value = serde_json::from_str(rt.config_override.json_patch.trim())
+                .map_err(|e| {
                     AdapterError::Compile(coreflow_ir::trf!(
                         "JSON 覆写片段解析失败: {e}",
                         "Failed to parse the JSON override: {e}"
@@ -772,6 +950,7 @@ impl CoreCompiler for XrayCompiler {
                     .to_string(),
                 ));
             }
+            sanitize_json_patch_for_xray(&mut patch);
             deep_merge_json(&mut root, &patch);
         }
         if rt.config_override.js_enabled && !rt.config_override.js_script.trim().is_empty() {
@@ -787,9 +966,9 @@ impl CoreCompiler for XrayCompiler {
             ));
         }
 
-        // Strip Clash-only top-level keys accidentally injected by multi-core JS scripts.
+        // Strip Clash-only or SingBox-only top-level keys accidentally injected by multi-core scripts.
         if let Some(obj) = root.as_object_mut() {
-            for clash_key in [
+            for foreign_key in [
                 "proxies",
                 "proxy-groups",
                 "rules",
@@ -798,10 +977,17 @@ impl CoreCompiler for XrayCompiler {
                 "allow-lan",
                 "external-controller",
                 "secret",
+                "mode",
                 "tun",
                 "sniffer",
+                "experimental",
+                "route",
+                "ntp",
+                "endpoints",
+                "certificate",
+                "services",
             ] {
-                obj.remove(clash_key);
+                obj.remove(foreign_key);
             }
         }
 
@@ -880,6 +1066,55 @@ impl CoreCompiler for XrayCompiler {
             dynamic_inbounds,
             diagnostics: Vec::new(),
         })
+    }
+}
+
+fn sanitize_json_patch_for_xray(patch: &mut Value) {
+    const ALLOWED_TOP_KEYS: &[&str] = &[
+        "log",
+        "api",
+        "dns",
+        "routing",
+        "policy",
+        "inbounds",
+        "outbounds",
+        "transport",
+        "stats",
+        "reverse",
+        "fakedns",
+        "metrics",
+        "observatory",
+        "burstObservatory",
+    ];
+    let Some(obj) = patch.as_object_mut() else {
+        return;
+    };
+    obj.retain(|k, _| ALLOWED_TOP_KEYS.contains(&k.as_str()));
+    for arr_key in ["inbounds", "outbounds"] {
+        let drop_whole = obj
+            .get_mut(arr_key)
+            .and_then(|v| v.as_array_mut())
+            .is_some_and(|arr| {
+                let before = arr.len();
+                arr.retain(|item| !(item.get("type").is_some() && item.get("protocol").is_none()));
+                before > 0 && arr.is_empty()
+            });
+        if drop_whole {
+            obj.remove(arr_key);
+        }
+    }
+    if let Some(dns) = obj.get("dns").and_then(|v| v.as_object())
+        && (dns.contains_key("final") || dns.contains_key("rules"))
+    {
+        obj.remove("dns");
+    }
+    if let Some(log) = obj.get_mut("log").and_then(|v| v.as_object_mut()) {
+        log.remove("level");
+        log.remove("timestamp");
+        log.remove("output");
+        if log.is_empty() {
+            obj.remove("log");
+        }
     }
 }
 

@@ -3,17 +3,21 @@ use std::net::{IpAddr, Ipv4Addr, Ipv6Addr};
 
 use base64::Engine as _;
 use coreflow_ir::{
-    AppMatcher, CoreKind, EngineMode, GroupId, NodeDialOptions, NodeId, OutboundTarget,
-    ProtocolConfig, ProxyGroupKind, RoutingMode, StandaloneNode, TlsSettings, TrafficRuleKind,
-    TransportSettings, UnifiedIrBundle, normalize_ruleset_format, sanitize_ruleset_stem,
+    AppMatcher, ChainId, CoreKind, EngineMode, GroupId, NodeDialOptions, NodeId, OutboundTarget,
+    ProtocolConfig, ProxyGroup, ProxyGroupKind, RoutingMode, StandaloneNode, TlsSettings,
+    TrafficRuleKind, TransportSettings, UnifiedIrBundle, normalize_ruleset_format,
+    sanitize_ruleset_stem,
 };
 use serde_json::{Value, json};
 
-use crate::compat::collect_blocking_referenced_nodes;
+use crate::compat::{collect_blocking_referenced_nodes, collect_reachable_entities};
 use crate::compiler::{
-    CompileOptions, CompiledArtifact, CoreCompiler, OutboundIndex, SINGBOX_DEFAULT_SELECTOR,
-    build_dynamic_inbound_map_for_core, chain_hop_tag, group_chain_member_tags, group_tag,
-    node_tag, resolve_dialer_tag, singbox_clash_mode_name,
+    CompileOptions, CompiledArtifact, CoreCompiler, GroupDefaultDisposition, OutboundIndex,
+    SINGBOX_DEFAULT_SELECTOR, active_default_outbound_sub_id,
+    build_dynamic_inbound_map_with_options, chain_hop_tag, collect_group_compatible_nodes,
+    group_tag, is_traffic_rule_active_for_default_sub, node_tag, resolve_dialer_tag,
+    resolve_group_default_disposition, resolved_group_ordered_entries,
+    should_redirect_sub_group_rule, singbox_clash_mode_name,
 };
 use crate::override_engine::{deep_merge_json, run_js_override};
 use crate::sub_sync::apply_github_mirror_url;
@@ -26,7 +30,11 @@ impl CoreCompiler for SingBoxCompiler {
         CoreKind::SingBox
     }
 
-    fn compile(&self, bundle: &UnifiedIrBundle, opts: &CompileOptions) -> Result<CompiledArtifact> {
+    fn compile(
+        &self,
+        raw_bundle: &UnifiedIrBundle,
+        opts: &CompileOptions,
+    ) -> Result<CompiledArtifact> {
         if opts.control_api_secret.trim().is_empty() {
             return Err(AdapterError::Compile(
                 coreflow_ir::i18n::tr(
@@ -36,33 +44,36 @@ impl CoreCompiler for SingBoxCompiler {
                 .to_string(),
             ));
         }
+        let active_bundle = raw_bundle.without_disabled_subscriptions();
+        let bundle = &active_bundle;
         let rt = &bundle.runtime;
         let nodes_by_id: HashMap<NodeId, &StandaloneNode> =
             bundle.nodes.iter().map(|n| (n.id, n)).collect();
+        let groups_by_id: HashMap<GroupId, &ProxyGroup> =
+            bundle.proxy_groups.iter().map(|g| (g.id, g)).collect();
         let name_index: HashMap<NodeId, &str> = bundle
             .nodes
             .iter()
             .map(|n| (n.id, n.name.as_str()))
             .collect();
-        let outbound_idx = OutboundIndex::from_bundle(bundle);
+
+        // Pre-resolve group memberships once so regexes and member lists are never recomputed.
+        let resolved_group_nodes: HashMap<GroupId, Vec<NodeId>> = bundle
+            .proxy_groups
+            .iter()
+            .map(|g| {
+                (
+                    g.id,
+                    g.resolve_matching_nodes_with_index(&bundle.nodes, &name_index),
+                )
+            })
+            .collect();
 
         let use_dynamic = opts.use_dynamic_inbound_mapping
             || matches!(
                 rt.engine_mode,
                 EngineMode::NeAppProxy | EngineMode::WinDivert
             );
-        let dynamic_inbounds = if use_dynamic {
-            build_dynamic_inbound_map_for_core(
-                bundle,
-                CoreKind::SingBox,
-                &outbound_idx,
-                opts.dynamic_port_base,
-                "direct",
-                "block",
-            )?
-        } else {
-            Vec::new()
-        };
 
         // 1. Inbounds (sing-box 1.13+/1.14+: sniffing moved to route rule action `sniff`)
         let mut inbounds: Vec<Value> = vec![json!({
@@ -71,6 +82,15 @@ impl CoreCompiler for SingBoxCompiler {
             "listen": "127.0.0.1",
             "listen_port": rt.mixed_port
         })];
+
+        if let Some(dns_port) = opts.local_dns_listen_port.filter(|&p| p > 0) {
+            inbounds.push(json!({
+                "type": "direct",
+                "tag": "dns-local-in",
+                "listen": "127.0.0.1",
+                "listen_port": dns_port
+            }));
+        }
 
         // Native sing-box utun fast path (Plan A)
         let tun_active = rt.engine_mode == EngineMode::UtunSplit && rt.tun_enabled && !use_dynamic;
@@ -108,32 +128,6 @@ impl CoreCompiler for SingBoxCompiler {
             inbounds.push(tun);
         }
 
-        // Dynamic loopback SOCKS5 inbounds for multi-app independent outbounds
-        for dyn_in in &dynamic_inbounds {
-            inbounds.push(json!({
-                "type": "socks",
-                "tag": dyn_in.inbound_tag,
-                "listen": dyn_in.listen_addr,
-                "listen_port": dyn_in.listen_port,
-                "users": [{
-                    "username": dyn_in.socks_user,
-                    "password": dyn_in.socks_pass
-                }]
-            }));
-        }
-
-        // Pre-resolve group memberships once so regexes and member lists are never recomputed.
-        let resolved_group_nodes: HashMap<GroupId, Vec<NodeId>> = bundle
-            .proxy_groups
-            .iter()
-            .map(|g| {
-                (
-                    g.id,
-                    g.resolve_matching_nodes_with_index(&bundle.nodes, &name_index),
-                )
-            })
-            .collect();
-
         // 2. Outbounds & Endpoints (WireGuard moved from `outbounds` to `endpoints` in sing-box 1.11+/1.13+;
         //    `block` and `dns` special outbounds removed in 1.13+ in favor of route rule actions)
         let mut endpoints: Vec<Value> = Vec::new();
@@ -156,13 +150,13 @@ impl CoreCompiler for SingBoxCompiler {
             }
         }
 
+        let blocking = collect_blocking_referenced_nodes(
+            bundle,
+            CoreKind::SingBox,
+            &resolved_group_nodes,
+            &compiled_node_ids,
+        );
         if !failed_nodes.is_empty() {
-            let blocking = collect_blocking_referenced_nodes(
-                bundle,
-                CoreKind::SingBox,
-                &resolved_group_nodes,
-                &compiled_node_ids,
-            );
             for (nid, err) in failed_nodes {
                 if blocking.contains(&nid) {
                     return Err(err);
@@ -170,60 +164,401 @@ impl CoreCompiler for SingBoxCompiler {
             }
         }
 
+        let prelim_valid_chains: HashSet<ChainId> = bundle
+            .chains
+            .iter()
+            .filter(|c| {
+                c.validate_ref(&nodes_by_id).is_ok()
+                    && c.effective_hop_targets().iter().all(|t| match t {
+                        OutboundTarget::Node(nid) => compiled_node_ids.contains(nid),
+                        OutboundTarget::Group(gid) => !collect_group_compatible_nodes(
+                            *gid,
+                            &groups_by_id,
+                            &resolved_group_nodes,
+                            &compiled_node_ids,
+                        )
+                        .is_empty(),
+                        _ => false,
+                    })
+            })
+            .map(|c| c.id)
+            .collect();
+        let (_, reachable_chains, _) = collect_reachable_entities(
+            bundle,
+            CoreKind::SingBox,
+            &resolved_group_nodes,
+            &compiled_node_ids,
+            &prelim_valid_chains,
+        );
+
         // Track dedicated DNS resolvers for multi-hop detoured outbounds whose server is a domain
         // (prevents leaking exit-hop domains to domestic DNS while avoiding selector dependency cycles).
         let mut chain_hop_dns_servers: Vec<Value> = Vec::new();
         let mut seen_hop_dns: HashSet<String> = HashSet::new();
+        let mut compiled_chain_ids: HashSet<ChainId> = HashSet::new();
 
         for chain in &bundle.chains {
-            for (idx, hop_id) in chain.hops.iter().enumerate() {
-                let node = nodes_by_id.get(hop_id).ok_or_else(|| {
-                    AdapterError::Compile(coreflow_ir::trf!(
-                        "链路节点 {hop_id} 不存在",
-                        "Chain hop node {hop_id} does not exist"
-                    ))
-                })?;
+            let hop_targets = chain.effective_hop_targets();
+            if hop_targets.len() < 2 {
+                if reachable_chains.contains(&chain.id) {
+                    return Err(AdapterError::Compile(coreflow_ir::trf!(
+                        "链式代理「{}」至少需要 2 跳",
+                        "Proxy chain \"{}\" needs at least 2 hops",
+                        chain.name
+                    )));
+                }
+                continue;
+            }
+            if let Err(err) = chain.validate_ref(&nodes_by_id) {
+                if reachable_chains.contains(&chain.id) {
+                    return Err(AdapterError::Compile(err.to_string()));
+                }
+                continue;
+            }
+
+            let mut c_outs: Vec<Value> = Vec::new();
+            let mut c_eps: Vec<Value> = Vec::new();
+            let mut c_dns: Vec<(String, Value)> = Vec::new();
+            let mut prev_tag: Option<String> = None;
+            let mut chain_err: Option<AdapterError> = None;
+
+            for (idx, hop_target) in hop_targets.iter().enumerate() {
                 let tag = chain_hop_tag(chain.id, idx);
-                let (detour, domain_resolver) = if idx > 0 {
-                    let prev_tag = chain_hop_tag(chain.id, idx - 1);
-                    let resolver_tag = if node.server.parse::<IpAddr>().is_err() {
-                        let dns_tag = format!("dns-via-{prev_tag}");
-                        if seen_hop_dns.insert(dns_tag.clone()) {
-                            chain_hop_dns_servers.push(build_singbox_dns_server(
-                                &dns_tag,
-                                &rt.dns.remote_dns,
-                                Some(&prev_tag),
-                            ));
+                match hop_target {
+                    OutboundTarget::Node(hop_id) => {
+                        let Some(node) = nodes_by_id.get(hop_id).copied() else {
+                            chain_err = Some(AdapterError::Compile(coreflow_ir::trf!(
+                                "链路节点 {hop_id} 不存在",
+                                "Chain hop node {hop_id} does not exist"
+                            )));
+                            break;
+                        };
+                        let (detour, domain_resolver) = if let Some(ptag) = &prev_tag {
+                            let resolver_tag = if node.server.parse::<IpAddr>().is_err() {
+                                let dns_tag = format!("dns-via-{ptag}");
+                                if !seen_hop_dns.contains(&dns_tag)
+                                    && !c_dns.iter().any(|(t, _)| t == &dns_tag)
+                                {
+                                    c_dns.push((
+                                        dns_tag.clone(),
+                                        build_singbox_dns_server(
+                                            &dns_tag,
+                                            &rt.dns.remote_dns,
+                                            Some(ptag),
+                                        ),
+                                    ));
+                                }
+                                Some(dns_tag)
+                            } else {
+                                None
+                            };
+                            (Some(ptag.clone()), resolver_tag)
+                        } else {
+                            (None, None)
+                        };
+                        match compile_singbox_target(
+                            node,
+                            tag.clone(),
+                            detour,
+                            domain_resolver.as_deref(),
+                        ) {
+                            Ok(SingBoxTarget::Outbound(v)) => c_outs.push(v),
+                            Ok(SingBoxTarget::Endpoint(v)) => c_eps.push(v),
+                            Err(e) => {
+                                chain_err = Some(e);
+                                break;
+                            }
                         }
-                        Some(dns_tag)
-                    } else {
-                        None
-                    };
-                    (Some(prev_tag), resolver_tag)
-                } else {
-                    (None, None)
-                };
-                match compile_singbox_target(node, tag, detour, domain_resolver.as_deref())? {
-                    SingBoxTarget::Outbound(v) => outbounds.push(v),
-                    SingBoxTarget::Endpoint(v) => endpoints.push(v),
+                        prev_tag = Some(tag);
+                    }
+                    OutboundTarget::Group(gid) => {
+                        let Some(grp) = groups_by_id.get(gid).copied() else {
+                            chain_err = Some(AdapterError::Compile(coreflow_ir::trf!(
+                                "链路策略组 {gid} 不存在",
+                                "Chain hop group {gid} does not exist"
+                            )));
+                            break;
+                        };
+                        let member_nids = collect_group_compatible_nodes(
+                            *gid,
+                            &groups_by_id,
+                            &resolved_group_nodes,
+                            &compiled_node_ids,
+                        );
+                        if member_nids.is_empty() {
+                            chain_err = Some(AdapterError::Incompatible(coreflow_ir::trf!(
+                                "链路「{}」引用的策略组「{}」没有可用节点",
+                                "Group \"{1}\" in chain \"{0}\" has no compatible nodes",
+                                chain.name,
+                                grp.name
+                            )));
+                            break;
+                        }
+                        if let Some(ptag) = &prev_tag {
+                            let mut hop_member_tags = Vec::with_capacity(member_nids.len());
+                            for (mi, mnid) in member_nids.iter().enumerate() {
+                                let Some(mnode) = nodes_by_id.get(mnid).copied() else {
+                                    continue;
+                                };
+                                let mtag = format!("{tag}-m-{mi}");
+                                let resolver_tag = if mnode.server.parse::<IpAddr>().is_err() {
+                                    let dns_tag = format!("dns-via-{ptag}");
+                                    if !seen_hop_dns.contains(&dns_tag)
+                                        && !c_dns.iter().any(|(t, _)| t == &dns_tag)
+                                    {
+                                        c_dns.push((
+                                            dns_tag.clone(),
+                                            build_singbox_dns_server(
+                                                &dns_tag,
+                                                &rt.dns.remote_dns,
+                                                Some(ptag),
+                                            ),
+                                        ));
+                                    }
+                                    Some(dns_tag)
+                                } else {
+                                    None
+                                };
+                                match compile_singbox_target(
+                                    mnode,
+                                    mtag.clone(),
+                                    Some(ptag.clone()),
+                                    resolver_tag.as_deref(),
+                                ) {
+                                    Ok(SingBoxTarget::Outbound(v)) => {
+                                        hop_member_tags.push(mtag);
+                                        c_outs.push(v);
+                                    }
+                                    Ok(SingBoxTarget::Endpoint(v)) => {
+                                        hop_member_tags.push(mtag);
+                                        c_eps.push(v);
+                                    }
+                                    Err(_) => {}
+                                }
+                            }
+                            if hop_member_tags.is_empty() {
+                                chain_err = Some(AdapterError::Incompatible(coreflow_ir::trf!(
+                                    "链路「{}」第 {} 跳策略组编译为空",
+                                    "Hop {1} group in chain \"{0}\" compiled to 0 members",
+                                    chain.name,
+                                    idx + 1
+                                )));
+                                break;
+                            }
+                            let default_mtag = grp
+                                .selected
+                                .as_ref()
+                                .and_then(|sel| match sel {
+                                    OutboundTarget::Node(snid) => member_nids
+                                        .iter()
+                                        .position(|id| id == snid)
+                                        .and_then(|pos| hop_member_tags.get(pos).cloned()),
+                                    _ => None,
+                                })
+                                .unwrap_or_else(|| hop_member_tags[0].clone());
+                            if grp.kind == ProxyGroupKind::Select {
+                                c_outs.push(json!({
+                                    "type": "selector",
+                                    "tag": tag,
+                                    "outbounds": hop_member_tags,
+                                    "default": default_mtag,
+                                    "interrupt_exist_connections": true
+                                }));
+                            } else {
+                                let test_url = if grp.test_url.trim().is_empty() {
+                                    "https://www.gstatic.com/generate_204"
+                                } else {
+                                    grp.test_url.trim()
+                                };
+                                c_outs.push(json!({
+                                    "type": "urltest",
+                                    "tag": tag,
+                                    "outbounds": hop_member_tags,
+                                    "url": test_url,
+                                    "interval": format!("{}s", grp.interval_secs.max(10)),
+                                    "tolerance": if grp.tolerance_ms == 0 { 50 } else { grp.tolerance_ms },
+                                    "idle_timeout": "30m",
+                                    "interrupt_exist_connections": true
+                                }));
+                            }
+                        } else if !grp.chains.contains(&chain.id) {
+                            let gt = group_tag(*gid);
+                            c_outs.push(json!({
+                                "type": "selector",
+                                "tag": tag,
+                                "outbounds": [gt.clone()],
+                                "default": gt,
+                                "interrupt_exist_connections": true
+                            }));
+                        } else {
+                            let hop_member_tags: Vec<String> =
+                                member_nids.iter().map(|id| node_tag(*id)).collect();
+                            let default_mtag = hop_member_tags[0].clone();
+                            c_outs.push(json!({
+                                "type": "selector",
+                                "tag": tag,
+                                "outbounds": hop_member_tags,
+                                "default": default_mtag,
+                                "interrupt_exist_connections": true
+                            }));
+                        }
+                        prev_tag = Some(tag);
+                    }
+                    _ => {
+                        chain_err = Some(AdapterError::Compile(coreflow_ir::trf!(
+                            "链路「{}」包含不支持的跳类型",
+                            "Chain \"{}\" contains an unsupported hop kind",
+                            chain.name
+                        )));
+                        break;
+                    }
+                }
+            }
+
+            if let Some(err) = chain_err {
+                if reachable_chains.contains(&chain.id) {
+                    return Err(err);
+                }
+                continue;
+            }
+            for (dtag, dval) in c_dns {
+                seen_hop_dns.insert(dtag);
+                chain_hop_dns_servers.push(dval);
+            }
+            outbounds.extend(c_outs);
+            endpoints.extend(c_eps);
+            compiled_chain_ids.insert(chain.id);
+        }
+
+        let group_dispositions: HashMap<GroupId, GroupDefaultDisposition> = bundle
+            .proxy_groups
+            .iter()
+            .map(|g| {
+                let mut vis = HashSet::new();
+                (
+                    g.id,
+                    resolve_group_default_disposition(
+                        g.id,
+                        &groups_by_id,
+                        &resolved_group_nodes,
+                        &compiled_node_ids,
+                        &compiled_chain_ids,
+                        &mut vis,
+                    ),
+                )
+            })
+            .collect();
+
+        // Reject-first groups (`[REJECT]`, `[REJECT, DIRECT]` with `selected != Some(Direct)`, or
+        // `selected == Some(Block)`) resolve to `"block"` (`"action": "reject"`) because sing-box 1.13+
+        // removed the special `"block"` outbound from selector member lists.
+        let reject_only_groups: HashSet<GroupId> = group_dispositions
+            .iter()
+            .filter_map(|(&gid, &disp)| (disp == GroupDefaultDisposition::Block).then_some(gid))
+            .collect();
+
+        // Mihomo `dialer-proxy` imports: recompile nodes that dial through another outbound,
+        // synthesizing a remote DNS resolver over `detour` when `node.server` is a domain!
+        let available_group_ids: HashSet<GroupId> = bundle
+            .proxy_groups
+            .iter()
+            .map(|g| g.id)
+            .filter(|gid| !reject_only_groups.contains(gid))
+            .collect();
+        let dial_candidate_ids: Vec<NodeId> = bundle
+            .nodes
+            .iter()
+            .filter(|n| compiled_node_ids.contains(&n.id) && n.dial_opts.dialer.is_some())
+            .map(|n| n.id)
+            .collect();
+        for nid in dial_candidate_ids {
+            let node = nodes_by_id[&nid];
+            let tag = node_tag(node.id);
+            let Some(detour) = resolve_dialer_tag(
+                node,
+                bundle,
+                &compiled_node_ids,
+                &compiled_chain_ids,
+                &resolved_group_nodes,
+                &available_group_ids,
+            ) else {
+                if blocking.contains(&node.id) {
+                    return Err(AdapterError::Incompatible(coreflow_ir::trf!(
+                        "节点「{}」的前置拨号代理 (dialer-proxy) 无效或不兼容，禁止降级为直连",
+                        "Node \"{}\" has an invalid or incompatible dialer-proxy; refusing to strip it and dial directly",
+                        node.name
+                    )));
+                }
+                compiled_node_ids.remove(&node.id);
+                outbounds.retain(|o| o["tag"] != tag.as_str());
+                endpoints.retain(|o| o["tag"] != tag.as_str());
+                continue;
+            };
+            let resolver_tag = if node.server.parse::<IpAddr>().is_err() {
+                let dns_tag = format!("dns-via-{detour}");
+                if seen_hop_dns.insert(dns_tag.clone()) {
+                    chain_hop_dns_servers.push(build_singbox_dns_server(
+                        &dns_tag,
+                        &rt.dns.remote_dns,
+                        Some(&detour),
+                    ));
+                }
+                Some(dns_tag)
+            } else {
+                None
+            };
+            match compile_singbox_target(node, tag.clone(), Some(detour), resolver_tag.as_deref())?
+            {
+                SingBoxTarget::Outbound(v) => {
+                    if let Some(slot) = outbounds.iter_mut().find(|o| o["tag"] == tag.as_str()) {
+                        *slot = v;
+                    }
+                }
+                SingBoxTarget::Endpoint(v) => {
+                    if let Some(slot) = endpoints.iter_mut().find(|o| o["tag"] == tag.as_str()) {
+                        *slot = v;
+                    }
                 }
             }
         }
 
-        let group_ids: HashSet<GroupId> = bundle.proxy_groups.iter().map(|g| g.id).collect();
-        let mut reject_only_groups: HashSet<GroupId> = HashSet::new();
-        for group in &bundle.proxy_groups {
-            let has_sub = group
-                .sub_groups
-                .iter()
-                .any(|cid| group_ids.contains(cid) && *cid != group.id);
-            let has_node = resolved_group_nodes
-                .get(&group.id)
-                .is_some_and(|v| v.iter().any(|mid| compiled_node_ids.contains(mid)));
-            if group.include_reject && !group.include_direct && !has_sub && !has_node {
-                reject_only_groups.insert(group.id);
+        let outbound_idx =
+            OutboundIndex::from_compiled(bundle, &compiled_node_ids, &compiled_chain_ids);
+        let mut dynamic_inbounds = if use_dynamic {
+            build_dynamic_inbound_map_with_options(
+                bundle,
+                CoreKind::SingBox,
+                &outbound_idx,
+                opts.dynamic_port_base,
+                "direct",
+                "block",
+                &opts.reuse_dynamic_inbounds,
+                opts.local_dns_listen_port,
+            )?
+        } else {
+            Vec::new()
+        };
+        for dyn_in in &mut dynamic_inbounds {
+            let eff = match &dyn_in.target {
+                OutboundTarget::DefaultOutbound => &rt.default_outbound,
+                other => other,
+            };
+            if matches!(eff, OutboundTarget::Group(gid) if reject_only_groups.contains(gid)) {
+                dyn_in.target_outbound_tag = "block".to_string();
             }
+            inbounds.push(json!({
+                "type": "socks",
+                "tag": dyn_in.inbound_tag,
+                "listen": dyn_in.listen_addr,
+                "listen_port": dyn_in.listen_port,
+                "users": [{
+                    "username": dyn_in.socks_user,
+                    "password": dyn_in.socks_pass
+                }]
+            }));
         }
+
+        let group_ids: HashSet<GroupId> = bundle.proxy_groups.iter().map(|g| g.id).collect();
 
         // Proxy-type default outbounds are routed through the `cf-default` selector so switching the
         // default node / chain / group / Direct is a zero-restart Clash API `PUT /proxies/cf-default` call.
@@ -243,8 +578,8 @@ impl CoreCompiler for SingBoxCompiler {
                     bundle
                         .chains
                         .iter()
-                        .filter(|c| !c.hops.is_empty())
-                        .map(|c| chain_hop_tag(c.id, c.hops.len() - 1)),
+                        .filter(|c| compiled_chain_ids.contains(&c.id) && c.hop_len() > 0)
+                        .map(|c| chain_hop_tag(c.id, c.hop_len() - 1)),
                 )
                 .chain(
                     bundle
@@ -274,42 +609,6 @@ impl CoreCompiler for SingBoxCompiler {
             SINGBOX_DEFAULT_SELECTOR.to_string()
         };
 
-        // Mihomo `dialer-proxy` imports: recompile nodes that dial through another outbound.
-        let available_group_ids: HashSet<GroupId> = bundle
-            .proxy_groups
-            .iter()
-            .map(|g| g.id)
-            .filter(|gid| !reject_only_groups.contains(gid))
-            .collect();
-        for node in bundle
-            .nodes
-            .iter()
-            .filter(|n| compiled_node_ids.contains(&n.id))
-        {
-            let Some(detour) = resolve_dialer_tag(
-                node,
-                bundle,
-                &compiled_node_ids,
-                &resolved_group_nodes,
-                &available_group_ids,
-            ) else {
-                continue;
-            };
-            let tag = node_tag(node.id);
-            match compile_singbox_target(node, tag.clone(), Some(detour), None)? {
-                SingBoxTarget::Outbound(v) => {
-                    if let Some(slot) = outbounds.iter_mut().find(|o| o["tag"] == tag.as_str()) {
-                        *slot = v;
-                    }
-                }
-                SingBoxTarget::Endpoint(v) => {
-                    if let Some(slot) = endpoints.iter_mut().find(|o| o["tag"] == tag.as_str()) {
-                        *slot = v;
-                    }
-                }
-            }
-        }
-
         let resolve_sb_target = |target: &OutboundTarget| -> String {
             match target {
                 OutboundTarget::Group(gid) if reject_only_groups.contains(gid) => {
@@ -325,24 +624,35 @@ impl CoreCompiler for SingBoxCompiler {
                 continue;
             }
             let mut member_tags: Vec<String> = Vec::new();
-            for child_gid in &group.sub_groups {
-                if group_ids.contains(child_gid)
-                    && *child_gid != group.id
-                    && !reject_only_groups.contains(child_gid)
-                {
-                    member_tags.push(group_tag(*child_gid));
-                }
-            }
-            if let Some(mids) = resolved_group_nodes.get(&group.id) {
-                for mid in mids {
-                    if compiled_node_ids.contains(mid) {
-                        member_tags.push(node_tag(*mid));
+            let mut seen_mtags: HashSet<String> = HashSet::new();
+            let ordered =
+                resolved_group_ordered_entries(group, resolved_group_nodes.get(&group.id));
+            for entry in ordered {
+                let tag_opt = match entry {
+                    OutboundTarget::Direct => Some("direct".to_string()),
+                    OutboundTarget::Block => None,
+                    OutboundTarget::Group(child_gid)
+                        if group_ids.contains(&child_gid)
+                            && child_gid != group.id
+                            && !reject_only_groups.contains(&child_gid) =>
+                    {
+                        Some(group_tag(child_gid))
                     }
+                    OutboundTarget::Node(mid) if compiled_node_ids.contains(&mid) => {
+                        Some(node_tag(mid))
+                    }
+                    OutboundTarget::Chain(cid) if compiled_chain_ids.contains(&cid) => bundle
+                        .chains
+                        .iter()
+                        .find(|c| c.id == cid && c.hop_len() > 0)
+                        .map(|c| chain_hop_tag(c.id, c.hop_len() - 1)),
+                    _ => None,
+                };
+                if let Some(mtag) = tag_opt
+                    && seen_mtags.insert(mtag.clone())
+                {
+                    member_tags.push(mtag);
                 }
-            }
-            member_tags.extend(group_chain_member_tags(group, bundle));
-            if group.include_direct {
-                member_tags.push("direct".to_string());
             }
             if member_tags.is_empty() {
                 member_tags.push("direct".to_string());
@@ -350,19 +660,19 @@ impl CoreCompiler for SingBoxCompiler {
             let g_tag = group_tag(group.id);
             match group.kind {
                 ProxyGroupKind::Select => {
-                    let mut sel = json!({
+                    let default_member = group
+                        .selected
+                        .as_ref()
+                        .map(&resolve_sb_target)
+                        .filter(|pref_tag| member_tags.iter().any(|m| m == pref_tag))
+                        .unwrap_or_else(|| member_tags[0].clone());
+                    outbounds.push(json!({
                         "type": "selector",
                         "tag": g_tag,
                         "outbounds": member_tags,
-                        "interrupt_exist_connections": false
-                    });
-                    if let Some(pref) = &group.selected {
-                        let pref_tag = resolve_sb_target(pref);
-                        if member_tags.iter().any(|m| m == &pref_tag) {
-                            sel["default"] = json!(pref_tag);
-                        }
-                    }
-                    outbounds.push(sel);
+                        "default": default_member,
+                        "interrupt_exist_connections": true
+                    }));
                 }
                 ProxyGroupKind::UrlTest
                 | ProxyGroupKind::Fallback
@@ -386,7 +696,7 @@ impl CoreCompiler for SingBoxCompiler {
                         "interval": format!("{}s", group.interval_secs.max(10)),
                         "tolerance": tolerance,
                         "idle_timeout": "30m",
-                        "interrupt_exist_connections": false
+                        "interrupt_exist_connections": true
                     }));
                 }
             }
@@ -398,7 +708,7 @@ impl CoreCompiler for SingBoxCompiler {
                 "tag": SINGBOX_DEFAULT_SELECTOR,
                 "outbounds": default_selector_members,
                 "default": concrete_default,
-                "interrupt_exist_connections": false
+                "interrupt_exist_connections": true
             }));
         }
 
@@ -581,8 +891,11 @@ impl CoreCompiler for SingBoxCompiler {
                 }));
             }
         }
-        // `protocol: dns` needs the sniff action; the port match keeps DNS hijacking (and Fake-IP)
-        // working when sniffing is disabled.
+        // `protocol: dns` needs the sniff action; the port match and `dns-local-in` inbound match
+        // keep DNS hijacking (and Fake-IP / WinDivert loopback DNS) working even when sniffing is disabled.
+        if opts.local_dns_listen_port.is_some_and(|p| p > 0) {
+            rules.push(json!({ "inbound": ["dns-local-in"], "action": "hijack-dns" }));
+        }
         rules.push(json!({ "protocol": "dns", "action": "hijack-dns" }));
         rules.push(json!({ "port": 53, "action": "hijack-dns" }));
 
@@ -631,9 +944,12 @@ impl CoreCompiler for SingBoxCompiler {
 
         if rt.routing_mode != RoutingMode::Direct {
             for dyn_in in &dynamic_inbounds {
-                // In Rule mode, unmatched apps on the `DefaultOutbound` dynamic inbound must fall
-                // through `traffic_rules` / `block_ads` / `bypass_cn` instead of short-circuiting.
+                // In Rule mode (when `!app_whitelist_only`), unmatched apps on `DefaultOutbound`
+                // must fall through `traffic_rules` / `block_ads` / `bypass_cn`.
+                // When `app_whitelist_only` is true, `route.final` is `"direct"`, so whitelisted
+                // apps using `DefaultOutbound` MUST explicitly route to `default_ref` here!
                 if rt.routing_mode == RoutingMode::Rule
+                    && !rt.app_whitelist_only
                     && dyn_in.target == OutboundTarget::DefaultOutbound
                 {
                     continue;
@@ -747,15 +1063,28 @@ impl CoreCompiler for SingBoxCompiler {
                     }
                 }
 
-                let mut sorted_traffic: Vec<_> =
-                    bundle.traffic_rules.iter().filter(|r| r.enabled).collect();
+                let active_default_sub = active_default_outbound_sub_id(bundle);
+                let mut sorted_traffic: Vec<_> = bundle
+                    .traffic_rules
+                    .iter()
+                    .filter(|r| is_traffic_rule_active_for_default_sub(r, active_default_sub))
+                    .collect();
                 sorted_traffic.sort_by_key(|r| r.priority);
                 for tr in sorted_traffic {
                     let payload = tr.payload.trim();
                     if payload.is_empty() {
                         continue;
                     }
-                    let outbound = resolve_sb_target(&tr.target);
+                    let outbound = if should_redirect_sub_group_rule(
+                        &rt.default_outbound,
+                        tr,
+                        &groups_by_id,
+                        &group_dispositions,
+                    ) {
+                        default_ref.clone()
+                    } else {
+                        resolve_sb_target(&tr.target)
+                    };
                     let rule_val = match tr.kind {
                         TrafficRuleKind::Domain => Some(json!({ "domain": [payload] })),
                         TrafficRuleKind::DomainSuffix => {
@@ -986,8 +1315,8 @@ impl CoreCompiler for SingBoxCompiler {
             });
         }
         if rt.config_override.enabled && !rt.config_override.json_patch.trim().is_empty() {
-            let patch: Value =
-                serde_json::from_str(rt.config_override.json_patch.trim()).map_err(|e| {
+            let mut patch: Value = serde_json::from_str(rt.config_override.json_patch.trim())
+                .map_err(|e| {
                     AdapterError::Compile(coreflow_ir::trf!(
                         "JSON 覆写片段解析失败: {e}",
                         "Failed to parse the JSON override: {e}"
@@ -1002,6 +1331,7 @@ impl CoreCompiler for SingBoxCompiler {
                     .to_string(),
                 ));
             }
+            sanitize_json_patch_for_singbox(&mut patch);
             deep_merge_json(&mut root, &patch);
         }
         if rt.config_override.js_enabled && !rt.config_override.js_script.trim().is_empty() {
@@ -1070,6 +1400,61 @@ impl CoreCompiler for SingBoxCompiler {
             dynamic_inbounds,
             diagnostics: Vec::new(),
         })
+    }
+}
+
+fn sanitize_json_patch_for_singbox(patch: &mut Value) {
+    const ALLOWED_TOP_KEYS: &[&str] = &[
+        "$schema",
+        "log",
+        "dns",
+        "ntp",
+        "certificate",
+        "endpoints",
+        "inbounds",
+        "outbounds",
+        "route",
+        "services",
+        "experimental",
+    ];
+    let Some(obj) = patch.as_object_mut() else {
+        return;
+    };
+    obj.retain(|k, _| ALLOWED_TOP_KEYS.contains(&k.as_str()));
+    for arr_key in ["inbounds", "outbounds"] {
+        let drop_whole = obj
+            .get_mut(arr_key)
+            .and_then(|v| v.as_array_mut())
+            .is_some_and(|arr| {
+                let before = arr.len();
+                arr.retain(|item| !(item.get("protocol").is_some() && item.get("type").is_none()));
+                before > 0 && arr.is_empty()
+            });
+        if drop_whole {
+            obj.remove(arr_key);
+        }
+    }
+    if let Some(dns) = obj.get("dns").and_then(|v| v.as_object()) {
+        let xray_shaped_dns = dns
+            .get("servers")
+            .and_then(|s| s.as_array())
+            .is_some_and(|arr| {
+                arr.iter().any(|item| {
+                    item.is_string()
+                        || (item.get("address").is_some() && item.get("type").is_none())
+                })
+            });
+        if xray_shaped_dns {
+            obj.remove("dns");
+        }
+    }
+    if let Some(log) = obj.get_mut("log").and_then(|v| v.as_object_mut()) {
+        log.remove("loglevel");
+        log.remove("access");
+        log.remove("error");
+        if log.is_empty() {
+            obj.remove("log");
+        }
     }
 }
 

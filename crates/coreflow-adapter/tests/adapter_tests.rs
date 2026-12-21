@@ -704,7 +704,7 @@ function main(config, profileName) {
     if run_js {
         assert!(mh.config_content.contains("unified-delay: true"));
     }
-    assert!(mh.config_content.contains("store-selected: true"));
+    assert!(mh.config_content.contains("store-selected: false"));
     assert!(mh.config_content.contains("store-fake-ip: true"));
     assert!(mh.config_content.contains("GEOSITE,cn,DIRECT"));
     assert!(mh.config_content.contains("GEOIP,cn,DIRECT,no-resolve"));
@@ -1357,12 +1357,21 @@ async fn test_empirical_singbox_zero_outage_hot_switch_and_wait_until_ready() {
         .expect("hot-switch Node A -> Node B");
     running_cfg = apply_singbox_runtime_selections_to_json(&running_cfg, &plan_b).unwrap();
 
-    // Existing long-lived TCP stream stays 100% alive on Node A!
-    long_conn.write_all(b"?ping2").await.unwrap();
-    long_conn.read_exact(&mut reply).await.unwrap();
-    assert_eq!(
-        &reply, b"Aping2",
-        "long-lived connection must NOT drop on node switch"
+    // Existing long-lived TCP stream on old Node A is cleanly interrupted (`interrupt_exist_connections: true`)
+    // so pooled HTTP/2 / HTTP/3 connections never stay pinned to the stale node after switching!
+    let stale_after_switch = async {
+        long_conn.write_all(b"?ping2").await.map_err(|_| ())?;
+        long_conn
+            .read_exact(&mut reply)
+            .await
+            .map(|_| reply)
+            .map_err(|_| ())
+    }
+    .await;
+    assert_ne!(
+        stale_after_switch,
+        Ok(*b"Aping2"),
+        "long-lived connection on old Node A must be interrupted on selector switch"
     );
 
     // New TCP connection immediately routes via Node B!
@@ -1371,7 +1380,7 @@ async fn test_empirical_singbox_zero_outage_hot_switch_and_wait_until_ready() {
     conn_b.read_exact(&mut reply).await.unwrap();
     assert_eq!(&reply, b"Bping3", "new connection must route via Node B");
 
-    // 3. Hot-switch routing mode: Rule -> Global -> Direct -> Rule (zero restarts, zero drops!)
+    // 3. Hot-switch routing mode: Rule -> Global -> Direct -> Rule (zero sidecar restarts!)
     for (next_mode, expected_first_byte) in [
         (RoutingMode::Global, b'B'),
         (RoutingMode::Direct, b'?'),
@@ -1390,11 +1399,6 @@ async fn test_empirical_singbox_zero_outage_hot_switch_and_wait_until_ready() {
             .await
             .expect("apply mode hot-switch");
         running_cfg = apply_singbox_runtime_selections_to_json(&running_cfg, &mode_plan).unwrap();
-
-        // Long-lived connection STILL alive!
-        long_conn.write_all(b"?keep!").await.unwrap();
-        long_conn.read_exact(&mut reply).await.unwrap();
-        assert_eq!(&reply, b"Akeep!");
 
         // New connection follows the newly switched Clash mode!
         let mut probe_conn = open_socks5_via_mixed(mixed_port, echo_port).await;
@@ -1640,7 +1644,29 @@ module.exports = (config) => {
             .iter()
             .find(|g| g["name"].as_str() == Some(group_tag(main_grp.id).as_str()))
             .expect("main group keeps internal group-<uuid> REST tag");
-        assert_eq!(main_out["proxies"][0].as_str(), Some("🇭🇰 香港自动"));
+        let main_proxies = main_out["proxies"].as_sequence().unwrap();
+        assert_eq!(
+            main_proxies[0].as_str(),
+            Some(node_tag(hk_node.id).as_str()),
+            "js-auto-region-groups must push (not unshift) so explicit first member stays default"
+        );
+        assert!(
+            main_proxies
+                .iter()
+                .any(|p| p.as_str() == Some("🇭🇰 香港自动"))
+        );
+        let global_out = groups
+            .iter()
+            .find(|g| g["name"].as_str() == Some("GLOBAL"))
+            .unwrap();
+        assert!(
+            !global_out["proxies"]
+                .as_sequence()
+                .unwrap()
+                .iter()
+                .any(|p| p.as_str() == Some("🇭🇰 香港自动")),
+            "js-auto-region-groups must skip GLOBAL selector"
+        );
     }
 
     // 5. ADAPT-04: Malicious overrides attempting controller hijack / UI RCE / LAN exposure are neutralized
@@ -2376,4 +2402,869 @@ fn test_real_cores_accept_compiled_sample_bundle() {
             run_core_check(kind, &artifact.config_content, ext);
         }
     }
+}
+
+#[test]
+fn test_wave1_group_member_order_and_a1_rule_mode_default_node_across_all_cores() {
+    let sub_yaml = r#"
+proxies:
+  - { name: "HK-Default", type: ss, server: hk.real-node.net, port: 8388, cipher: aes-256-gcm, password: pw }
+  - { name: "JP-Picked", type: ss, server: jp.real-node.net, port: 8388, cipher: aes-256-gcm, password: pw }
+  - { name: "US-Manual", type: ss, server: us.real-node.net, port: 8388, cipher: aes-256-gcm, password: pw }
+proxy-groups:
+  - name: "🚀 节点选择"
+    type: select
+    proxies: ["HK-Default", "JP-Picked", "US-Manual"]
+  - name: "📲 电报消息"
+    type: select
+    proxies: ["🚀 节点选择", "HK-Default"]
+  - name: "🍎 苹果服务"
+    type: select
+    proxies: ["DIRECT", "🚀 节点选择"]
+  - name: "🛑 广告拦截"
+    type: select
+    proxies: ["REJECT", "DIRECT"]
+rules:
+  - DOMAIN-SUFFIX,t.me,📲 电报消息
+  - DOMAIN-SUFFIX,apple.com,🍎 苹果服务
+  - DOMAIN-SUFFIX,ads.example.net,🛑 广告拦截
+  - MATCH,🚀 节点选择
+"#;
+    let raw_pipe = coreflow_ir::SubStorePipeline {
+        enabled: false,
+        ..Default::default()
+    };
+    let mut parsed =
+        coreflow_ir::parse_subscription_full(sub_yaml, "MainSub", Some(&raw_pipe)).unwrap();
+    let sub = SubscriptionProfile::new("MainSub", "https://sub.example.net/clash.yaml");
+    for n in &mut parsed.nodes {
+        n.source_sub_id = Some(sub.id);
+    }
+    for g in &mut parsed.proxy_groups {
+        g.source_sub_id = Some(sub.id);
+    }
+    for r in &mut parsed.traffic_rules {
+        r.source_sub_id = Some(sub.id);
+    }
+
+    let jp_id = parsed
+        .nodes
+        .iter()
+        .find(|n| n.name == "JP-Picked")
+        .unwrap()
+        .id;
+    let us_id = parsed
+        .nodes
+        .iter()
+        .find(|n| n.name == "US-Manual")
+        .unwrap()
+        .id;
+    let main_gid = parsed
+        .proxy_groups
+        .iter()
+        .find(|g| g.name == "🚀 节点选择")
+        .unwrap()
+        .id;
+    let tg_gid = parsed
+        .proxy_groups
+        .iter()
+        .find(|g| g.name == "📲 电报消息")
+        .unwrap()
+        .id;
+    let apple_gid = parsed
+        .proxy_groups
+        .iter()
+        .find(|g| g.name == "🍎 苹果服务")
+        .unwrap()
+        .id;
+    let ad_gid = parsed
+        .proxy_groups
+        .iter()
+        .find(|g| g.name == "🛑 广告拦截")
+        .unwrap()
+        .id;
+
+    // User custom rule (`source_sub_id: None`) explicitly targeting `🚀 节点选择` must NOT be overridden by A1!
+    let mut custom_rule = coreflow_ir::TrafficRule::new(
+        coreflow_ir::TrafficRuleKind::DomainSuffix,
+        "custom-group.example.net",
+        OutboundTarget::Group(main_gid),
+    );
+    custom_rule.priority = 1;
+    parsed.traffic_rules.push(custom_rule);
+
+    // Part A: `default_outbound = Group(main_gid)` preserves full multi-group topology AND exact member order!
+    let group_bundle = UnifiedIrBundle {
+        nodes: parsed.nodes.clone(),
+        proxy_groups: parsed.proxy_groups.clone(),
+        traffic_rules: parsed.traffic_rules.clone(),
+        subscriptions: vec![sub.clone()],
+        runtime: RuntimeConfig {
+            routing_mode: RoutingMode::Rule,
+            default_outbound: OutboundTarget::Group(main_gid),
+            ..Default::default()
+        },
+        ..Default::default()
+    };
+
+    let sb_grp =
+        compile_bundle(&group_bundle, CoreKind::SingBox, &CompileOptions::default()).unwrap();
+    run_core_check(CoreKind::SingBox, &sb_grp.config_content, "json");
+    let sb_grp_v: serde_json::Value = serde_json::from_str(&sb_grp.config_content).unwrap();
+    let apple_sb = sb_grp_v["outbounds"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|o| o["tag"] == group_tag(apple_gid))
+        .unwrap();
+    assert_eq!(
+        apple_sb["outbounds"][0], "direct",
+        "[DIRECT, 🚀 节点选择] must keep direct first"
+    );
+    assert_eq!(apple_sb["default"], "direct");
+    assert_eq!(apple_sb["interrupt_exist_connections"], true);
+    let sb_rules = sb_grp_v["route"]["rules"].as_array().unwrap();
+    assert!(
+        sb_rules
+            .iter()
+            .any(|r| r["domain_suffix"][0] == "ads.example.net" && r["action"] == "reject"),
+        "[REJECT, DIRECT] group must be recognized as reject-first in SingBox"
+    );
+    assert!(
+        sb_rules
+            .iter()
+            .any(|r| r["domain_suffix"][0] == "t.me" && r["outbound"] == group_tag(tg_gid))
+    );
+
+    let mh_grp =
+        compile_bundle(&group_bundle, CoreKind::Mihomo, &CompileOptions::default()).unwrap();
+    run_core_check(CoreKind::Mihomo, &mh_grp.config_content, "yaml");
+    let mh_grp_v: serde_yaml::Value = serde_yaml::from_str(&mh_grp.config_content).unwrap();
+    let mh_groups = mh_grp_v["proxy-groups"].as_sequence().unwrap();
+    let apple_mh = mh_groups
+        .iter()
+        .find(|g| g["name"].as_str() == Some(group_tag(apple_gid).as_str()))
+        .unwrap();
+    assert_eq!(apple_mh["proxies"][0].as_str(), Some("DIRECT"));
+    let ad_mh = mh_groups
+        .iter()
+        .find(|g| g["name"].as_str() == Some(group_tag(ad_gid).as_str()))
+        .unwrap();
+    assert_eq!(ad_mh["proxies"][0].as_str(), Some("REJECT"));
+
+    let xr_grp = compile_bundle(&group_bundle, CoreKind::Xray, &CompileOptions::default()).unwrap();
+    run_core_check(CoreKind::Xray, &xr_grp.config_content, "json");
+    let xr_grp_v: serde_json::Value = serde_json::from_str(&xr_grp.config_content).unwrap();
+    let xr_outs = xr_grp_v["outbounds"].as_array().unwrap();
+    assert_eq!(
+        xr_outs
+            .iter()
+            .find(|o| o["tag"] == group_tag(apple_gid))
+            .unwrap()["protocol"],
+        "freedom"
+    );
+    assert_eq!(
+        xr_outs
+            .iter()
+            .find(|o| o["tag"] == group_tag(ad_gid))
+            .unwrap()["protocol"],
+        "blackhole"
+    );
+
+    // Part B (A1): `default_outbound = Node(jp_id)` in `RoutingMode::Rule` redirects subscription
+    // proxy-group rules (`t.me -> 📲 电报消息`) to `cf-default` / `node-<jp_id>`, while keeping
+    // `🍎 苹果服务` (`Direct`), `🛑 广告拦截` (`Block`), and user custom rules intact!
+    let mut node_bundle = group_bundle.clone();
+    node_bundle.runtime.default_outbound = OutboundTarget::Node(jp_id);
+    let _ = us_id;
+
+    let sb_node =
+        compile_bundle(&node_bundle, CoreKind::SingBox, &CompileOptions::default()).unwrap();
+    run_core_check(CoreKind::SingBox, &sb_node.config_content, "json");
+    let sb_node_v: serde_json::Value = serde_json::from_str(&sb_node.config_content).unwrap();
+    let sb_n_rules = sb_node_v["route"]["rules"].as_array().unwrap();
+    assert!(
+        sb_n_rules
+            .iter()
+            .any(|r| r["domain_suffix"][0] == "t.me" && r["outbound"] == SINGBOX_DEFAULT_SELECTOR),
+        "A1: subscription proxy-group rule must route to cf-default when default_outbound is Node"
+    );
+    assert!(
+        sb_n_rules
+            .iter()
+            .any(|r| r["domain_suffix"][0] == "apple.com" && r["outbound"] == group_tag(apple_gid)),
+        "A1: Direct-default Apple group rule must stay intact"
+    );
+    assert!(
+        sb_n_rules
+            .iter()
+            .any(|r| r["domain_suffix"][0] == "ads.example.net" && r["action"] == "reject"),
+        "A1: Block-default AdBlock group rule must stay reject"
+    );
+    assert!(
+        sb_n_rules.iter().any(|r| {
+            r["domain_suffix"][0] == "custom-group.example.net"
+                && r["outbound"] == group_tag(main_gid)
+        }),
+        "A1: user custom rule (source_sub_id == None) must keep explicit group target"
+    );
+
+    let mh_node =
+        compile_bundle(&node_bundle, CoreKind::Mihomo, &CompileOptions::default()).unwrap();
+    run_core_check(CoreKind::Mihomo, &mh_node.config_content, "yaml");
+    assert!(
+        mh_node
+            .config_content
+            .contains(&format!("DOMAIN-SUFFIX,t.me,{}", node_tag(jp_id)))
+    );
+    assert!(
+        mh_node
+            .config_content
+            .contains(&format!("DOMAIN-SUFFIX,apple.com,{}", group_tag(apple_gid)))
+    );
+    assert!(mh_node.config_content.contains(&format!(
+        "DOMAIN-SUFFIX,custom-group.example.net,{}",
+        group_tag(main_gid)
+    )));
+
+    let xr_node = compile_bundle(&node_bundle, CoreKind::Xray, &CompileOptions::default()).unwrap();
+    run_core_check(CoreKind::Xray, &xr_node.config_content, "json");
+    let xr_n_v: serde_json::Value = serde_json::from_str(&xr_node.config_content).unwrap();
+    let xr_n_rules = xr_n_v["routing"]["rules"].as_array().unwrap();
+    assert!(
+        xr_n_rules
+            .iter()
+            .any(|r| { r["domain"][0] == "domain:t.me" && r["outboundTag"] == node_tag(jp_id) })
+    );
+    assert!(xr_n_rules.iter().any(|r| {
+        r["domain"][0] == "domain:apple.com" && r["outboundTag"] == group_tag(apple_gid)
+    }));
+    assert!(xr_n_rules.iter().any(|r| {
+        r["domain"][0] == "domain:custom-group.example.net"
+            && r["outboundTag"] == group_tag(main_gid)
+    }));
+}
+
+#[test]
+fn test_wave1_relay_subgroups_dialer_dns_and_runtime_selections_all_cores() {
+    let yaml = r#"
+proxies:
+  - { name: "Entry-1", type: socks5, server: 1.1.1.1, port: 1080 }
+  - { name: "Entry-2", type: socks5, server: 2.2.2.2, port: 1080 }
+  - { name: "Exit-Domain", type: socks5, server: exit-hop.real-node.net, port: 1080 }
+  - { name: "Via-Entry-Domain", type: socks5, server: detoured.real-node.net, port: 1080, dialer-proxy: "Entry-1" }
+proxy-groups:
+  - name: "EntryGroup"
+    type: select
+    proxies: ["Entry-1", "Entry-2"]
+  - name: "RelayWithGroup"
+    type: relay
+    proxies: ["EntryGroup", "Exit-Domain"]
+  - name: "RelayExitGroup"
+    type: relay
+    proxies: ["Entry-1", "EntryGroup"]
+  - name: "MainSelect"
+    type: select
+    proxies: ["RelayWithGroup", "RelayExitGroup", "Via-Entry-Domain", "DIRECT"]
+rules:
+  - MATCH,MainSelect
+"#;
+    let raw_pipe = coreflow_ir::SubStorePipeline {
+        enabled: false,
+        ..Default::default()
+    };
+    let parsed = coreflow_ir::parse_subscription_full(yaml, "RelaySub", Some(&raw_pipe)).unwrap();
+    assert_eq!(parsed.chains.len(), 2);
+
+    let via_id = parsed
+        .nodes
+        .iter()
+        .find(|n| n.name == "Via-Entry-Domain")
+        .unwrap()
+        .id;
+    let entry1_id = parsed
+        .nodes
+        .iter()
+        .find(|n| n.name == "Entry-1")
+        .unwrap()
+        .id;
+    let entry_gid = parsed
+        .proxy_groups
+        .iter()
+        .find(|g| g.name == "EntryGroup")
+        .unwrap()
+        .id;
+    let main_gid = parsed
+        .proxy_groups
+        .iter()
+        .find(|g| g.name == "MainSelect")
+        .unwrap()
+        .id;
+    let chain0_id = parsed.chains[0].id;
+
+    let mut rt = RuntimeConfig {
+        routing_mode: RoutingMode::Rule,
+        default_outbound: OutboundTarget::Group(main_gid),
+        engine_mode: EngineMode::UtunSplit,
+        tun_enabled: true,
+        ..Default::default()
+    };
+    rt.dns.domestic_dns = "https://doh.pub/dns-query".to_string();
+    let bundle = UnifiedIrBundle {
+        nodes: parsed.nodes,
+        proxy_groups: parsed.proxy_groups,
+        chains: parsed.chains,
+        runtime: rt,
+        ..Default::default()
+    };
+
+    // 1. SingBox: `dialer-proxy` domain node resolves via remote DNS detoured through `Entry-1` (NO domestic-dns leak!),
+    //    and `singbox_runtime_selections` includes EVERY selector even when `selected == None`!
+    let sb = compile_bundle(&bundle, CoreKind::SingBox, &CompileOptions::default()).unwrap();
+    run_core_check(CoreKind::SingBox, &sb.config_content, "json");
+    let sb_v: serde_json::Value = serde_json::from_str(&sb.config_content).unwrap();
+    let via_sb = sb_v["outbounds"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|o| o["tag"] == node_tag(via_id))
+        .unwrap();
+    let expected_dns_tag = format!("dns-via-{}", node_tag(entry1_id));
+    assert_eq!(via_sb["detour"], node_tag(entry1_id));
+    assert_eq!(
+        via_sb["domain_resolver"], expected_dns_tag,
+        "detoured node domain must resolve via proxy-detoured remote DNS, never domestic-dns"
+    );
+    assert!(
+        sb_v["dns"]["servers"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|s| s["tag"] == expected_dns_tag && s["detour"] == node_tag(entry1_id))
+    );
+    let sb_sels = singbox_runtime_selections(&sb.config_content);
+    assert!(
+        sb_sels
+            .selections
+            .iter()
+            .any(|(k, v)| k == &group_tag(entry_gid) && v == &node_tag(entry1_id)),
+        "singbox_runtime_selections must reconcile selectors with selected == None"
+    );
+    assert!(
+        sb_sels
+            .selections
+            .iter()
+            .any(|(k, v)| k == &group_tag(main_gid) && v == &chain_hop_tag(chain0_id, 1))
+    );
+
+    // 2. Mihomo: `mihomo_runtime_selections`, `store-selected: false`, explicit `tun.device`, and synced `nameserver-policy`
+    let mh = compile_bundle(&bundle, CoreKind::Mihomo, &CompileOptions::default()).unwrap();
+    run_core_check(CoreKind::Mihomo, &mh.config_content, "yaml");
+    assert!(mh.config_content.contains("store-selected: false"));
+    #[cfg(target_os = "macos")]
+    assert!(mh.config_content.contains("device: utun88"));
+    #[cfg(not(target_os = "macos"))]
+    assert!(mh.config_content.contains("device: CoreFlowTun"));
+    assert!(mh.config_content.contains("https://doh.pub/dns-query"));
+    assert!(!mh.config_content.contains("https://223.5.5.5/dns-query"));
+
+    let mh_sels = mihomo_runtime_selections(&bundle, &mh.config_content);
+    assert!(
+        mh_sels
+            .iter()
+            .any(|(k, v)| k == "GLOBAL" && v == &group_tag(main_gid))
+    );
+    assert!(
+        mh_sels
+            .iter()
+            .any(|(k, v)| k == &group_tag(entry_gid) && v == &node_tag(entry1_id))
+    );
+
+    // 3. Xray: resolves group hops in `[EntryGroup, Exit-Domain]` and `[Entry-1, EntryGroup]` cleanly
+    let xr = compile_bundle(&bundle, CoreKind::Xray, &CompileOptions::default()).unwrap();
+    run_core_check(CoreKind::Xray, &xr.config_content, "json");
+}
+
+#[test]
+fn test_wave1_compat_scoping_disabled_subs_whitelist_dynamic_reuse_and_overrides() {
+    let vless = parse_share_link(
+        "vless://11111111-2222-3333-4444-555555555555@v.real-node.net:443?security=reality&sni=www.apple.com&pbk=AQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQE&sid=12ab#VLESS-OK",
+    )
+    .unwrap();
+    let hy2 =
+        parse_share_link("hysteria2://pw@hy2.real-node.net:443?sni=hy2.real-node.net#HY2-Pool")
+            .unwrap();
+    let hy2_chain = ProxyChain::new("Unused-HY2-Chain", vec![vless.id, hy2.id]);
+
+    // 1. `Direct` mode emits 0 blocking errors even when incompatible nodes/chains exist
+    let direct_bundle = UnifiedIrBundle {
+        nodes: vec![hy2.clone()],
+        runtime: RuntimeConfig {
+            routing_mode: RoutingMode::Direct,
+            default_outbound: OutboundTarget::Node(hy2.id),
+            ..Default::default()
+        },
+        ..Default::default()
+    };
+    let direct_diags = check_compatibility(&direct_bundle, CoreKind::Xray);
+    assert!(!has_blocking_errors(&direct_diags));
+    compile_bundle(&direct_bundle, CoreKind::Xray, &CompileOptions::default()).unwrap();
+
+    // 2. `Global` mode scopes blocking errors to `default_outbound` + transitive targets (ignoring unused chains/rules)
+    let mut sub_chain = hy2_chain.clone();
+    let enabled_sub = SubscriptionProfile::new("ActiveSub", "https://sub.example.net");
+    sub_chain.source_sub_id = Some(enabled_sub.id);
+    let global_bundle = UnifiedIrBundle {
+        nodes: vec![vless.clone(), hy2.clone()],
+        chains: vec![sub_chain],
+        subscriptions: vec![enabled_sub],
+        traffic_rules: vec![coreflow_ir::TrafficRule::new(
+            coreflow_ir::TrafficRuleKind::DomainSuffix,
+            "unused.example.com",
+            OutboundTarget::Node(hy2.id),
+        )],
+        runtime: RuntimeConfig {
+            routing_mode: RoutingMode::Global,
+            default_outbound: OutboundTarget::Node(vless.id),
+            ..Default::default()
+        },
+        ..Default::default()
+    };
+    let global_diags = check_compatibility(&global_bundle, CoreKind::Xray);
+    assert!(
+        !has_blocking_errors(&global_diags),
+        "Global mode on compatible VLESS node must not be blocked by unused HY2 rule/chain: {global_diags:?}"
+    );
+    let xr_global =
+        compile_bundle(&global_bundle, CoreKind::Xray, &CompileOptions::default()).unwrap();
+    run_core_check(CoreKind::Xray, &xr_global.config_content, "json");
+
+    // 3. Reachable node with incompatible/missing `dial_opts.dialer` or Xray WireGuard dialer blocks with `Error`
+    let mut vless_bad_dialer = vless.clone();
+    vless_bad_dialer.dial_opts.dialer = Some(OutboundTarget::Node(hy2.id));
+    let bad_dialer_bundle = UnifiedIrBundle {
+        nodes: vec![vless_bad_dialer.clone(), hy2.clone()],
+        runtime: RuntimeConfig {
+            routing_mode: RoutingMode::Global,
+            default_outbound: OutboundTarget::Node(vless_bad_dialer.id),
+            ..Default::default()
+        },
+        ..Default::default()
+    };
+    let bad_dial_diags = check_compatibility(&bad_dialer_bundle, CoreKind::Xray);
+    assert!(has_blocking_errors(&bad_dial_diags));
+    assert!(
+        bad_dial_diags
+            .iter()
+            .any(|d| d.code == "DIALER_TARGET_INCOMPATIBLE"
+                && d.severity == DiagnosticSeverity::Error)
+    );
+
+    // Dangling `default_outbound` emits blocking `Error`, while dangling per-rule `Node` / `Chain` / `Group` IDs emit `Warning`!
+    let dangling_bundle = UnifiedIrBundle {
+        nodes: vec![vless.clone()],
+        app_rules: vec![AppRule::new(
+            "DanglingChainApp",
+            AppMatcher::ProcessName("curl".to_string()),
+            OutboundTarget::Chain(uuid::Uuid::now_v7()),
+        )],
+        traffic_rules: vec![coreflow_ir::TrafficRule::new(
+            coreflow_ir::TrafficRuleKind::DomainSuffix,
+            "dangling-rule.example.com",
+            OutboundTarget::Node(uuid::Uuid::now_v7()),
+        )],
+        runtime: RuntimeConfig {
+            routing_mode: RoutingMode::Rule,
+            default_outbound: OutboundTarget::Node(uuid::Uuid::now_v7()),
+            ..Default::default()
+        },
+        ..Default::default()
+    };
+    let dangling_diags = check_compatibility(&dangling_bundle, CoreKind::SingBox);
+    assert!(has_blocking_errors(&dangling_diags));
+    assert!(
+        dangling_diags.iter().any(|d| {
+            d.code == "MISSING_TARGET_NODE" && d.severity == DiagnosticSeverity::Error
+        })
+    );
+    assert!(
+        dangling_diags.iter().any(|d| {
+            d.code == "MISSING_TARGET_NODE" && d.severity == DiagnosticSeverity::Warning
+        })
+    );
+    assert!(
+        dangling_diags.iter().any(|d| {
+            d.code == "MISSING_PROXY_CHAIN" && d.severity == DiagnosticSeverity::Warning
+        })
+    );
+    assert!(
+        compile_bundle(
+            &dangling_bundle,
+            CoreKind::SingBox,
+            &CompileOptions::default()
+        )
+        .is_err(),
+        "missing default_outbound must block compilation instead of silently falling back to Direct"
+    );
+
+    // 4. Disabled subscription (`enabled: false`):
+    //    - excluded from `compat.rs` & compilers when active `default_outbound` is valid
+    //    - emits blocking `Error` (`MISSING_*`) when `default_outbound` still points to the disabled subscription!
+    let mut disabled_sub = SubscriptionProfile::new("DisabledSub", "https://disabled.example.net");
+    disabled_sub.enabled = false;
+    let mut disabled_hy2 = hy2.clone();
+    disabled_hy2.source_sub_id = Some(disabled_sub.id);
+    let mut disabled_vless = vless.clone();
+    disabled_vless.id = uuid::Uuid::now_v7();
+    disabled_vless.name = "Disabled-VLESS".to_string();
+    disabled_vless.source_sub_id = Some(disabled_sub.id);
+    let mut disabled_grp = ProxyGroup::new(
+        "Disabled-Group",
+        ProxyGroupKind::Select,
+        vec![disabled_vless.id],
+    );
+    disabled_grp.source_sub_id = Some(disabled_sub.id);
+
+    let disabled_bundle = UnifiedIrBundle {
+        nodes: vec![vless.clone(), disabled_hy2.clone(), disabled_vless.clone()],
+        proxy_groups: vec![disabled_grp.clone()],
+        subscriptions: vec![disabled_sub],
+        runtime: RuntimeConfig {
+            routing_mode: RoutingMode::Rule,
+            default_outbound: OutboundTarget::Node(vless.id),
+            ..Default::default()
+        },
+        ..Default::default()
+    };
+    let dis_art = compile_bundle(
+        &disabled_bundle,
+        CoreKind::SingBox,
+        &CompileOptions::default(),
+    )
+    .unwrap();
+    assert!(!dis_art.config_content.contains(&node_tag(disabled_hy2.id)));
+
+    for disabled_default in [
+        OutboundTarget::Node(disabled_vless.id),
+        OutboundTarget::Group(disabled_grp.id),
+    ] {
+        for mode in [RoutingMode::Global, RoutingMode::Rule] {
+            let mut blocked = disabled_bundle.clone();
+            blocked.runtime.routing_mode = mode;
+            blocked.runtime.default_outbound = disabled_default.clone();
+            let diags = check_compatibility(&blocked, CoreKind::SingBox);
+            assert!(
+                has_blocking_errors(&diags),
+                "default_outbound referencing disabled subscription must block in {mode:?}: {diags:?}"
+            );
+            assert!(
+                compile_bundle(&blocked, CoreKind::SingBox, &CompileOptions::default()).is_err()
+            );
+        }
+    }
+
+    // 5. `app_whitelist_only: true` + `use_dynamic == true` routes `DefaultOutbound` to the real proxy
+    //    outbound (NOT falling through to `direct`), + `reuse_dynamic_inbounds` + `local_dns_listen_port`!
+    let occupied_listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+    let reused_port = occupied_listener.local_addr().unwrap().port();
+    let wl_bundle = UnifiedIrBundle {
+        nodes: vec![vless.clone()],
+        app_rules: vec![AppRule::new(
+            "Telegram",
+            AppMatcher::ProcessName("Telegram".to_string()),
+            OutboundTarget::DefaultOutbound,
+        )],
+        runtime: RuntimeConfig {
+            routing_mode: RoutingMode::Rule,
+            app_whitelist_only: true,
+            default_outbound: OutboundTarget::Node(vless.id),
+            ..Default::default()
+        },
+        ..Default::default()
+    };
+    let reuse_spec = DynamicInboundSpec {
+        target: OutboundTarget::DefaultOutbound,
+        inbound_tag: format!("cf-in-00-{reused_port}"),
+        listen_addr: "127.0.0.1".to_string(),
+        listen_port: reused_port,
+        socks_user: "cf0".to_string(),
+        socks_pass: "0123456789abcdef".to_string(),
+        target_outbound_tag: "stale-tag".to_string(),
+    };
+    let dyn_opts = CompileOptions {
+        use_dynamic_inbound_mapping: true,
+        reuse_dynamic_inbounds: vec![reuse_spec.clone()],
+        local_dns_listen_port: Some(23954),
+        ..Default::default()
+    };
+
+    for (core, ext) in [
+        (CoreKind::SingBox, "json"),
+        (CoreKind::Mihomo, "yaml"),
+        (CoreKind::Xray, "json"),
+    ] {
+        let art = compile_bundle(&wl_bundle, core, &dyn_opts).unwrap();
+        assert_eq!(art.dynamic_inbounds.len(), 1);
+        assert_eq!(art.dynamic_inbounds[0].listen_port, reused_port);
+        assert_eq!(art.dynamic_inbounds[0].socks_pass, "0123456789abcdef");
+        assert_eq!(
+            art.dynamic_inbounds[0].target_outbound_tag,
+            node_tag(vless.id)
+        );
+        match core {
+            CoreKind::SingBox => {
+                let v: serde_json::Value = serde_json::from_str(&art.config_content).unwrap();
+                assert!(
+                    v["inbounds"]
+                        .as_array()
+                        .unwrap()
+                        .iter()
+                        .any(|i| { i["tag"] == "dns-local-in" && i["listen_port"] == 23954 })
+                );
+                assert!(v["route"]["rules"].as_array().unwrap().iter().any(|r| {
+                    r["inbound"][0] == reuse_spec.inbound_tag && r["outbound"] == node_tag(vless.id)
+                }));
+            }
+            CoreKind::Mihomo => {
+                assert!(art.config_content.contains("listen: 127.0.0.1:23954"));
+                assert!(art.config_content.contains(&format!(
+                    "IN-NAME,{},{}",
+                    reuse_spec.inbound_tag,
+                    node_tag(vless.id)
+                )));
+            }
+            CoreKind::Xray => {
+                let v: serde_json::Value = serde_json::from_str(&art.config_content).unwrap();
+                assert!(v["routing"]["rules"].as_array().unwrap().iter().any(|r| {
+                    r["inboundTag"][0] == reuse_spec.inbound_tag
+                        && r["outboundTag"] == node_tag(vless.id)
+                }));
+            }
+        }
+        run_core_check(core, &art.config_content, ext);
+    }
+    drop(occupied_listener);
+
+    // Also verify `default_outbound == OutboundTarget::Block` with dynamic inbounds!
+    let mut block_bundle = wl_bundle.clone();
+    block_bundle.runtime.default_outbound = OutboundTarget::Block;
+    let block_sb = compile_bundle(
+        &block_bundle,
+        CoreKind::SingBox,
+        &CompileOptions {
+            use_dynamic_inbound_mapping: true,
+            dynamic_port_base: 28100,
+            ..Default::default()
+        },
+    )
+    .unwrap();
+    assert_eq!(block_sb.dynamic_inbounds.len(), 1);
+    assert_eq!(block_sb.dynamic_inbounds[0].target_outbound_tag, "block");
+    run_core_check(CoreKind::SingBox, &block_sb.config_content, "json");
+
+    // 6. `DOMAIN-REGEX` with `{m,n}` commas + cross-core `json_patch` guarding
+    let grp = ProxyGroup::new("RegexGroup", ProxyGroupKind::Select, vec![vless.id]);
+    let mut regex_rt = RuntimeConfig {
+        routing_mode: RoutingMode::Global,
+        default_outbound: OutboundTarget::Group(grp.id),
+        ..Default::default()
+    };
+    regex_rt.config_override.enabled = true;
+    regex_rt.config_override.yaml_append = "keep-alive-interval: 45\n".to_string();
+    regex_rt.config_override.json_patch = r#"{
+        "experimental": { "cache_file": { "enabled": true, "store_fakeip": true } },
+        "observatory": { "subjectSelector": ["node-"], "probeInterval": "30s" }
+    }"#
+    .to_string();
+    let mut regex_rule_bundle = UnifiedIrBundle {
+        nodes: vec![vless.clone()],
+        proxy_groups: vec![grp.clone()],
+        traffic_rules: vec![coreflow_ir::TrafficRule::new(
+            coreflow_ir::TrafficRuleKind::DomainRegex,
+            r"^cdn[0-9]{1,3}\.example\.com$",
+            OutboundTarget::Group(grp.id),
+        )],
+        runtime: regex_rt,
+        ..Default::default()
+    };
+    let mh_global = compile_bundle(
+        &regex_rule_bundle,
+        CoreKind::Mihomo,
+        &CompileOptions::default(),
+    )
+    .unwrap();
+    assert!(
+        !mh_global.config_content.contains("nameserver-policy:"),
+        "Global mode must not emit CN nameserver-policy"
+    );
+
+    regex_rule_bundle.runtime.routing_mode = RoutingMode::Rule;
+    regex_rule_bundle.runtime.geo_routing.bypass_cn = false;
+    let mh_regex = compile_bundle(
+        &regex_rule_bundle,
+        CoreKind::Mihomo,
+        &CompileOptions::default(),
+    )
+    .unwrap();
+    run_core_check(CoreKind::Mihomo, &mh_regex.config_content, "yaml");
+    assert!(
+        mh_regex.config_content.contains(&format!(
+            r"DOMAIN-REGEX,^cdn[0-9]{{1,3}}\.example\.com$,{}",
+            group_tag(grp.id)
+        )),
+        "DOMAIN-REGEX with {{1,3}} comma must remap back to internal group-<uuid> tag: {}",
+        mh_regex.config_content
+    );
+    assert!(
+        !mh_regex.config_content.contains("geosite:cn"),
+        "bypass_cn=false must omit CN nameserver-policy"
+    );
+
+    let sb_patched = compile_bundle(
+        &regex_rule_bundle,
+        CoreKind::SingBox,
+        &CompileOptions::default(),
+    )
+    .unwrap();
+    assert!(!sb_patched.config_content.contains("observatory"));
+    run_core_check(CoreKind::SingBox, &sb_patched.config_content, "json");
+
+    let xr_patched = compile_bundle(
+        &regex_rule_bundle,
+        CoreKind::Xray,
+        &CompileOptions::default(),
+    )
+    .unwrap();
+    assert!(!xr_patched.config_content.contains("experimental"));
+    assert!(xr_patched.config_content.contains("observatory"));
+    run_core_check(CoreKind::Xray, &xr_patched.config_content, "json");
+
+    // 7. Multi-subscription `traffic_rules` scoping: when `Sub 1` (lower priority numbers 10..20)
+    //    and `Sub 2` (higher priority numbers 2010..2020) are BOTH enabled and the user selects
+    //    `Sub 2`'s policy group (or node), `Sub 1`'s foreign `traffic_rules` are skipped across
+    //    `compat.rs` and all 3 compilers while user custom rules (`source_sub_id == None`) and
+    //    `Sub 2`'s rules stay intact!
+    let sub1 = SubscriptionProfile::new("Sub1", "https://sub1.example.net/clash.yaml");
+    let sub2 = SubscriptionProfile::new("Sub2", "https://sub2.example.net/clash.yaml");
+
+    let mut sub1_hy2 = hy2.clone();
+    sub1_hy2.id = uuid::Uuid::now_v7();
+    sub1_hy2.source_sub_id = Some(sub1.id);
+    let mut sub1_grp = ProxyGroup::new("Sub1-Proxy", ProxyGroupKind::Select, vec![sub1_hy2.id]);
+    sub1_grp.source_sub_id = Some(sub1.id);
+    let mut sub1_rule = coreflow_ir::TrafficRule::new(
+        coreflow_ir::TrafficRuleKind::DomainSuffix,
+        "google.com",
+        OutboundTarget::Group(sub1_grp.id),
+    );
+    sub1_rule.priority = 10;
+    sub1_rule.source_sub_id = Some(sub1.id);
+
+    let mut sub2_vless = vless.clone();
+    sub2_vless.id = uuid::Uuid::now_v7();
+    sub2_vless.name = "Sub2-VLESS".to_string();
+    sub2_vless.source_sub_id = Some(sub2.id);
+    let mut sub2_grp = ProxyGroup::new("Sub2-Proxy", ProxyGroupKind::Select, vec![sub2_vless.id]);
+    sub2_grp.source_sub_id = Some(sub2.id);
+    let mut sub2_rule = coreflow_ir::TrafficRule::new(
+        coreflow_ir::TrafficRuleKind::DomainSuffix,
+        "google.com",
+        OutboundTarget::Group(sub2_grp.id),
+    );
+    sub2_rule.priority = 2010;
+    sub2_rule.source_sub_id = Some(sub2.id);
+
+    let mut user_custom_rule = coreflow_ir::TrafficRule::new(
+        coreflow_ir::TrafficRuleKind::DomainSuffix,
+        "corp.internal",
+        OutboundTarget::Direct,
+    );
+    user_custom_rule.priority = 5;
+
+    let multi_sub_bundle = UnifiedIrBundle {
+        nodes: vec![sub1_hy2.clone(), sub2_vless.clone()],
+        proxy_groups: vec![sub1_grp.clone(), sub2_grp.clone()],
+        traffic_rules: vec![sub1_rule, sub2_rule, user_custom_rule],
+        subscriptions: vec![sub1, sub2],
+        runtime: RuntimeConfig {
+            routing_mode: RoutingMode::Rule,
+            default_outbound: OutboundTarget::Group(sub2_grp.id),
+            ..Default::default()
+        },
+        ..Default::default()
+    };
+
+    // Even on Xray (where Sub1's HY2 group has 0 compatible nodes!), selecting Sub2's VLESS group
+    // skips Sub1's foreign rules in `compat.rs` AND routes `google.com` exclusively to `sub2_grp`!
+    let multi_xr_diags = check_compatibility(&multi_sub_bundle, CoreKind::Xray);
+    assert!(
+        !has_blocking_errors(&multi_xr_diags),
+        "Sub1's foreign HY2 rules must not block Xray when Sub2's group is selected: {multi_xr_diags:?}"
+    );
+
+    let sb_multi = compile_bundle(
+        &multi_sub_bundle,
+        CoreKind::SingBox,
+        &CompileOptions::default(),
+    )
+    .unwrap();
+    run_core_check(CoreKind::SingBox, &sb_multi.config_content, "json");
+    let sb_mv: serde_json::Value = serde_json::from_str(&sb_multi.config_content).unwrap();
+    let sb_mrules: Vec<_> = sb_mv["route"]["rules"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .filter(|r| r["domain_suffix"][0] == "google.com")
+        .collect();
+    assert_eq!(
+        sb_mrules.len(),
+        1,
+        "only Sub2's google.com rule may be emitted"
+    );
+    assert_eq!(sb_mrules[0]["outbound"], group_tag(sub2_grp.id));
+    assert!(
+        sb_mv["route"]["rules"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|r| r["domain_suffix"][0] == "corp.internal" && r["outbound"] == "direct")
+    );
+
+    let mh_multi = compile_bundle(
+        &multi_sub_bundle,
+        CoreKind::Mihomo,
+        &CompileOptions::default(),
+    )
+    .unwrap();
+    run_core_check(CoreKind::Mihomo, &mh_multi.config_content, "yaml");
+    assert!(!mh_multi.config_content.contains(&format!(
+        "DOMAIN-SUFFIX,google.com,{}",
+        group_tag(sub1_grp.id)
+    )));
+    assert!(mh_multi.config_content.contains(&format!(
+        "DOMAIN-SUFFIX,google.com,{}",
+        group_tag(sub2_grp.id)
+    )));
+    assert!(
+        mh_multi
+            .config_content
+            .contains("DOMAIN-SUFFIX,corp.internal,DIRECT")
+    );
+
+    let xr_multi = compile_bundle(
+        &multi_sub_bundle,
+        CoreKind::Xray,
+        &CompileOptions::default(),
+    )
+    .unwrap();
+    run_core_check(CoreKind::Xray, &xr_multi.config_content, "json");
+    let xr_mv: serde_json::Value = serde_json::from_str(&xr_multi.config_content).unwrap();
+    let xr_mrules: Vec<_> = xr_mv["routing"]["rules"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .filter(|r| r["domain"][0] == "domain:google.com")
+        .collect();
+    assert_eq!(xr_mrules.len(), 1);
+    assert_eq!(xr_mrules[0]["outboundTag"], group_tag(sub2_grp.id));
 }

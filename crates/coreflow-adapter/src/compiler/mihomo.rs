@@ -2,18 +2,22 @@ use std::collections::{HashMap, HashSet};
 use std::net::IpAddr;
 
 use coreflow_ir::{
-    AppMatcher, CoreKind, EngineMode, GroupId, NodeDialOptions, NodeId, OutboundTarget,
-    ProtocolConfig, ProxyGroupKind, RoutingMode, StandaloneNode, TlsSettings, TrafficRuleKind,
-    TransportSettings, UnifiedIrBundle, normalize_ruleset_behavior, normalize_ruleset_format,
-    sanitize_ruleset_stem,
+    AppMatcher, ChainId, CoreKind, EngineMode, GroupId, NodeDialOptions, NodeId, OutboundTarget,
+    ProtocolConfig, ProxyGroup, ProxyGroupKind, RoutingMode, StandaloneNode, TlsSettings,
+    TrafficRuleKind, TransportSettings, UnifiedIrBundle, normalize_ruleset_behavior,
+    normalize_ruleset_format, sanitize_ruleset_stem,
 };
 use serde_yaml::{Mapping, Value};
 
-use crate::compat::{collect_blocking_referenced_nodes, is_node_compatible_with_core};
+use crate::compat::{
+    collect_blocking_referenced_nodes, collect_reachable_entities, is_node_compatible_with_core,
+};
 use crate::compiler::{
-    CompileOptions, CompiledArtifact, CoreCompiler, OutboundIndex,
-    build_dynamic_inbound_map_for_core, chain_hop_tag, group_chain_member_tags, group_tag,
-    node_tag, resolve_dialer_tag,
+    CompileOptions, CompiledArtifact, CoreCompiler, GroupDefaultDisposition, OutboundIndex,
+    active_default_outbound_sub_id, build_dynamic_inbound_map_with_options, chain_hop_tag,
+    collect_group_compatible_nodes, group_tag, is_traffic_rule_active_for_default_sub, node_tag,
+    resolve_dialer_tag, resolve_group_default_disposition, resolved_group_ordered_entries,
+    should_redirect_sub_group_rule,
 };
 use crate::override_engine::{apply_js_override_to_yaml, apply_yaml_deep_merge};
 use crate::sub_sync::apply_github_mirror_url;
@@ -26,7 +30,11 @@ impl CoreCompiler for MihomoCompiler {
         CoreKind::Mihomo
     }
 
-    fn compile(&self, bundle: &UnifiedIrBundle, opts: &CompileOptions) -> Result<CompiledArtifact> {
+    fn compile(
+        &self,
+        raw_bundle: &UnifiedIrBundle,
+        opts: &CompileOptions,
+    ) -> Result<CompiledArtifact> {
         if opts.control_api_secret.trim().is_empty() {
             return Err(AdapterError::Compile(
                 coreflow_ir::i18n::tr(
@@ -37,10 +45,13 @@ impl CoreCompiler for MihomoCompiler {
             ));
         }
 
+        let active_bundle = raw_bundle.without_disabled_subscriptions();
+        let bundle = &active_bundle;
         let rt = &bundle.runtime;
-        let outbound_index = OutboundIndex::from_bundle(bundle);
         let nodes_by_id: HashMap<NodeId, &StandaloneNode> =
             bundle.nodes.iter().map(|n| (n.id, n)).collect();
+        let groups_by_id: HashMap<GroupId, &ProxyGroup> =
+            bundle.proxy_groups.iter().map(|g| (g.id, g)).collect();
         let name_index: HashMap<NodeId, &str> = bundle
             .nodes
             .iter()
@@ -76,18 +87,6 @@ impl CoreCompiler for MihomoCompiler {
                 rt.engine_mode,
                 EngineMode::NeAppProxy | EngineMode::WinDivert
             );
-        let dynamic_inbounds = if use_dynamic {
-            build_dynamic_inbound_map_for_core(
-                bundle,
-                CoreKind::Mihomo,
-                &outbound_index,
-                opts.dynamic_port_base,
-                "DIRECT",
-                "REJECT",
-            )?
-        } else {
-            Vec::new()
-        };
 
         let mode_str = match rt.routing_mode {
             RoutingMode::Rule => "rule",
@@ -109,7 +108,7 @@ impl CoreCompiler for MihomoCompiler {
         insert_kv(&mut root, "keep-alive-interval", Value::Number(30.into()));
 
         let mut profile = Mapping::new();
-        insert_kv(&mut profile, "store-selected", Value::Bool(true));
+        insert_kv(&mut profile, "store-selected", Value::Bool(false));
         insert_kv(&mut profile, "store-fake-ip", Value::Bool(true));
         insert_kv(&mut root, "profile", Value::Mapping(profile));
 
@@ -137,38 +136,16 @@ impl CoreCompiler for MihomoCompiler {
             );
         }
 
-        // Dynamic loopback SOCKS5 listeners (Mihomo listeners section)
-        if !dynamic_inbounds.is_empty() {
-            let listeners: Vec<Value> = dynamic_inbounds
-                .iter()
-                .map(|entry| {
-                    let mut m = Mapping::new();
-                    insert_kv(&mut m, "name", Value::String(entry.inbound_tag.clone()));
-                    insert_kv(&mut m, "type", Value::String("socks".to_string()));
-                    insert_kv(&mut m, "listen", Value::String(entry.listen_addr.clone()));
-                    insert_kv(&mut m, "port", Value::Number(entry.listen_port.into()));
-                    let mut user = Mapping::new();
-                    insert_kv(
-                        &mut user,
-                        "username",
-                        Value::String(entry.socks_user.clone()),
-                    );
-                    insert_kv(
-                        &mut user,
-                        "password",
-                        Value::String(entry.socks_pass.clone()),
-                    );
-                    insert_kv(&mut m, "users", Value::Sequence(vec![Value::Mapping(user)]));
-                    Value::Mapping(m)
-                })
-                .collect();
-            insert_kv(&mut root, "listeners", Value::Sequence(listeners));
-        }
-
         // Native Mihomo TUN config (`system` / `gvisor` / `mixed` selectable)
         if tun_active {
+            #[cfg(target_os = "macos")]
+            let tun_device = "utun88";
+            #[cfg(not(target_os = "macos"))]
+            let tun_device = "CoreFlowTun";
+
             let mut tun = Mapping::new();
             insert_kv(&mut tun, "enable", Value::Bool(true));
+            insert_kv(&mut tun, "device", Value::String(tun_device.to_string()));
             insert_kv(
                 &mut tun,
                 "stack",
@@ -251,6 +228,13 @@ impl CoreCompiler for MihomoCompiler {
             tun_active && rt.dns.enable_fake_ip && rt.routing_mode != RoutingMode::Direct;
         let mut dns = Mapping::new();
         insert_kv(&mut dns, "enable", Value::Bool(true));
+        if let Some(dns_port) = opts.local_dns_listen_port.filter(|&p| p > 0) {
+            insert_kv(
+                &mut dns,
+                "listen",
+                Value::String(format!("127.0.0.1:{dns_port}")),
+            );
+        }
         insert_kv(&mut dns, "ipv6", Value::Bool(true));
         insert_kv(&mut dns, "respect-rules", Value::Bool(true));
         insert_kv(
@@ -313,20 +297,37 @@ impl CoreCompiler for MihomoCompiler {
         );
 
         let mut ns_policy = Mapping::new();
-        if rt.routing_mode != RoutingMode::Direct && rt.geo_routing.bypass_cn {
-            insert_kv(
-                &mut ns_policy,
-                "geosite:cn,private",
-                Value::String(rt.dns.domestic_dns.clone()),
-            );
-        }
-        for (expr, srv) in &rt.dns.nameserver_policy {
-            if !expr.trim().is_empty() && !srv.trim().is_empty() {
+        if rt.routing_mode == RoutingMode::Rule && !rt.app_whitelist_only {
+            if rt.geo_routing.bypass_cn {
                 insert_kv(
                     &mut ns_policy,
-                    expr.trim(),
-                    Value::String(srv.trim().to_string()),
+                    "geosite:cn,private",
+                    Value::String(rt.dns.domestic_dns.clone()),
                 );
+            }
+            for (expr, srv) in &rt.dns.nameserver_policy {
+                let k = expr.trim();
+                let v = srv.trim();
+                if k.is_empty() || v.is_empty() {
+                    continue;
+                }
+                let is_cn_default_key = k.eq_ignore_ascii_case("geosite:cn,private")
+                    || k.eq_ignore_ascii_case("geosite:cn");
+                if is_cn_default_key {
+                    if !rt.geo_routing.bypass_cn {
+                        continue;
+                    }
+                    // Keep stock default `nameserver_policy` entry synchronized with `rt.dns.domestic_dns`
+                    // while honoring an explicit non-default override on that key.
+                    let effective_srv = if v == "https://223.5.5.5/dns-query" {
+                        rt.dns.domestic_dns.trim()
+                    } else {
+                        v
+                    };
+                    insert_kv(&mut ns_policy, k, Value::String(effective_srv.to_string()));
+                } else {
+                    insert_kv(&mut ns_policy, k, Value::String(v.to_string()));
+                }
             }
         }
         if !ns_policy.is_empty() {
@@ -350,40 +351,236 @@ impl CoreCompiler for MihomoCompiler {
                 }
             }
         }
+
+        let prelim_valid_chains: HashSet<ChainId> = bundle
+            .chains
+            .iter()
+            .filter(|c| {
+                c.validate_ref(&nodes_by_id).is_ok()
+                    && c.effective_hop_targets().iter().all(|t| match t {
+                        OutboundTarget::Node(nid) => compiled_node_ids.contains(nid),
+                        OutboundTarget::Group(gid) => !collect_group_compatible_nodes(
+                            *gid,
+                            &groups_by_id,
+                            &resolved_group_nodes,
+                            &compiled_node_ids,
+                        )
+                        .is_empty(),
+                        _ => false,
+                    })
+            })
+            .map(|c| c.id)
+            .collect();
+        let (_, reachable_chains, _) = collect_reachable_entities(
+            bundle,
+            CoreKind::Mihomo,
+            &resolved_group_nodes,
+            &compiled_node_ids,
+            &prelim_valid_chains,
+        );
+
+        let mut compiled_chain_ids: HashSet<ChainId> = HashSet::new();
+        let mut chain_extra_groups: Vec<Value> = Vec::new();
+        let mut extra_human_aliases: Vec<(String, String)> = Vec::new();
+
         for chain in &bundle.chains {
-            for (idx, hop_id) in chain.hops.iter().enumerate() {
-                let node = nodes_by_id.get(hop_id).ok_or_else(|| {
-                    AdapterError::Compile(coreflow_ir::trf!(
-                        "链路节点 {hop_id} 不存在",
-                        "Chain hop node {hop_id} does not exist"
-                    ))
-                })?;
-                let name = chain_hop_tag(chain.id, idx);
-                let dialer_proxy = if idx > 0 {
-                    Some(chain_hop_tag(chain.id, idx - 1))
-                } else {
-                    None
-                };
-                proxies.push(compile_mihomo_proxy(node, name, dialer_proxy)?);
+            let hop_targets = chain.effective_hop_targets();
+            if hop_targets.len() < 2 {
+                if reachable_chains.contains(&chain.id) {
+                    return Err(AdapterError::Compile(coreflow_ir::trf!(
+                        "链式代理「{}」至少需要 2 跳",
+                        "Proxy chain \"{}\" needs at least 2 hops",
+                        chain.name
+                    )));
+                }
+                continue;
             }
+            if let Err(err) = chain.validate_ref(&nodes_by_id) {
+                if reachable_chains.contains(&chain.id) {
+                    return Err(AdapterError::Compile(err.to_string()));
+                }
+                continue;
+            }
+
+            let mut c_proxies: Vec<Value> = Vec::new();
+            let mut c_groups: Vec<Value> = Vec::new();
+            let mut c_aliases: Vec<(String, String)> = Vec::new();
+            let mut prev_tag: Option<String> = None;
+            let mut chain_err: Option<AdapterError> = None;
+
+            for (idx, hop_target) in hop_targets.iter().enumerate() {
+                let name = chain_hop_tag(chain.id, idx);
+                match hop_target {
+                    OutboundTarget::Node(hop_id) => {
+                        let Some(node) = nodes_by_id.get(hop_id).copied() else {
+                            chain_err = Some(AdapterError::Compile(coreflow_ir::trf!(
+                                "链路节点 {hop_id} 不存在",
+                                "Chain hop node {hop_id} does not exist"
+                            )));
+                            break;
+                        };
+                        match compile_mihomo_proxy(node, name.clone(), prev_tag.clone()) {
+                            Ok(p) => c_proxies.push(p),
+                            Err(e) => {
+                                chain_err = Some(e);
+                                break;
+                            }
+                        }
+                        prev_tag = Some(name);
+                    }
+                    OutboundTarget::Group(gid) => {
+                        let Some(grp) = groups_by_id.get(gid).copied() else {
+                            chain_err = Some(AdapterError::Compile(coreflow_ir::trf!(
+                                "链路策略组 {gid} 不存在",
+                                "Chain hop group {gid} does not exist"
+                            )));
+                            break;
+                        };
+                        let member_nids = collect_group_compatible_nodes(
+                            *gid,
+                            &groups_by_id,
+                            &resolved_group_nodes,
+                            &compiled_node_ids,
+                        );
+                        if member_nids.is_empty() {
+                            chain_err = Some(AdapterError::Incompatible(coreflow_ir::trf!(
+                                "链路「{}」引用的策略组「{}」没有可用节点",
+                                "Group \"{1}\" in chain \"{0}\" has no compatible nodes",
+                                chain.name,
+                                grp.name
+                            )));
+                            break;
+                        }
+                        if let Some(ptag) = &prev_tag {
+                            let mut hop_members: Vec<Value> = Vec::with_capacity(member_nids.len());
+                            for (mi, mnid) in member_nids.iter().enumerate() {
+                                let Some(mnode) = nodes_by_id.get(mnid).copied() else {
+                                    continue;
+                                };
+                                let mtag = format!("{name}-m-{mi}");
+                                if let Ok(mp) =
+                                    compile_mihomo_proxy(mnode, mtag.clone(), Some(ptag.clone()))
+                                {
+                                    c_aliases.push((
+                                        mtag.clone(),
+                                        format!("{} [{} -> {}]", chain.name, idx + 1, mnode.name),
+                                    ));
+                                    hop_members.push(Value::String(mtag));
+                                    c_proxies.push(mp);
+                                }
+                            }
+                            if hop_members.is_empty() {
+                                chain_err = Some(AdapterError::Incompatible(coreflow_ir::trf!(
+                                    "链路「{}」第 {} 跳策略组编译为空",
+                                    "Hop {1} group in chain \"{0}\" compiled to 0 members",
+                                    chain.name,
+                                    idx + 1
+                                )));
+                                break;
+                            }
+                            if grp.kind == ProxyGroupKind::Select
+                                && let Some(OutboundTarget::Node(snid)) = &grp.selected
+                                && let Some(pos) = member_nids.iter().position(|id| id == snid)
+                                && pos > 0
+                                && pos < hop_members.len()
+                            {
+                                let chosen = hop_members.remove(pos);
+                                hop_members.insert(0, chosen);
+                            }
+                            let mut gm = Mapping::new();
+                            insert_kv(&mut gm, "name", Value::String(name.clone()));
+                            let g_type = match grp.kind {
+                                ProxyGroupKind::Select => "select",
+                                ProxyGroupKind::Fallback => "fallback",
+                                ProxyGroupKind::LoadBalance => "load-balance",
+                                _ => "url-test",
+                            };
+                            insert_kv(&mut gm, "type", Value::String(g_type.to_string()));
+                            insert_kv(&mut gm, "proxies", Value::Sequence(hop_members));
+                            if g_type != "select" {
+                                let test_url = if grp.test_url.trim().is_empty() {
+                                    "https://www.gstatic.com/generate_204"
+                                } else {
+                                    grp.test_url.trim()
+                                };
+                                insert_kv(&mut gm, "url", Value::String(test_url.to_string()));
+                                insert_kv(
+                                    &mut gm,
+                                    "interval",
+                                    Value::Number(grp.interval_secs.max(10).into()),
+                                );
+                            }
+                            c_groups.push(Value::Mapping(gm));
+                        } else {
+                            let mut gm = Mapping::new();
+                            insert_kv(&mut gm, "name", Value::String(name.clone()));
+                            insert_kv(&mut gm, "type", Value::String("select".to_string()));
+                            let hop_members = if !grp.chains.contains(&chain.id) {
+                                vec![Value::String(group_tag(*gid))]
+                            } else {
+                                member_nids
+                                    .iter()
+                                    .map(|id| Value::String(node_tag(*id)))
+                                    .collect()
+                            };
+                            insert_kv(&mut gm, "proxies", Value::Sequence(hop_members));
+                            c_groups.push(Value::Mapping(gm));
+                        }
+                        prev_tag = Some(name);
+                    }
+                    _ => {
+                        chain_err = Some(AdapterError::Compile(coreflow_ir::trf!(
+                            "链路「{}」包含不支持的跳类型",
+                            "Chain \"{}\" contains an unsupported hop kind",
+                            chain.name
+                        )));
+                        break;
+                    }
+                }
+            }
+
+            if let Some(err) = chain_err {
+                if reachable_chains.contains(&chain.id) {
+                    return Err(err);
+                }
+                continue;
+            }
+            proxies.extend(c_proxies);
+            chain_extra_groups.extend(c_groups);
+            extra_human_aliases.extend(c_aliases);
+            compiled_chain_ids.insert(chain.id);
         }
+
         // Mihomo `dialer-proxy` imports: the node dials through another node, group or chain.
         let all_group_ids: HashSet<GroupId> = bundle.proxy_groups.iter().map(|g| g.id).collect();
-        for node in bundle
+        let dial_candidate_ids: Vec<NodeId> = bundle
             .nodes
             .iter()
-            .filter(|n| compiled_node_ids.contains(&n.id))
-        {
+            .filter(|n| compiled_node_ids.contains(&n.id) && n.dial_opts.dialer.is_some())
+            .map(|n| n.id)
+            .collect();
+        for nid in dial_candidate_ids {
+            let node = nodes_by_id[&nid];
+            let name = node_tag(node.id);
             let Some(dialer) = resolve_dialer_tag(
                 node,
                 bundle,
                 &compiled_node_ids,
+                &compiled_chain_ids,
                 &resolved_group_nodes,
                 &all_group_ids,
             ) else {
+                if blocking_nodes.contains(&node.id) {
+                    return Err(AdapterError::Incompatible(coreflow_ir::trf!(
+                        "节点「{}」的前置拨号代理 (dialer-proxy) 无效或不兼容，禁止降级为直连",
+                        "Node \"{}\" has an invalid or incompatible dialer-proxy; refusing to strip it and dial directly",
+                        node.name
+                    )));
+                }
+                compiled_node_ids.remove(&node.id);
+                proxies.retain(|p| p.get("name").and_then(|v| v.as_str()) != Some(name.as_str()));
                 continue;
             };
-            let name = node_tag(node.id);
             let compiled = compile_mihomo_proxy(node, name.clone(), Some(dialer))?;
             if let Some(slot) = proxies
                 .iter_mut()
@@ -394,34 +591,95 @@ impl CoreCompiler for MihomoCompiler {
         }
         insert_kv(&mut root, "proxies", Value::Sequence(proxies));
 
+        let outbound_index =
+            OutboundIndex::from_compiled(bundle, &compiled_node_ids, &compiled_chain_ids);
+        let dynamic_inbounds = if use_dynamic {
+            build_dynamic_inbound_map_with_options(
+                bundle,
+                CoreKind::Mihomo,
+                &outbound_index,
+                opts.dynamic_port_base,
+                "DIRECT",
+                "REJECT",
+                &opts.reuse_dynamic_inbounds,
+                opts.local_dns_listen_port,
+            )?
+        } else {
+            Vec::new()
+        };
+
+        // Dynamic loopback SOCKS5 listeners (Mihomo listeners section)
+        if !dynamic_inbounds.is_empty() {
+            let listeners: Vec<Value> = dynamic_inbounds
+                .iter()
+                .map(|entry| {
+                    let mut m = Mapping::new();
+                    insert_kv(&mut m, "name", Value::String(entry.inbound_tag.clone()));
+                    insert_kv(&mut m, "type", Value::String("socks".to_string()));
+                    insert_kv(&mut m, "listen", Value::String(entry.listen_addr.clone()));
+                    insert_kv(&mut m, "port", Value::Number(entry.listen_port.into()));
+                    let mut user = Mapping::new();
+                    insert_kv(
+                        &mut user,
+                        "username",
+                        Value::String(entry.socks_user.clone()),
+                    );
+                    insert_kv(
+                        &mut user,
+                        "password",
+                        Value::String(entry.socks_pass.clone()),
+                    );
+                    insert_kv(&mut m, "users", Value::Sequence(vec![Value::Mapping(user)]));
+                    Value::Mapping(m)
+                })
+                .collect();
+            insert_kv(&mut root, "listeners", Value::Sequence(listeners));
+        }
+
+        let group_dispositions: HashMap<GroupId, GroupDefaultDisposition> = bundle
+            .proxy_groups
+            .iter()
+            .map(|g| {
+                let mut vis = HashSet::new();
+                (
+                    g.id,
+                    resolve_group_default_disposition(
+                        g.id,
+                        &groups_by_id,
+                        &resolved_group_nodes,
+                        &compiled_node_ids,
+                        &compiled_chain_ids,
+                        &mut vis,
+                    ),
+                )
+            })
+            .collect();
+
         // Proxy groups (`select`, `url-test`, `fallback`, `load-balance`, `smart`, + nested `sub_groups`)
-        let raw_final_target = match rt.routing_mode {
-            RoutingMode::Direct => "DIRECT".to_string(),
-            RoutingMode::Global => outbound_index.resolve_tag(
+        let default_outbound_tag = match rt.default_outbound {
+            OutboundTarget::Node(nid) if !compiled_node_ids.contains(&nid) => "DIRECT".to_string(),
+            _ => outbound_index.resolve_tag(
                 &rt.default_outbound,
                 &rt.default_outbound,
                 "DIRECT",
                 "REJECT",
             ),
+        };
+        let final_target = match rt.routing_mode {
+            RoutingMode::Direct => "DIRECT".to_string(),
+            RoutingMode::Global => default_outbound_tag.clone(),
             RoutingMode::Rule => {
                 if rt.app_whitelist_only {
                     "DIRECT".to_string()
                 } else {
-                    outbound_index.resolve_tag(
-                        &rt.default_outbound,
-                        &rt.default_outbound,
-                        "DIRECT",
-                        "REJECT",
-                    )
+                    default_outbound_tag.clone()
                 }
             }
         };
-        let final_target = match rt.default_outbound {
-            OutboundTarget::Node(nid) if !compiled_node_ids.contains(&nid) => "DIRECT".to_string(),
-            _ => raw_final_target,
-        };
 
-        let mut groups_seq: Vec<Value> = Vec::with_capacity(bundle.proxy_groups.len() + 1);
+        let mut groups_seq: Vec<Value> =
+            Vec::with_capacity(bundle.proxy_groups.len() + chain_extra_groups.len() + 1);
+        groups_seq.extend(chain_extra_groups);
         for group in &bundle.proxy_groups {
             let mut gm = Mapping::new();
             insert_kv(&mut gm, "name", Value::String(group_tag(group.id)));
@@ -436,28 +694,33 @@ impl CoreCompiler for MihomoCompiler {
             insert_kv(&mut gm, "type", Value::String(g_type.to_string()));
 
             let mut members: Vec<Value> = Vec::new();
-            for child_gid in &group.sub_groups {
-                if group_ids.contains(child_gid) && *child_gid != group.id {
-                    members.push(Value::String(group_tag(*child_gid)));
-                }
-            }
-            if let Some(resolved_ids) = resolved_group_nodes.get(&group.id) {
-                for mid in resolved_ids {
-                    if compiled_node_ids.contains(mid) {
-                        members.push(Value::String(node_tag(*mid)));
+            let mut seen_mtags: HashSet<String> = HashSet::new();
+            let ordered =
+                resolved_group_ordered_entries(group, resolved_group_nodes.get(&group.id));
+            for entry in ordered {
+                let tag_opt = match entry {
+                    OutboundTarget::Direct => Some("DIRECT".to_string()),
+                    OutboundTarget::Block => Some("REJECT".to_string()),
+                    OutboundTarget::Group(child_gid)
+                        if group_ids.contains(&child_gid) && child_gid != group.id =>
+                    {
+                        Some(group_tag(child_gid))
                     }
+                    OutboundTarget::Node(mid) if compiled_node_ids.contains(&mid) => {
+                        Some(node_tag(mid))
+                    }
+                    OutboundTarget::Chain(cid) if compiled_chain_ids.contains(&cid) => bundle
+                        .chains
+                        .iter()
+                        .find(|c| c.id == cid && c.hop_len() > 0)
+                        .map(|c| chain_hop_tag(c.id, c.hop_len() - 1)),
+                    _ => None,
+                };
+                if let Some(mtag) = tag_opt
+                    && seen_mtags.insert(mtag.clone())
+                {
+                    members.push(Value::String(mtag));
                 }
-            }
-            members.extend(
-                group_chain_member_tags(group, bundle)
-                    .into_iter()
-                    .map(Value::String),
-            );
-            if group.include_direct {
-                members.push(Value::String("DIRECT".to_string()));
-            }
-            if group.include_reject {
-                members.push(Value::String("REJECT".to_string()));
             }
             if members.is_empty() {
                 members.push(Value::String("DIRECT".to_string()));
@@ -569,8 +832,8 @@ impl CoreCompiler for MihomoCompiler {
                 push_global(group_tag(g.id));
             }
             for c in &bundle.chains {
-                if !c.hops.is_empty() {
-                    push_global(chain_hop_tag(c.id, c.hops.len() - 1));
+                if compiled_chain_ids.contains(&c.id) && c.hop_len() > 0 {
+                    push_global(chain_hop_tag(c.id, c.hop_len() - 1));
                 }
             }
             for n in &bundle.nodes {
@@ -679,6 +942,7 @@ impl CoreCompiler for MihomoCompiler {
         if rt.routing_mode != RoutingMode::Direct {
             for dyn_in in &dynamic_inbounds {
                 if rt.routing_mode == RoutingMode::Rule
+                    && !rt.app_whitelist_only
                     && dyn_in.target == OutboundTarget::DefaultOutbound
                 {
                     continue;
@@ -734,20 +998,33 @@ impl CoreCompiler for MihomoCompiler {
             }
 
             if !rt.app_whitelist_only {
-                let mut sorted_traffic: Vec<_> =
-                    bundle.traffic_rules.iter().filter(|r| r.enabled).collect();
+                let active_default_sub = active_default_outbound_sub_id(bundle);
+                let mut sorted_traffic: Vec<_> = bundle
+                    .traffic_rules
+                    .iter()
+                    .filter(|r| is_traffic_rule_active_for_default_sub(r, active_default_sub))
+                    .collect();
                 sorted_traffic.sort_by_key(|r| r.priority);
                 for tr in sorted_traffic {
                     let raw_payload = tr.payload.trim();
                     if raw_payload.is_empty() {
                         continue;
                     }
-                    let target = outbound_index.resolve_tag(
-                        &tr.target,
+                    let target = if should_redirect_sub_group_rule(
                         &rt.default_outbound,
-                        "DIRECT",
-                        "REJECT",
-                    );
+                        tr,
+                        &groups_by_id,
+                        &group_dispositions,
+                    ) {
+                        default_outbound_tag.clone()
+                    } else {
+                        outbound_index.resolve_tag(
+                            &tr.target,
+                            &rt.default_outbound,
+                            "DIRECT",
+                            "REJECT",
+                        )
+                    };
                     if tr.kind == TrafficRuleKind::ProcessName {
                         rules.push(Value::String(format_mihomo_process_name_rule(
                             raw_payload,
@@ -860,8 +1137,12 @@ impl CoreCompiler for MihomoCompiler {
                             .any(|s| s.enabled && !s.profile_override_script.trim().is_empty()))));
 
         if has_any_override {
-            let (tag_to_human, human_to_tag) =
-                build_mihomo_human_alias_maps(bundle, &compiled_node_ids);
+            let (tag_to_human, human_to_tag) = build_mihomo_human_alias_maps(
+                bundle,
+                &compiled_node_ids,
+                &compiled_chain_ids,
+                &extra_human_aliases,
+            );
             remap_mihomo_identifiers(&mut root, &tag_to_human);
             let human_final_target = tag_to_human
                 .get(&final_target)
@@ -941,6 +1222,37 @@ impl CoreCompiler for MihomoCompiler {
             }
         }
 
+        if let Some(dns_port) = opts.local_dns_listen_port.filter(|&p| p > 0)
+            && let Some(dns_map) = root
+                .get_mut(Value::String("dns".to_string()))
+                .and_then(|v| v.as_mapping_mut())
+        {
+            insert_kv(
+                dns_map,
+                "listen",
+                Value::String(format!("127.0.0.1:{dns_port}")),
+            );
+        } else if let Some(dns_map) = root
+            .get_mut(Value::String("dns".to_string()))
+            .and_then(|v| v.as_mapping_mut())
+            && let Some(listen_val) = dns_map
+                .get(Value::String("listen".to_string()))
+                .and_then(|v| v.as_str())
+        {
+            let host = listen_val
+                .rsplit_once(':')
+                .map(|(h, _)| h)
+                .unwrap_or(listen_val);
+            let port = listen_val.rsplit_once(':').map(|(_, p)| p).unwrap_or("53");
+            if host != "127.0.0.1" && host != "[::1]" {
+                insert_kv(
+                    dns_map,
+                    "listen",
+                    Value::String(format!("127.0.0.1:{port}")),
+                );
+            }
+        }
+
         let config_content = serde_yaml::to_string(&Value::Mapping(root))
             .map_err(|e| AdapterError::Compile(e.to_string()))?;
 
@@ -959,6 +1271,8 @@ impl CoreCompiler for MihomoCompiler {
 fn build_mihomo_human_alias_maps(
     bundle: &UnifiedIrBundle,
     compiled_node_ids: &HashSet<NodeId>,
+    compiled_chain_ids: &HashSet<ChainId>,
+    extra_aliases: &[(String, String)],
 ) -> (HashMap<String, String>, HashMap<String, String>) {
     let mut tag_to_human = HashMap::new();
     let mut human_to_tag = HashMap::new();
@@ -1001,14 +1315,21 @@ fn build_mihomo_human_alias_maps(
         }
     }
     for c in &bundle.chains {
-        for idx in 0..c.hops.len() {
-            let human = if idx + 1 == c.hops.len() {
+        if !compiled_chain_ids.contains(&c.id) {
+            continue;
+        }
+        let len = c.hop_len();
+        for idx in 0..len {
+            let human = if idx + 1 == len {
                 c.name.clone()
             } else {
                 format!("{} [hop {}]", c.name, idx + 1)
             };
             register(chain_hop_tag(c.id, idx), &human);
         }
+    }
+    for (tag, human) in extra_aliases {
+        register(tag.clone(), human);
     }
 
     (tag_to_human, human_to_tag)
@@ -1118,6 +1439,31 @@ fn remap_mihomo_rule_target(line: &str, map: &HashMap<String, String>) -> Option
             Some(rest) => format!("{head_key},{expr_part},{mapped},{rest}"),
             None => format!("{head_key},{expr_part},{mapped}"),
         });
+    }
+
+    // Handle `DOMAIN-REGEX` whose regex payload may contain `{m,n}` quantifier commas:
+    // `DOMAIN-REGEX,^foo{1,3}\.bar$,TARGET[,no-resolve]`
+    if head_key.trim().eq_ignore_ascii_case("DOMAIN-REGEX") {
+        let mut suffix_flags: Vec<&str> = Vec::new();
+        let mut body = after_key.trim();
+        while let Some((left, right)) = body.rsplit_once(',') {
+            let r = right.trim();
+            if r.eq_ignore_ascii_case("no-resolve") || r.eq_ignore_ascii_case("src") {
+                suffix_flags.push(r);
+                body = left.trim();
+            } else {
+                break;
+            }
+        }
+        let (regex_expr, target_part) = body.rsplit_once(',')?;
+        let mapped = map.get(target_part.trim())?;
+        suffix_flags.reverse();
+        let mut rebuilt = format!("{head_key},{},{mapped}", regex_expr.trim());
+        for flag in suffix_flags {
+            rebuilt.push(',');
+            rebuilt.push_str(flag);
+        }
+        return Some(rebuilt);
     }
 
     // Standard rule: `TYPE,PAYLOAD,TARGET[,OPTS...]`

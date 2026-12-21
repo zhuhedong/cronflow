@@ -1013,6 +1013,7 @@ impl ServiceRuntime {
             allow_remote_sub_js: false,
             privileged_path_roots: self.privileged_policy_roots(),
             mihomo_smart_supported: self.mihomo_smart_supported(core_kind).await,
+            ..Default::default()
         };
         let bundle_for_compile = bundle.clone();
         let opts_for_compile = compile_opts.clone();
@@ -1378,6 +1379,7 @@ impl ServiceRuntime {
                 allow_remote_sub_js: false,
                 privileged_path_roots: self.privileged_policy_roots(),
                 mihomo_smart_supported: self.mihomo_smart_supported(core_kind).await,
+                ..Default::default()
             };
             let work_dir = self.work_dir.clone();
             let bundle_for_persist = bundle.clone();
@@ -1509,6 +1511,7 @@ impl ServiceRuntime {
             allow_remote_sub_js: false,
             privileged_path_roots: self.privileged_policy_roots(),
             mihomo_smart_supported: self.mihomo_smart_supported(core_kind).await,
+            ..Default::default()
         };
 
         let bundle_for_compile = bundle.clone();
