@@ -110,6 +110,9 @@ pub struct ProxyGroup {
     pub include_direct: bool,
     #[serde(default, skip_serializing_if = "is_false")]
     pub include_reject: bool,
+    /// Exact Clash `proxies:` member order (`Direct`, `Block`, `Group(gid)`, `Chain(cid)`, `Node(nid)`).
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub ordered_entries: Vec<OutboundTarget>,
     /// Dynamic `include-all` matching across available nodes.
     #[serde(default, skip_serializing_if = "is_false")]
     pub include_all_nodes: bool,
@@ -169,6 +172,7 @@ impl ProxyGroup {
             chains: Vec::new(),
             include_direct: false,
             include_reject: false,
+            ordered_entries: Vec::new(),
             include_all_nodes: false,
             filter_regex: None,
             exclude_regex: None,
@@ -184,6 +188,84 @@ impl ProxyGroup {
             inc_regex_cache: CachedRegexSlot::default(),
             exc_regex_cache: CachedRegexSlot::default(),
         }
+    }
+
+    /// Reconciles `ordered_entries` against the group's current `members`, `sub_groups`,
+    /// `chains`, `include_direct`, and `include_reject` fields so Clash `proxies:` order
+    /// (such as `[DIRECT, 🚀 节点选择]`, `[REJECT, DIRECT]`, or `[Node, SubGroup]`) is preserved.
+    ///
+    /// On legacy rows where `ordered_entries` is empty, if `include_reject && include_direct`
+    /// and `members`, `sub_groups`, and `chains` are all empty, `Block` is emitted before `Direct`
+    /// so reject-first adblock groups (`[REJECT, DIRECT]`) retain their blocking default.
+    pub fn effective_ordered_entries(&self) -> Vec<OutboundTarget> {
+        let member_set: HashSet<NodeId> = self.members.iter().copied().collect();
+        let sub_group_set: HashSet<GroupId> = self
+            .sub_groups
+            .iter()
+            .copied()
+            .filter(|&gid| gid != self.id)
+            .collect();
+        let chain_set: HashSet<crate::ChainId> = self.chains.iter().copied().collect();
+
+        let is_valid = |entry: &OutboundTarget| -> bool {
+            match entry {
+                OutboundTarget::Direct => self.include_direct,
+                OutboundTarget::Block => self.include_reject,
+                OutboundTarget::Group(gid) => sub_group_set.contains(gid),
+                OutboundTarget::Chain(cid) => chain_set.contains(cid),
+                OutboundTarget::Node(nid) => member_set.contains(nid),
+                OutboundTarget::DefaultOutbound => false,
+            }
+        };
+
+        let mut out = Vec::new();
+        let mut seen = HashSet::new();
+        for entry in &self.ordered_entries {
+            if is_valid(entry) && seen.insert(entry.clone()) {
+                out.push(entry.clone());
+            }
+        }
+
+        let legacy_reject_before_direct = self.ordered_entries.is_empty()
+            && self.include_reject
+            && self.include_direct
+            && self.members.is_empty()
+            && self.sub_groups.is_empty()
+            && self.chains.is_empty();
+
+        for &gid in &self.sub_groups {
+            if gid != self.id && seen.insert(OutboundTarget::Group(gid)) {
+                out.push(OutboundTarget::Group(gid));
+            }
+        }
+        for &nid in &self.members {
+            if seen.insert(OutboundTarget::Node(nid)) {
+                out.push(OutboundTarget::Node(nid));
+            }
+        }
+        for &cid in &self.chains {
+            if seen.insert(OutboundTarget::Chain(cid)) {
+                out.push(OutboundTarget::Chain(cid));
+            }
+        }
+
+        if legacy_reject_before_direct {
+            if seen.insert(OutboundTarget::Block) {
+                out.push(OutboundTarget::Block);
+            }
+            if seen.insert(OutboundTarget::Direct) {
+                out.push(OutboundTarget::Direct);
+            }
+        } else {
+            if self.include_direct && seen.insert(OutboundTarget::Direct) {
+                out.push(OutboundTarget::Direct);
+            }
+            if self.include_reject && seen.insert(OutboundTarget::Block) {
+                out.push(OutboundTarget::Block);
+            }
+        }
+
+        out
     }
 
     /// Resolves the effective list of `NodeId`s matched by explicit `members` plus dynamic
@@ -237,6 +319,11 @@ impl ProxyGroup {
 
         if scan_all {
             for node in all_nodes {
+                if let Some(group_sub_id) = self.source_sub_id
+                    && node.source_sub_id != Some(group_sub_id)
+                {
+                    continue;
+                }
                 let inc_ok = inc_re.as_ref().is_none_or(|r| r.is_match(&node.name));
                 let exc_hit = exc_re.as_ref().is_some_and(|r| r.is_match(&node.name));
                 if inc_ok && !exc_hit && seen.insert(node.id) {
@@ -263,6 +350,19 @@ impl ProxyGroup {
             }
         }
 
+        let mut children_map: HashMap<GroupId, Vec<GroupId>> = HashMap::with_capacity(groups.len());
+        for g in groups {
+            let mut kids = g.sub_groups.clone();
+            for entry in &g.ordered_entries {
+                if let OutboundTarget::Group(gid) = entry
+                    && !kids.contains(gid)
+                {
+                    kids.push(*gid);
+                }
+            }
+            children_map.insert(g.id, kids);
+        }
+
         // 0 = unvisited, 1 = visiting (on active stack), 2 = done
         let mut state: HashMap<GroupId, u8> = HashMap::with_capacity(groups.len());
         for g in groups {
@@ -274,9 +374,9 @@ impl ProxyGroup {
 
             while let Some((gid, idx)) = stack.last_mut() {
                 let current_gid = *gid;
-                let children = map
+                let children = children_map
                     .get(&current_gid)
-                    .map(|gr| gr.sub_groups.as_slice())
+                    .map(|v| v.as_slice())
                     .unwrap_or(&[]);
                 if *idx < children.len() {
                     let child = children[*idx];

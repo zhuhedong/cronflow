@@ -7,10 +7,10 @@ use crate::uri::decode_base64_flex;
 use crate::{
     AnyTlsConfig, ChainId, GroupId, HttpProxyConfig, Hysteria1Config, Hysteria2Config,
     Hysteria2Obfs, IrError, MieruConfig, NodeId, OutboundTarget, PortHopping, ProtocolConfig,
-    ProxyChain, ProxyGroup, ProxyGroupKind, RealityConfig, Result, RuleProvider, ShadowsocksConfig,
-    SnellConfig, Socks5Config, SshConfig, SsrConfig, StandaloneNode, SubStorePipeline, TlsSettings,
-    TrafficRule, TrafficRuleKind, TransportSettings, TrojanConfig, TuicV5Config, VlessConfig,
-    VmessConfig, WireGuardConfig, parse_share_link,
+    ProtocolKind, ProxyChain, ProxyGroup, ProxyGroupKind, RealityConfig, Result, RuleProvider,
+    ShadowsocksConfig, SnellConfig, Socks5Config, SshConfig, SsrConfig, StandaloneNode, SubId,
+    SubStorePipeline, TlsSettings, TrafficRule, TrafficRuleKind, TransportSettings, TrojanConfig,
+    TuicV5Config, VlessConfig, VmessConfig, WireGuardConfig, parse_share_link,
 };
 
 const MAX_SUBSCRIPTION_BYTES: usize = 16 * 1024 * 1024;
@@ -201,7 +201,33 @@ pub fn finalize_subscription(
                 .collect();
             for pg in &mut parsed.proxy_groups {
                 if pg.include_all_nodes || pg.filter_regex.is_some() || pg.exclude_regex.is_some() {
-                    pg.members = pg.resolve_matching_nodes_with_index(&parsed.nodes, &orig_index);
+                    let matched = pg.resolve_matching_nodes_with_index(&parsed.nodes, &orig_index);
+                    let matched_set: HashSet<NodeId> = matched.iter().copied().collect();
+                    if !pg.ordered_entries.is_empty()
+                        || pg.include_direct
+                        || pg.include_reject
+                        || !pg.sub_groups.is_empty()
+                        || !pg.chains.is_empty()
+                    {
+                        pg.ordered_entries.retain(|entry| match entry {
+                            OutboundTarget::Node(nid) => matched_set.contains(nid),
+                            _ => true,
+                        });
+                        let mut existing_ordered: HashSet<NodeId> = pg
+                            .ordered_entries
+                            .iter()
+                            .filter_map(|e| match e {
+                                OutboundTarget::Node(nid) => Some(*nid),
+                                _ => None,
+                            })
+                            .collect();
+                        for &nid in &matched {
+                            if existing_ordered.insert(nid) {
+                                pg.ordered_entries.push(OutboundTarget::Node(nid));
+                            }
+                        }
+                    }
+                    pg.members = matched;
                     if !pg.include_all_nodes && mutates_titles {
                         pg.filter_regex = None;
                     }
@@ -222,20 +248,85 @@ pub fn finalize_subscription(
                 }
             }
             pg.members = remapped;
+
+            if !pg.ordered_entries.is_empty() {
+                let mut seen_ord = HashSet::with_capacity(pg.ordered_entries.len());
+                let mut remapped_ord = Vec::with_capacity(pg.ordered_entries.len());
+                for entry in pg.ordered_entries.drain(..) {
+                    match entry {
+                        OutboundTarget::Node(id) => {
+                            let target_id = dedup_remap.get(&id).copied().unwrap_or(id);
+                            let next = OutboundTarget::Node(target_id);
+                            if kept_ids.contains(&target_id) && seen_ord.insert(next.clone()) {
+                                remapped_ord.push(next);
+                            }
+                        }
+                        other => {
+                            if seen_ord.insert(other.clone()) {
+                                remapped_ord.push(other);
+                            }
+                        }
+                    }
+                }
+                pg.ordered_entries = remapped_ord;
+            }
         }
 
-        // Iteratively prune any proxy groups left completely empty after Sub-Store node filtering.
+        // Iteratively prune broken chains and completely empty proxy groups together so
+        // Group <-> Chain references converge cleanly.
         let mut pruned_group_ids: HashSet<GroupId> = HashSet::new();
-        if !parsed.proxy_groups.is_empty() {
+        let mut dropped_chains: HashSet<ChainId> = HashSet::new();
+        {
             let post_index: HashMap<NodeId, &str> = parsed
                 .nodes
                 .iter()
                 .map(|n| (n.id, n.name.as_str()))
                 .collect();
+            let node_ref_map: HashMap<NodeId, &StandaloneNode> =
+                parsed.nodes.iter().map(|n| (n.id, n)).collect();
             loop {
+                let live_groups: HashSet<GroupId> =
+                    parsed.proxy_groups.iter().map(|pg| pg.id).collect();
+                let mut newly_dropped_chains = Vec::new();
+                parsed.chains.retain_mut(|chain| {
+                    for hop in &mut chain.hops {
+                        *hop = dedup_remap.get(hop).copied().unwrap_or(*hop);
+                    }
+                    for target in &mut chain.hop_targets {
+                        if let OutboundTarget::Node(nid) = target {
+                            *nid = dedup_remap.get(nid).copied().unwrap_or(*nid);
+                        }
+                    }
+                    let targets_alive = chain.effective_hop_targets().iter().all(|t| match t {
+                        OutboundTarget::Node(nid) => kept_ids.contains(nid),
+                        OutboundTarget::Group(gid) => live_groups.contains(gid),
+                        _ => false,
+                    });
+                    let ok = targets_alive && chain.validate_ref(&node_ref_map).is_ok();
+                    if !ok {
+                        newly_dropped_chains.push(chain.id);
+                    }
+                    ok
+                });
+                if !newly_dropped_chains.is_empty() {
+                    for cid in &newly_dropped_chains {
+                        dropped_chains.insert(*cid);
+                    }
+                    for pg in &mut parsed.proxy_groups {
+                        pg.chains.retain(|cid| !dropped_chains.contains(cid));
+                        pg.ordered_entries.retain(
+                            |e| !matches!(e, OutboundTarget::Chain(cid) if dropped_chains.contains(cid)),
+                        );
+                    }
+                }
+
                 let mut newly_pruned = Vec::new();
                 for pg in &parsed.proxy_groups {
-                    if !pg.sub_groups.is_empty() || pg.include_direct || pg.include_reject {
+                    if !pg.sub_groups.is_empty()
+                        || !pg.chains.is_empty()
+                        || pg.include_direct
+                        || pg.include_reject
+                    {
                         continue;
                     }
                     if pg
@@ -245,17 +336,23 @@ pub fn finalize_subscription(
                         newly_pruned.push(pg.id);
                     }
                 }
-                if newly_pruned.is_empty() {
+                if !newly_pruned.is_empty() {
+                    for gid in &newly_pruned {
+                        pruned_group_ids.insert(*gid);
+                    }
+                    parsed
+                        .proxy_groups
+                        .retain(|pg| !pruned_group_ids.contains(&pg.id));
+                    for pg in &mut parsed.proxy_groups {
+                        pg.sub_groups.retain(|cid| !pruned_group_ids.contains(cid));
+                        pg.ordered_entries.retain(
+                            |e| !matches!(e, OutboundTarget::Group(gid) if pruned_group_ids.contains(gid)),
+                        );
+                    }
+                }
+
+                if newly_dropped_chains.is_empty() && newly_pruned.is_empty() {
                     break;
-                }
-                for gid in newly_pruned {
-                    pruned_group_ids.insert(gid);
-                }
-                parsed
-                    .proxy_groups
-                    .retain(|pg| !pruned_group_ids.contains(&pg.id));
-                for pg in &mut parsed.proxy_groups {
-                    pg.sub_groups.retain(|cid| !pruned_group_ids.contains(cid));
                 }
             }
         }
@@ -274,10 +371,14 @@ pub fn finalize_subscription(
                 tr.target = OutboundTarget::DefaultOutbound;
                 true
             }
+            OutboundTarget::Chain(cid) if dropped_chains.contains(&cid) => {
+                tr.target = OutboundTarget::DefaultOutbound;
+                true
+            }
             _ => true,
         });
 
-        prune_chains_and_dialers(&mut parsed, &kept_ids, &dedup_remap);
+        prune_dialers(&mut parsed, &kept_ids, &dedup_remap, &dropped_chains);
 
         match parsed.default_target {
             Some(OutboundTarget::Node(nid)) => {
@@ -327,39 +428,26 @@ pub fn attach_proxy_provider_nodes(
                     if !group.members.contains(id) {
                         group.members.push(*id);
                     }
+                    let target = OutboundTarget::Node(*id);
+                    if !group.ordered_entries.contains(&target) {
+                        group.ordered_entries.push(target);
+                    }
                 }
             }
         }
     }
 }
 
-/// Drops chains whose hops were filtered out (remapping de-duplicated hops), the group / rule
-/// references to them, and node dialers pointing at removed nodes or chains.
-fn prune_chains_and_dialers(
+/// Scrubs node dialers pointing at removed nodes, groups, or chains, and updates `default_target`
+/// if it pointed at a dropped chain.
+fn prune_dialers(
     parsed: &mut ParsedSubscriptionBundle,
     kept_ids: &HashSet<NodeId>,
     dedup_remap: &HashMap<NodeId, NodeId>,
+    dropped_chains: &HashSet<ChainId>,
 ) {
-    let mut dropped_chains: HashSet<ChainId> = HashSet::new();
-    parsed.chains.retain_mut(|chain| {
-        for hop in &mut chain.hops {
-            *hop = dedup_remap.get(hop).copied().unwrap_or(*hop);
-        }
-        let ok = chain.hops.len() >= 2 && chain.hops.iter().all(|h| kept_ids.contains(h));
-        if !ok {
-            dropped_chains.insert(chain.id);
-        }
-        ok
-    });
-    for pg in &mut parsed.proxy_groups {
-        pg.chains.retain(|cid| !dropped_chains.contains(cid));
-    }
-    for tr in &mut parsed.traffic_rules {
-        if matches!(tr.target, OutboundTarget::Chain(cid) if dropped_chains.contains(&cid)) {
-            tr.target = OutboundTarget::DefaultOutbound;
-        }
-    }
     let group_ids: HashSet<GroupId> = parsed.proxy_groups.iter().map(|g| g.id).collect();
+    let chain_ids: HashSet<ChainId> = parsed.chains.iter().map(|c| c.id).collect();
     for node in &mut parsed.nodes {
         let keep = match node.dial_opts.dialer {
             Some(OutboundTarget::Node(nid)) => {
@@ -367,7 +455,9 @@ fn prune_chains_and_dialers(
                 node.dial_opts.dialer = Some(OutboundTarget::Node(target));
                 kept_ids.contains(&target) && target != node.id
             }
-            Some(OutboundTarget::Chain(cid)) => !dropped_chains.contains(&cid),
+            Some(OutboundTarget::Chain(cid)) => {
+                !dropped_chains.contains(&cid) && chain_ids.contains(&cid)
+            }
             Some(OutboundTarget::Group(gid)) => group_ids.contains(&gid),
             _ => true,
         };
@@ -375,8 +465,11 @@ fn prune_chains_and_dialers(
             node.dial_opts.dialer = None;
         }
     }
-    if matches!(parsed.default_target, Some(OutboundTarget::Chain(cid)) if dropped_chains.contains(&cid))
-    {
+    break_node_dialer_cycles(&mut parsed.nodes);
+    if matches!(
+        parsed.default_target,
+        Some(OutboundTarget::Chain(cid)) if dropped_chains.contains(&cid) || !chain_ids.contains(&cid)
+    ) {
         parsed.default_target = parsed
             .proxy_groups
             .first()
@@ -386,23 +479,50 @@ fn prune_chains_and_dialers(
 }
 
 pub fn is_informational_placeholder_node(node: &StandaloneNode) -> bool {
-    let srv = node.server.trim().to_ascii_lowercase();
-    let bogus_host = matches!(
-        srv.as_str(),
-        "" | "0.0.0.0" | "127.0.0.1" | "::" | "::1" | "localhost" | "example.com"
-    );
+    let srv = node
+        .server
+        .trim()
+        .trim_start_matches('[')
+        .trim_end_matches(']')
+        .trim_end_matches('.')
+        .to_ascii_lowercase();
+    let bogus_ip = srv
+        .parse::<std::net::IpAddr>()
+        .is_ok_and(|ip| ip.is_loopback() || ip.is_unspecified());
+    let bogus_host = srv.is_empty()
+        || bogus_ip
+        || matches!(
+            srv.as_str(),
+            "0.0.0.0"
+                | "127.0.0.1"
+                | "::"
+                | "::1"
+                | "localhost"
+                | "example.com"
+                | "www.example.com"
+                | "example.org"
+                | "www.example.org"
+                | "invalid"
+        )
+        || srv.ends_with(".localhost")
+        || srv.ends_with(".invalid");
     let info_title = [
         "剩余流量",
+        "流量剩余",
         "套餐到期",
+        "到期时间",
         "距离下次重置",
+        "重置",
+        "有效期",
+        "过期时间",
         "官网",
+        "网址",
         "群组",
         "公告",
-        "过期时间",
     ]
     .iter()
     .any(|kw| node.name.contains(kw));
-    info_title || (bogus_host && node.port <= 10)
+    info_title || bogus_host
 }
 
 pub fn select_first_usable_node(nodes: &[StandaloneNode]) -> Option<OutboundTarget> {
@@ -411,6 +531,476 @@ pub fn select_first_usable_node(nodes: &[StandaloneNode]) -> Option<OutboundTarg
         .find(|n| !is_informational_placeholder_node(n))
         .or_else(|| nodes.first())
         .map(|n| OutboundTarget::Node(n.id))
+}
+
+/// Old-to-new UUID remap table produced by [`reconcile_refreshed_subscription`].
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct SubscriptionReconcileReport {
+    /// Maps old subscription `NodeId` -> reconciled `NodeId` in `parsed.nodes`
+    /// (identity `id -> id` for preserved nodes, or `merged_old_id -> kept_id` for deduplicated/merged nodes).
+    pub node_id_map: HashMap<NodeId, NodeId>,
+    /// Maps old subscription `GroupId` -> reconciled `GroupId` in `parsed.proxy_groups`.
+    pub group_id_map: HashMap<GroupId, GroupId>,
+    /// Maps old subscription `ChainId` -> reconciled `ChainId` in `parsed.chains`.
+    pub chain_id_map: HashMap<ChainId, ChainId>,
+}
+
+impl SubscriptionReconcileReport {
+    /// Remaps an `OutboundTarget` through the old-to-new ID tables if present, leaving
+    /// unmapped targets (such as manual entities or other subscriptions) unchanged.
+    pub fn remap_target(&self, target: &OutboundTarget) -> OutboundTarget {
+        match target {
+            OutboundTarget::Node(nid) => {
+                OutboundTarget::Node(self.node_id_map.get(nid).copied().unwrap_or(*nid))
+            }
+            OutboundTarget::Group(gid) => {
+                OutboundTarget::Group(self.group_id_map.get(gid).copied().unwrap_or(*gid))
+            }
+            OutboundTarget::Chain(cid) => {
+                OutboundTarget::Chain(self.chain_id_map.get(cid).copied().unwrap_or(*cid))
+            }
+            other => other.clone(),
+        }
+    }
+}
+
+/// Reconciles newly parsed subscription entities (`nodes`, `proxy_groups`, `chains`) against the
+/// existing entities of that subscription:
+/// - Matches `ProxyGroup`s and `ProxyChain`s by trimmed `name`.
+/// - Matches `StandaloneNode`s by `(name, protocol, server, port)` -> fallback unique `name`
+///   -> fallback unique `(protocol, server, port)`.
+/// - Reuses existing `NodeId` / `GroupId` / `ChainId` UUIDs in-place across `parsed` (rewriting
+///   internal group, chain, rule, dialer, and `default_target` references).
+/// - Preserves `old_group.selected` on refreshed groups when the selected target still exists in
+///   the refreshed group.
+/// - Returns [`SubscriptionReconcileReport`] containing the old->new remap maps (including
+///   merged/deduplicated items).
+pub fn reconcile_refreshed_subscription(
+    parsed: &mut ParsedSubscriptionBundle,
+    existing_nodes: &[StandaloneNode],
+    existing_groups: &[ProxyGroup],
+    existing_chains: &[ProxyChain],
+) -> SubscriptionReconcileReport {
+    let mut report = SubscriptionReconcileReport::default();
+
+    let exact_key = |n: &StandaloneNode| -> (String, ProtocolKind, String, u16) {
+        (
+            n.name.trim().to_string(),
+            n.protocol_kind(),
+            n.server.trim().to_ascii_lowercase(),
+            n.port,
+        )
+    };
+    let name_key = |n: &StandaloneNode| -> String { n.name.trim().to_string() };
+    let endpoint_key = |n: &StandaloneNode| -> (ProtocolKind, String, u16) {
+        (
+            n.protocol_kind(),
+            n.server.trim().to_ascii_lowercase(),
+            n.port,
+        )
+    };
+
+    let mut used_old_node = vec![false; existing_nodes.len()];
+    let mut matched_old_for_new_node: Vec<Option<usize>> = vec![None; parsed.nodes.len()];
+
+    // Tier 1: exact `(name, protocol, server, port)`
+    for (new_i, new_n) in parsed.nodes.iter().enumerate() {
+        let k = exact_key(new_n);
+        if let Some(old_i) = existing_nodes
+            .iter()
+            .enumerate()
+            .find_map(|(i, old_n)| (!used_old_node[i] && exact_key(old_n) == k).then_some(i))
+        {
+            used_old_node[old_i] = true;
+            matched_old_for_new_node[new_i] = Some(old_i);
+        }
+    }
+
+    // Tier 2: fallback unique `name` among unmatched nodes
+    {
+        let mut old_name_counts: HashMap<String, Vec<usize>> = HashMap::new();
+        for (i, old_n) in existing_nodes.iter().enumerate() {
+            if !used_old_node[i] {
+                old_name_counts.entry(name_key(old_n)).or_default().push(i);
+            }
+        }
+        let mut new_name_counts: HashMap<String, Vec<usize>> = HashMap::new();
+        for (i, new_n) in parsed.nodes.iter().enumerate() {
+            if matched_old_for_new_node[i].is_none() {
+                new_name_counts.entry(name_key(new_n)).or_default().push(i);
+            }
+        }
+        for (nm, new_indices) in &new_name_counts {
+            if new_indices.len() == 1
+                && let Some(old_indices) = old_name_counts.get(nm)
+                && old_indices.len() == 1
+            {
+                let new_i = new_indices[0];
+                let old_i = old_indices[0];
+                used_old_node[old_i] = true;
+                matched_old_for_new_node[new_i] = Some(old_i);
+            }
+        }
+    }
+
+    // Tier 3: fallback unique `(protocol, server, port)` among unmatched nodes
+    {
+        let mut old_ep_counts: HashMap<(ProtocolKind, String, u16), Vec<usize>> = HashMap::new();
+        for (i, old_n) in existing_nodes.iter().enumerate() {
+            if !used_old_node[i] {
+                old_ep_counts
+                    .entry(endpoint_key(old_n))
+                    .or_default()
+                    .push(i);
+            }
+        }
+        let mut new_ep_counts: HashMap<(ProtocolKind, String, u16), Vec<usize>> = HashMap::new();
+        for (i, new_n) in parsed.nodes.iter().enumerate() {
+            if matched_old_for_new_node[i].is_none() {
+                new_ep_counts
+                    .entry(endpoint_key(new_n))
+                    .or_default()
+                    .push(i);
+            }
+        }
+        for (ep, new_indices) in &new_ep_counts {
+            if new_indices.len() == 1
+                && let Some(old_indices) = old_ep_counts.get(ep)
+                && old_indices.len() == 1
+            {
+                let new_i = new_indices[0];
+                let old_i = old_indices[0];
+                used_old_node[old_i] = true;
+                matched_old_for_new_node[new_i] = Some(old_i);
+            }
+        }
+    }
+
+    let mut temp_to_final_node: HashMap<NodeId, NodeId> = HashMap::new();
+    for (new_i, old_opt) in matched_old_for_new_node.iter().enumerate() {
+        if let Some(old_i) = *old_opt {
+            let old_n = &existing_nodes[old_i];
+            let new_n = &mut parsed.nodes[new_i];
+            temp_to_final_node.insert(new_n.id, old_n.id);
+            new_n.id = old_n.id;
+            new_n.created_at = old_n.created_at;
+            if new_n.probe_cache.checked_at.is_none() && endpoint_key(new_n) == endpoint_key(old_n)
+            {
+                new_n.probe_cache = old_n.probe_cache.clone();
+            }
+            report.node_id_map.insert(old_n.id, old_n.id);
+        }
+    }
+
+    // Record merged/deduplicated old nodes into `report.node_id_map` when unambiguous.
+    for (old_i, old_n) in existing_nodes.iter().enumerate() {
+        if used_old_node[old_i] {
+            continue;
+        }
+        let ek = exact_key(old_n);
+        let exact_matches: Vec<NodeId> = parsed
+            .nodes
+            .iter()
+            .filter(|n| exact_key(n) == ek)
+            .map(|n| n.id)
+            .collect();
+        if exact_matches.len() == 1 {
+            report.node_id_map.insert(old_n.id, exact_matches[0]);
+            continue;
+        }
+        let epk = endpoint_key(old_n);
+        let ep_matches: Vec<NodeId> = parsed
+            .nodes
+            .iter()
+            .filter(|n| endpoint_key(n) == epk)
+            .map(|n| n.id)
+            .collect();
+        if ep_matches.len() == 1 {
+            report.node_id_map.insert(old_n.id, ep_matches[0]);
+            continue;
+        }
+        let nk = name_key(old_n);
+        let nm_matches: Vec<NodeId> = parsed
+            .nodes
+            .iter()
+            .filter(|n| name_key(n) == nk)
+            .map(|n| n.id)
+            .collect();
+        if nm_matches.len() == 1 {
+            report.node_id_map.insert(old_n.id, nm_matches[0]);
+        }
+    }
+
+    // Match ProxyGroups by trimmed name
+    let mut used_old_group = vec![false; existing_groups.len()];
+    let mut temp_to_final_group: HashMap<GroupId, GroupId> = HashMap::new();
+    let mut old_group_by_final_id: HashMap<GroupId, &ProxyGroup> = HashMap::new();
+    for new_g in &mut parsed.proxy_groups {
+        let nm = new_g.name.trim();
+        if let Some((old_i, old_g)) = existing_groups
+            .iter()
+            .enumerate()
+            .find(|(i, g)| !used_old_group[*i] && g.name.trim() == nm)
+        {
+            used_old_group[old_i] = true;
+            temp_to_final_group.insert(new_g.id, old_g.id);
+            new_g.id = old_g.id;
+            report.group_id_map.insert(old_g.id, old_g.id);
+            old_group_by_final_id.insert(old_g.id, old_g);
+        }
+    }
+    for (old_i, old_g) in existing_groups.iter().enumerate() {
+        if !used_old_group[old_i] {
+            let nm = old_g.name.trim();
+            let matches: Vec<GroupId> = parsed
+                .proxy_groups
+                .iter()
+                .filter(|g| g.name.trim() == nm)
+                .map(|g| g.id)
+                .collect();
+            if matches.len() == 1 {
+                report.group_id_map.insert(old_g.id, matches[0]);
+            }
+        }
+    }
+
+    // Match ProxyChains by trimmed name
+    let mut used_old_chain = vec![false; existing_chains.len()];
+    let mut temp_to_final_chain: HashMap<ChainId, ChainId> = HashMap::new();
+    for new_c in &mut parsed.chains {
+        let nm = new_c.name.trim();
+        if let Some((old_i, old_c)) = existing_chains
+            .iter()
+            .enumerate()
+            .find(|(i, c)| !used_old_chain[*i] && c.name.trim() == nm)
+        {
+            used_old_chain[old_i] = true;
+            temp_to_final_chain.insert(new_c.id, old_c.id);
+            new_c.id = old_c.id;
+            new_c.created_at = old_c.created_at;
+            report.chain_id_map.insert(old_c.id, old_c.id);
+        }
+    }
+    for (old_i, old_c) in existing_chains.iter().enumerate() {
+        if !used_old_chain[old_i] {
+            let nm = old_c.name.trim();
+            let matches: Vec<ChainId> = parsed
+                .chains
+                .iter()
+                .filter(|c| c.name.trim() == nm)
+                .map(|c| c.id)
+                .collect();
+            if matches.len() == 1 {
+                report.chain_id_map.insert(old_c.id, matches[0]);
+            }
+        }
+    }
+
+    let remap_internal = |target: &OutboundTarget| -> OutboundTarget {
+        match target {
+            OutboundTarget::Node(nid) => {
+                OutboundTarget::Node(temp_to_final_node.get(nid).copied().unwrap_or(*nid))
+            }
+            OutboundTarget::Group(gid) => {
+                OutboundTarget::Group(temp_to_final_group.get(gid).copied().unwrap_or(*gid))
+            }
+            OutboundTarget::Chain(cid) => {
+                OutboundTarget::Chain(temp_to_final_chain.get(cid).copied().unwrap_or(*cid))
+            }
+            other => other.clone(),
+        }
+    };
+
+    for node in &mut parsed.nodes {
+        if let Some(dialer) = &node.dial_opts.dialer {
+            node.dial_opts.dialer = Some(remap_internal(dialer));
+        }
+    }
+
+    for pg in &mut parsed.proxy_groups {
+        for nid in &mut pg.members {
+            *nid = temp_to_final_node.get(nid).copied().unwrap_or(*nid);
+        }
+        for gid in &mut pg.sub_groups {
+            *gid = temp_to_final_group.get(gid).copied().unwrap_or(*gid);
+        }
+        for cid in &mut pg.chains {
+            *cid = temp_to_final_chain.get(cid).copied().unwrap_or(*cid);
+        }
+        for entry in &mut pg.ordered_entries {
+            *entry = remap_internal(entry);
+        }
+        if let Some(sel) = &pg.selected {
+            pg.selected = Some(remap_internal(sel));
+        }
+    }
+
+    for chain in &mut parsed.chains {
+        for nid in &mut chain.hops {
+            *nid = temp_to_final_node.get(nid).copied().unwrap_or(*nid);
+        }
+        for target in &mut chain.hop_targets {
+            *target = remap_internal(target);
+        }
+    }
+
+    for tr in &mut parsed.traffic_rules {
+        tr.target = remap_internal(&tr.target);
+    }
+
+    if let Some(dt) = &parsed.default_target {
+        parsed.default_target = Some(remap_internal(dt));
+    }
+
+    for (gid, _) in &mut parsed.group_provider_uses {
+        *gid = temp_to_final_group.get(gid).copied().unwrap_or(*gid);
+    }
+
+    // Preserve `old_group.selected` when the selected target still exists in the refreshed group.
+    let name_index: HashMap<NodeId, &str> = parsed
+        .nodes
+        .iter()
+        .map(|n| (n.id, n.name.as_str()))
+        .collect();
+    for pg in &mut parsed.proxy_groups {
+        if pg.selected.is_some() {
+            continue;
+        }
+        let Some(old_g) = old_group_by_final_id.get(&pg.id) else {
+            continue;
+        };
+        let Some(old_sel) = &old_g.selected else {
+            continue;
+        };
+        let candidate = report.remap_target(old_sel);
+        let valid_in_group = match &candidate {
+            OutboundTarget::Direct => pg.include_direct,
+            OutboundTarget::Block => pg.include_reject,
+            OutboundTarget::Group(gid) => pg.sub_groups.contains(gid),
+            OutboundTarget::Chain(cid) => pg.chains.contains(cid),
+            OutboundTarget::Node(nid) => {
+                pg.members.contains(nid)
+                    || pg
+                        .resolve_matching_nodes_with_index(&parsed.nodes, &name_index)
+                        .contains(nid)
+            }
+            OutboundTarget::DefaultOutbound => false,
+        };
+        if valid_in_group {
+            pg.selected = Some(candidate);
+        }
+    }
+
+    report
+}
+
+/// Computes a deterministic subscription-scoped rule provider name (`<raw>@<sub8>`) to resolve
+/// cross-subscription `rule-providers` name collisions without clobbering another subscription's ruleset.
+pub fn scoped_rule_provider_name(raw_name: &str, sub_id: SubId) -> String {
+    let trimmed = raw_name.trim();
+    let simple = sub_id.simple().to_string();
+    let short = &simple[..8];
+    let suffix = format!("@{short}");
+    if trimmed.ends_with(&suffix) {
+        trimmed.to_string()
+    } else {
+        format!("{trimmed}{suffix}")
+    }
+}
+
+/// Rewrites `RULE-SET` references inside a `TrafficRule` (both `TrafficRuleKind::RuleSet` and
+/// nested `RULE-SET,<name>` sub-clauses inside compound `AND`/`OR`/`NOT` rules) according to `remap`.
+pub fn rewrite_traffic_rule_provider_refs(
+    rule: &mut TrafficRule,
+    remap: &HashMap<String, String>,
+) -> bool {
+    if remap.is_empty() {
+        return false;
+    }
+    match rule.kind {
+        TrafficRuleKind::RuleSet => {
+            if let Some(new_name) = remap.get(rule.payload.trim())
+                && rule.payload != *new_name
+            {
+                rule.payload = new_name.clone();
+                return true;
+            }
+            false
+        }
+        TrafficRuleKind::LogicalAnd | TrafficRuleKind::LogicalOr | TrafficRuleKind::LogicalNot => {
+            let expr = rule.payload.as_str();
+            let upper = expr.to_ascii_uppercase();
+            let mut out = String::with_capacity(expr.len());
+            let mut cursor = 0usize;
+            let mut changed = false;
+            while let Some(rel) = upper[cursor..].find("RULE-SET,") {
+                let prefix_start = cursor + rel;
+                let name_start = prefix_start + "RULE-SET,".len();
+                out.push_str(&expr[cursor..name_start]);
+                let rest = &expr[name_start..];
+                let name_end_rel = rest.find([',', ')']).unwrap_or(rest.len());
+                let raw_tok = &rest[..name_end_rel];
+                let trimmed_tok = raw_tok.trim();
+                if let Some(new_name) = remap.get(trimmed_tok) {
+                    out.push_str(new_name);
+                    if new_name != raw_tok {
+                        changed = true;
+                    }
+                } else {
+                    out.push_str(raw_tok);
+                }
+                cursor = name_start + name_end_rel;
+            }
+            if changed {
+                out.push_str(&expr[cursor..]);
+                rule.payload = out;
+            }
+            changed
+        }
+        _ => false,
+    }
+}
+
+/// Disambiguates `providers` belonging to `sub_id` against `existing_providers` from other
+/// subscriptions/manual rulesets, rewriting matching `RuleSet` references in `rules` in-place.
+pub fn disambiguate_subscription_rule_providers(
+    sub_id: SubId,
+    providers: &mut [RuleProvider],
+    rules: &mut [TrafficRule],
+    existing_providers: &[RuleProvider],
+) -> HashMap<String, String> {
+    let mut occupied: HashMap<String, Option<SubId>> = HashMap::new();
+    for ep in existing_providers {
+        if ep.source_sub_id != Some(sub_id) {
+            occupied.insert(ep.name.clone(), ep.source_sub_id);
+        }
+    }
+
+    let mut remap: HashMap<String, String> = HashMap::new();
+    for prov in providers.iter_mut() {
+        prov.source_sub_id = Some(sub_id);
+        let raw_name = prov.name.trim().to_string();
+        if occupied.contains_key(&raw_name) {
+            let mut candidate = scoped_rule_provider_name(&raw_name, sub_id);
+            if occupied.contains_key(&candidate) {
+                candidate = format!("{raw_name}@{}", sub_id.simple());
+            }
+            occupied.insert(candidate.clone(), Some(sub_id));
+            if candidate != raw_name {
+                remap.insert(raw_name, candidate.clone());
+                prov.name = candidate;
+            }
+        } else {
+            occupied.insert(raw_name, Some(sub_id));
+        }
+    }
+
+    if !remap.is_empty() {
+        for rule in rules.iter_mut() {
+            rewrite_traffic_rule_provider_refs(rule, &remap);
+        }
+    }
+    remap
 }
 
 fn parse_subscription_full_inner(trimmed: &str) -> Result<ParsedSubscriptionBundle> {
@@ -2263,20 +2853,41 @@ fn parse_clash_yaml_full(text: &str) -> Result<ParsedSubscriptionBundle> {
         }
     }
 
-    // `relay` groups whose members are all nodes become fixed multi-hop chains (Clash order:
-    // first member is the entry hop). Relays through groups stay selectable groups.
+    // `relay` groups whose members resolve to nodes or policy groups become multi-hop chains
+    // (Clash order: first member is the entry hop).
     let mut chains: Vec<ProxyChain> = Vec::new();
     let mut chain_id_by_name: HashMap<String, ChainId> = HashMap::new();
+    let parsed_node_ref_map: HashMap<NodeId, &StandaloneNode> =
+        nodes.iter().map(|n| (n.id, n)).collect();
     for (name, members) in relay_specs {
-        let hops: Option<Vec<NodeId>> = members
+        let targets: Option<Vec<OutboundTarget>> = members
             .iter()
-            .map(|m| node_by_name.get(m.trim()).copied())
+            .map(|m| {
+                let trimmed = m.trim();
+                node_by_name
+                    .get(trimmed)
+                    .copied()
+                    .map(OutboundTarget::Node)
+                    .or_else(|| {
+                        group_id_by_name
+                            .get(trimmed)
+                            .copied()
+                            .map(OutboundTarget::Group)
+                    })
+            })
             .collect();
-        match hops {
-            Some(hops) if hops.len() >= 2 => {
-                let chain = ProxyChain::new(name.clone(), hops);
-                chain_id_by_name.insert(name, chain.id);
-                chains.push(chain);
+        match targets {
+            Some(targets) if targets.len() >= 2 => {
+                let chain = ProxyChain::new_with_targets(name.clone(), targets);
+                if chain.validate_ref(&parsed_node_ref_map).is_ok() {
+                    chain_id_by_name.insert(name, chain.id);
+                    chains.push(chain);
+                } else {
+                    let group = ProxyGroup::new(name.clone(), ProxyGroupKind::Select, Vec::new());
+                    group_id_by_name.insert(name, group.id);
+                    proxy_groups.push(group);
+                    raw_group_member_names.push(members);
+                }
             }
             _ => {
                 let group = ProxyGroup::new(name.clone(), ProxyGroupKind::Select, Vec::new());
@@ -2291,29 +2902,41 @@ fn parse_clash_yaml_full(text: &str) -> Result<ParsedSubscriptionBundle> {
         let g = &mut proxy_groups[idx];
         let mut seen_sub_groups = HashSet::with_capacity(names.len());
         let mut seen_members = HashSet::with_capacity(names.len());
+        let mut seen_ordered = HashSet::with_capacity(names.len());
         for nm in names {
             let trimmed = nm.trim();
-            if trimmed.eq_ignore_ascii_case("DIRECT") {
-                g.include_direct = true;
-            } else if trimmed.eq_ignore_ascii_case("PASS") {
+            if trimmed.eq_ignore_ascii_case("DIRECT") || trimmed.eq_ignore_ascii_case("PASS") {
                 // Clash `PASS` means passthrough to next rule, not REJECT/Block.
                 g.include_direct = true;
+                if seen_ordered.insert(OutboundTarget::Direct) {
+                    g.ordered_entries.push(OutboundTarget::Direct);
+                }
             } else if trimmed.eq_ignore_ascii_case("REJECT")
                 || trimmed.eq_ignore_ascii_case("REJECT-DROP")
             {
                 g.include_reject = true;
+                if seen_ordered.insert(OutboundTarget::Block) {
+                    g.ordered_entries.push(OutboundTarget::Block);
+                }
             } else if let Some(&child_gid) = group_id_by_name.get(trimmed) {
                 if child_gid != g.id && seen_sub_groups.insert(child_gid) {
                     g.sub_groups.push(child_gid);
+                    seen_ordered.insert(OutboundTarget::Group(child_gid));
+                    g.ordered_entries.push(OutboundTarget::Group(child_gid));
                 }
             } else if let Some(&cid) = chain_id_by_name.get(trimmed) {
                 if !g.chains.contains(&cid) {
                     g.chains.push(cid);
                 }
+                if seen_ordered.insert(OutboundTarget::Chain(cid)) {
+                    g.ordered_entries.push(OutboundTarget::Chain(cid));
+                }
             } else if let Some(&nid) = node_by_name.get(trimmed)
                 && seen_members.insert(nid)
             {
                 g.members.push(nid);
+                seen_ordered.insert(OutboundTarget::Node(nid));
+                g.ordered_entries.push(OutboundTarget::Node(nid));
             }
         }
     }
@@ -2511,6 +3134,9 @@ fn break_proxy_group_cycles(groups: &mut [ProxyGroup]) {
 
     for (owner_idx, bad_child) in edges_to_remove {
         groups[owner_idx].sub_groups.retain(|&id| id != bad_child);
+        groups[owner_idx]
+            .ordered_entries
+            .retain(|entry| *entry != OutboundTarget::Group(bad_child));
     }
 }
 

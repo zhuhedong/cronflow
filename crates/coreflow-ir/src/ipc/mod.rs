@@ -181,6 +181,9 @@ pub enum IpcRequest {
     },
 }
 
+/// Error code returned when a privileged daemon refuses client-only network/parse work.
+pub const HANDLED_BY_CLIENT_CODE: &str = "HANDLED_BY_CLIENT";
+
 impl IpcRequest {
     /// Requests that only touch the network or parse remote content; the desktop client runs them
     /// in its own unprivileged process and a privileged daemon refuses them.
@@ -192,7 +195,13 @@ impl IpcRequest {
                 | Self::IpIntelCheck { .. }
                 | Self::CheckAppUpdate { .. }
                 | Self::ProbeTcping { .. }
+                | Self::RefreshRuleProviders { .. }
         )
+    }
+
+    /// Alias for [`Self::runs_in_client_process`].
+    pub fn is_client_only(&self) -> bool {
+        self.runs_in_client_process()
     }
 }
 
@@ -446,6 +455,12 @@ pub struct ServiceStatus {
     pub uptime_secs: u64,
     pub active_interface: Option<String>,
     pub last_error: Option<String>,
+    #[serde(default)]
+    pub routing_mode: Option<crate::RoutingMode>,
+    #[serde(default)]
+    pub default_outbound: Option<OutboundTarget>,
+    #[serde(default)]
+    pub config_revision: u64,
 }
 
 impl Default for ServiceStatus {
@@ -461,6 +476,9 @@ impl Default for ServiceStatus {
             uptime_secs: 0,
             active_interface: None,
             last_error: None,
+            routing_mode: None,
+            default_outbound: None,
+            config_revision: 0,
         }
     }
 }

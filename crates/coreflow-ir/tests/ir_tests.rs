@@ -1545,7 +1545,7 @@ fn test_ir08_ir12_storage_cascades_chain_transport_and_wal_concurrency() {
         "deleted node target in AppRule must reset to DefaultOutbound"
     );
 
-    // Delete `good_chain` -> cascades out of `group.selected`, `AppRule`, and `TrafficRule`
+    // Delete `good_chain` -> cascades out of `group.selected`, `AppRule`, and rewrites custom `TrafficRule` (`source_sub_id: None`) to `DefaultOutbound` without deleting it!
     store.delete_chain(good_chain.id).unwrap();
     let g_after_chain_del = store
         .list_proxy_groups()
@@ -1564,11 +1564,26 @@ fn test_ir08_ir12_storage_cascades_chain_transport_and_wal_concurrency() {
             .target,
         OutboundTarget::DefaultOutbound
     );
-    assert_eq!(store.list_traffic_rules().unwrap().len(), 1);
+    let trs_after_chain_del = store.list_traffic_rules().unwrap();
+    assert_eq!(trs_after_chain_del.len(), 2);
+    assert_eq!(
+        trs_after_chain_del
+            .iter()
+            .find(|r| r.id == tr_chain.id)
+            .unwrap()
+            .target,
+        OutboundTarget::DefaultOutbound
+    );
 
-    // Delete `group` -> cascades out of `AppRule`, `TrafficRule`, and `runtime.default_outbound`
+    // Delete `group` -> cascades out of `AppRule`, rewrites custom `TrafficRule` to `DefaultOutbound`, and resets `runtime.default_outbound`
     store.delete_proxy_group(group.id).unwrap();
-    assert!(store.list_traffic_rules().unwrap().is_empty());
+    let trs_after_grp_del = store.list_traffic_rules().unwrap();
+    assert_eq!(trs_after_grp_del.len(), 2);
+    assert!(
+        trs_after_grp_del
+            .iter()
+            .all(|r| r.target == OutboundTarget::DefaultOutbound)
+    );
     assert_eq!(
         store.load_runtime_config().unwrap().default_outbound,
         OutboundTarget::Direct
@@ -2079,4 +2094,480 @@ fn test_parsers_survive_randomized_and_mutated_inputs() {
         let _ = parse_share_link(&text);
         let _ = parse_subscription_full(&text, "fuzz", None);
     }
+}
+
+#[test]
+fn test_wave1_ordered_entries_legacy_migration_and_reject_first() {
+    let yaml = r#"
+proxies:
+  - { name: "Node-B", type: ss, server: b.real-node.net, port: 8388, cipher: aes-256-gcm, password: pw }
+  - { name: "Node-A", type: ss, server: a.real-node.net, port: 8388, cipher: aes-256-gcm, password: pw }
+proxy-groups:
+  - name: "🚀 节点选择"
+    type: select
+    proxies: ["Node-B", "Node-A"]
+  - name: "🍎 苹果服务"
+    type: select
+    proxies: ["DIRECT", "🚀 节点选择"]
+  - name: "🛑 广告拦截"
+    type: select
+    proxies: ["REJECT", "DIRECT"]
+  - name: "🔀 混合顺序"
+    type: select
+    proxies: ["Node-B", "🚀 节点选择", "DIRECT", "Node-A"]
+rules:
+  - MATCH,🚀 节点选择
+"#;
+    let raw_pipe = SubStorePipeline {
+        enabled: false,
+        ..Default::default()
+    };
+    let parsed = parse_subscription_full(yaml, "OrderSub", Some(&raw_pipe)).unwrap();
+    let node_b = parsed.nodes.iter().find(|n| n.name == "Node-B").unwrap().id;
+    let node_a = parsed.nodes.iter().find(|n| n.name == "Node-A").unwrap().id;
+    let main_grp = parsed
+        .proxy_groups
+        .iter()
+        .find(|g| g.name == "🚀 节点选择")
+        .unwrap();
+    let apple_grp = parsed
+        .proxy_groups
+        .iter()
+        .find(|g| g.name == "🍎 苹果服务")
+        .unwrap();
+    let ad_grp = parsed
+        .proxy_groups
+        .iter()
+        .find(|g| g.name == "🛑 广告拦截")
+        .unwrap();
+    let mix_grp = parsed
+        .proxy_groups
+        .iter()
+        .find(|g| g.name == "🔀 混合顺序")
+        .unwrap();
+
+    assert_eq!(
+        apple_grp.effective_ordered_entries(),
+        vec![OutboundTarget::Direct, OutboundTarget::Group(main_grp.id)]
+    );
+    assert_eq!(
+        ad_grp.effective_ordered_entries(),
+        vec![OutboundTarget::Block, OutboundTarget::Direct]
+    );
+    assert_eq!(
+        mix_grp.effective_ordered_entries(),
+        vec![
+            OutboundTarget::Node(node_b),
+            OutboundTarget::Group(main_grp.id),
+            OutboundTarget::Direct,
+            OutboundTarget::Node(node_a),
+        ]
+    );
+
+    // Legacy row without `ordered_entries`: `[include_reject && include_direct && empty members]` puts Block BEFORE Direct!
+    let mut legacy_ad = ProxyGroup::new("LegacyAdBlock", ProxyGroupKind::Select, vec![]);
+    legacy_ad.include_direct = true;
+    legacy_ad.include_reject = true;
+    assert!(legacy_ad.ordered_entries.is_empty());
+    assert_eq!(
+        legacy_ad.effective_ordered_entries(),
+        vec![OutboundTarget::Block, OutboundTarget::Direct]
+    );
+
+    // Backward-compatible SQLite migration from pre-existing v3 table lacking `ordered_entries_json` / `hop_targets_json`
+    let tmp = tempdir().unwrap();
+    let db_path = tmp.path().join("legacy_v3.db");
+    {
+        let raw = Connection::open(&db_path).unwrap();
+        raw.execute_batch(
+            "CREATE TABLE schema_meta (key TEXT PRIMARY KEY, value TEXT NOT NULL);
+             INSERT INTO schema_meta (key, value) VALUES ('version', '3');
+             CREATE TABLE proxy_groups (
+                 id TEXT PRIMARY KEY,
+                 name TEXT NOT NULL,
+                 group_json TEXT NOT NULL,
+                 updated_at TEXT NOT NULL
+             );
+             CREATE TABLE proxy_chains (
+                 id TEXT PRIMARY KEY,
+                 name TEXT NOT NULL,
+                 chain_json TEXT NOT NULL,
+                 created_at TEXT NOT NULL,
+                 updated_at TEXT NOT NULL
+             );",
+        )
+        .unwrap();
+        let legacy_json = serde_json::to_string(&legacy_ad).unwrap();
+        raw.execute(
+            "INSERT INTO proxy_groups (id, name, group_json, updated_at) VALUES (?1, ?2, ?3, '2026-01-01T00:00:00Z')",
+            rusqlite::params![legacy_ad.id.to_string(), legacy_ad.name, legacy_json],
+        )
+        .unwrap();
+    }
+
+    let provider = InMemoryKeyProvider::random();
+    let vault = SecretVault::from_provider(&provider).unwrap();
+    let store = CoreFlowStore::open_with_vault(&db_path, vault).unwrap();
+    let loaded_legacy = store.list_proxy_groups().unwrap();
+    assert_eq!(loaded_legacy.len(), 1);
+    assert_eq!(
+        loaded_legacy[0].effective_ordered_entries(),
+        vec![OutboundTarget::Block, OutboundTarget::Direct]
+    );
+
+    store.upsert_proxy_group(mix_grp).unwrap();
+    let reloaded = store
+        .list_proxy_groups()
+        .unwrap()
+        .into_iter()
+        .find(|g| g.id == mix_grp.id)
+        .unwrap();
+    assert_eq!(reloaded.ordered_entries, mix_grp.ordered_entries);
+}
+
+#[test]
+fn test_wave1_placeholder_detection_reconcile_refresh_and_relay_subgroups() {
+    // 1. Placeholder node filtering across keywords and bogus hosts on ANY port
+    for (title, host, port, expect_placeholder) in [
+        ("流量剩余: 120 GB", "real.carrier.net", 443, true),
+        ("套餐有效期至 2027", "real.carrier.net", 443, true),
+        ("每月1日重置", "real.carrier.net", 443, true),
+        ("机场网址发布页", "real.carrier.net", 443, true),
+        ("HK-Loopback", "127.0.0.1", 8388, true),
+        ("HK-Zero", "0.0.0.0", 443, true),
+        ("HK-V6Loop", "::1", 443, true),
+        ("HK-Local", "localhost", 443, true),
+        ("HK-Doc1", "example.com", 443, true),
+        ("HK-Doc2", "example.org", 8443, true),
+        ("HK-Invalid", "notice.invalid", 443, true),
+        ("新加坡 IEPL", "sg-anchor.example.com", 443, false),
+    ] {
+        let mut n = parse_share_link("ss://YWVzLTI1Ni1nY206cHc@1.2.3.4:8388#T").unwrap();
+        n.name = title.to_string();
+        n.server = host.to_string();
+        n.port = port;
+        assert_eq!(
+            is_informational_placeholder_node(&n),
+            expect_placeholder,
+            "unexpected placeholder classification for ({title}, {host}:{port})"
+        );
+    }
+
+    let mut fake1 = parse_share_link("ss://YWVzLTI1Ni1nY206cHc@example.org:443#FakeDoc").unwrap();
+    fake1.name = "Node-1".to_string();
+    let real_n =
+        parse_share_link("ss://YWVzLTI1Ni1nY206cHc@hk1.real-edge.net:443#HK-Real").unwrap();
+    assert_eq!(
+        select_first_usable_node(&[fake1, real_n.clone()]),
+        Some(OutboundTarget::Node(real_n.id))
+    );
+
+    // 2. Clash `relay` with sub-groups + `reconcile_refreshed_subscription` UUID & `selected` preservation
+    let v1_yaml = r#"
+proxies:
+  - { name: "HK-01", type: ss, server: hk1.edge.net, port: 8388, cipher: aes-256-gcm, password: pw }
+  - { name: "JP-01", type: ss, server: jp1.edge.net, port: 8388, cipher: aes-256-gcm, password: pw }
+  - { name: "US-Exit", type: ss, server: us1.edge.net, port: 8388, cipher: aes-256-gcm, password: pw }
+proxy-groups:
+  - name: "前置组"
+    type: select
+    proxies: ["HK-01", "JP-01"]
+  - name: "中转链"
+    type: relay
+    proxies: ["前置组", "US-Exit"]
+  - name: "🚀 主选择"
+    type: select
+    proxies: ["HK-01", "JP-01", "中转链"]
+rules:
+  - DOMAIN-SUFFIX,google.com,🚀 主选择
+  - MATCH,🚀 主选择
+"#;
+    let raw_pipe = SubStorePipeline {
+        enabled: false,
+        ..Default::default()
+    };
+    let mut parsed_v1 = parse_subscription_full(v1_yaml, "Sub1", Some(&raw_pipe)).unwrap();
+    assert_eq!(
+        parsed_v1.chains.len(),
+        1,
+        "relay [Group, Node] must become a ProxyChain"
+    );
+    assert_eq!(parsed_v1.chains[0].hop_len(), 2);
+    assert!(parsed_v1.chains[0].hops.is_empty());
+    assert_eq!(parsed_v1.chains[0].hop_targets.len(), 2);
+
+    let hk_id_v1 = parsed_v1
+        .nodes
+        .iter()
+        .find(|n| n.name == "HK-01")
+        .unwrap()
+        .id;
+    let jp_id_v1 = parsed_v1
+        .nodes
+        .iter()
+        .find(|n| n.name == "JP-01")
+        .unwrap()
+        .id;
+    let us_id_v1 = parsed_v1
+        .nodes
+        .iter()
+        .find(|n| n.name == "US-Exit")
+        .unwrap()
+        .id;
+    let entry_gid_v1 = parsed_v1
+        .proxy_groups
+        .iter()
+        .find(|g| g.name == "前置组")
+        .unwrap()
+        .id;
+    let main_gid_v1 = parsed_v1
+        .proxy_groups
+        .iter()
+        .find(|g| g.name == "🚀 主选择")
+        .unwrap()
+        .id;
+    let chain_id_v1 = parsed_v1.chains[0].id;
+
+    // User selects `JP-01` inside `🚀 主选择`
+    parsed_v1
+        .proxy_groups
+        .iter_mut()
+        .find(|g| g.id == main_gid_v1)
+        .unwrap()
+        .selected = Some(OutboundTarget::Node(jp_id_v1));
+
+    // Refresh subscription:
+    // - `HK-01` unchanged (Tier 1 exact match)
+    // - `JP-01` changed server IP to `jp2.edge.net` (Tier 2 unique name match!)
+    // - `US-Exit` renamed to `US-Residential` keeping `us1.edge.net:8388` (Tier 3 unique endpoint match!)
+    let v2_yaml = r#"
+proxies:
+  - { name: "HK-01", type: ss, server: hk1.edge.net, port: 8388, cipher: aes-256-gcm, password: pw }
+  - { name: "JP-01", type: ss, server: jp2.edge.net, port: 8388, cipher: aes-256-gcm, password: pw }
+  - { name: "US-Residential", type: ss, server: us1.edge.net, port: 8388, cipher: aes-256-gcm, password: pw }
+proxy-groups:
+  - name: "前置组"
+    type: select
+    proxies: ["HK-01", "JP-01"]
+  - name: "中转链"
+    type: relay
+    proxies: ["前置组", "US-Residential"]
+  - name: "🚀 主选择"
+    type: select
+    proxies: ["HK-01", "JP-01", "中转链"]
+rules:
+  - DOMAIN-SUFFIX,google.com,🚀 主选择
+  - MATCH,🚀 主选择
+"#;
+    let mut parsed_v2 = parse_subscription_full(v2_yaml, "Sub1", Some(&raw_pipe)).unwrap();
+    let report = reconcile_refreshed_subscription(
+        &mut parsed_v2,
+        &parsed_v1.nodes,
+        &parsed_v1.proxy_groups,
+        &parsed_v1.chains,
+    );
+
+    assert_eq!(report.node_id_map.get(&hk_id_v1), Some(&hk_id_v1));
+    assert_eq!(report.node_id_map.get(&jp_id_v1), Some(&jp_id_v1));
+    assert_eq!(report.node_id_map.get(&us_id_v1), Some(&us_id_v1));
+    assert_eq!(report.group_id_map.get(&main_gid_v1), Some(&main_gid_v1));
+    assert_eq!(report.chain_id_map.get(&chain_id_v1), Some(&chain_id_v1));
+
+    let main_v2 = parsed_v2
+        .proxy_groups
+        .iter()
+        .find(|g| g.name == "🚀 主选择")
+        .unwrap();
+    assert_eq!(main_v2.id, main_gid_v1);
+    assert_eq!(
+        main_v2.selected,
+        Some(OutboundTarget::Node(jp_id_v1)),
+        "user selection inside refreshed group must survive subscription refresh!"
+    );
+    assert_eq!(
+        parsed_v2.chains[0].hop_targets,
+        vec![
+            OutboundTarget::Group(entry_gid_v1),
+            OutboundTarget::Node(us_id_v1)
+        ]
+    );
+    assert_eq!(
+        parsed_v2.default_target,
+        Some(OutboundTarget::Group(main_gid_v1))
+    );
+}
+
+#[test]
+fn test_wave1_storage_dialer_scrub_sub_chains_provider_collision_and_disabled_subs() {
+    let tmp = tempdir().unwrap();
+    let provider = InMemoryKeyProvider::random();
+    let vault = SecretVault::from_provider(&provider).unwrap();
+    let store = CoreFlowStore::open_with_vault(tmp.path().join("wave1.db"), vault).unwrap();
+
+    // 1. Dangling `node.dial_opts.dialer` scrubbed on target deletion
+    let relay = parse_share_link("ss://YWVzLTI1Ni1nY206cHc@relay.edge.net:8388#Relay").unwrap();
+    let mut exit = parse_share_link("ss://YWVzLTI1Ni1nY206cHc@exit.edge.net:8388#Exit").unwrap();
+    exit.dial_opts.dialer = Some(OutboundTarget::Node(relay.id));
+    store
+        .upsert_nodes_batch(&[relay.clone(), exit.clone()])
+        .unwrap();
+    store.delete_node(relay.id).unwrap();
+    let loaded_exit = store
+        .list_nodes()
+        .unwrap()
+        .into_iter()
+        .find(|n| n.id == exit.id)
+        .unwrap();
+    assert!(
+        loaded_exit.dial_opts.dialer.is_none(),
+        "deleting dialer target must scrub dangling dial_opts.dialer"
+    );
+
+    // 2. `delete_subscription_with_children(sub_id, true)` deletes `proxy_chains` owned by `sub_id`
+    let sub_a = SubscriptionProfile::new("SubA", "https://sub-a.example.net/clash.yaml");
+    let sub_b = SubscriptionProfile::new("SubB", "https://sub-b.example.net/clash.yaml");
+    store.upsert_subscription(&sub_a).unwrap();
+    store.upsert_subscription(&sub_b).unwrap();
+
+    let mut na1 = parse_share_link("ss://YWVzLTI1Ni1nY206cHc@a1.edge.net:8388#A-HK").unwrap();
+    na1.source_sub_id = Some(sub_a.id);
+    let mut na2 = parse_share_link("ss://YWVzLTI1Ni1nY206cHc@a2.edge.net:8388#A-US").unwrap();
+    na2.source_sub_id = Some(sub_a.id);
+    store
+        .upsert_nodes_batch(&[na1.clone(), na2.clone()])
+        .unwrap();
+
+    let mut sub_chain = ProxyChain::new("SubARelay", vec![na1.id, na2.id]);
+    sub_chain.source_sub_id = Some(sub_a.id);
+    store.upsert_chain(&sub_chain).unwrap();
+
+    // 3. `rule_providers` collision disambiguation across SubA & SubB + RuleSet rewrite
+    let mut rp_a = RuleProvider::new(
+        "Apple",
+        "https://rules-a.example.net/apple.yaml",
+        "domain",
+        "yaml",
+    );
+    rp_a.source_sub_id = Some(sub_a.id);
+    let mut tr_a = TrafficRule::new(TrafficRuleKind::RuleSet, "Apple", OutboundTarget::Direct);
+    tr_a.source_sub_id = Some(sub_a.id);
+
+    let mut rp_b = RuleProvider::new(
+        "Apple",
+        "https://rules-b.example.net/apple.yaml",
+        "domain",
+        "yaml",
+    );
+    rp_b.source_sub_id = Some(sub_b.id);
+    let mut tr_b = TrafficRule::new(TrafficRuleKind::RuleSet, "Apple", OutboundTarget::Direct);
+    tr_b.source_sub_id = Some(sub_b.id);
+    let mut tr_b_compound = TrafficRule::new(
+        TrafficRuleKind::LogicalAnd,
+        "((RULE-SET,Apple),(NETWORK,tcp))",
+        OutboundTarget::Direct,
+    );
+    tr_b_compound.source_sub_id = Some(sub_b.id);
+
+    store.upsert_rule_provider(&rp_a).unwrap();
+    store.upsert_traffic_rule(&tr_a).unwrap();
+    store.upsert_rule_provider(&rp_b).unwrap();
+    store
+        .upsert_traffic_rules_batch(&[tr_b.clone(), tr_b_compound.clone()])
+        .unwrap();
+
+    let all_provs = store.list_rule_providers().unwrap();
+    assert_eq!(
+        all_provs.len(),
+        2,
+        "colliding subscription providers must both survive"
+    );
+    let expected_b_name = scoped_rule_provider_name("Apple", sub_b.id);
+    assert!(
+        all_provs
+            .iter()
+            .any(|p| p.name == "Apple" && p.source_sub_id == Some(sub_a.id))
+    );
+    assert!(
+        all_provs
+            .iter()
+            .any(|p| p.name == expected_b_name && p.source_sub_id == Some(sub_b.id))
+    );
+
+    let all_rules = store.list_traffic_rules().unwrap();
+    assert_eq!(
+        all_rules.iter().find(|r| r.id == tr_a.id).unwrap().payload,
+        "Apple"
+    );
+    assert_eq!(
+        all_rules.iter().find(|r| r.id == tr_b.id).unwrap().payload,
+        expected_b_name
+    );
+    assert_eq!(
+        all_rules
+            .iter()
+            .find(|r| r.id == tr_b_compound.id)
+            .unwrap()
+            .payload,
+        format!("((RULE-SET,{expected_b_name}),(NETWORK,tcp))")
+    );
+
+    // Deleting SubA with children must delete `sub_chain` AND both `na1`/`na2` AND SubA's "Apple" without touching SubB!
+    let skipped = store
+        .delete_subscription_with_children(sub_a.id, true)
+        .unwrap();
+    assert!(
+        skipped.is_empty(),
+        "owned relay chain must be deleted before node check"
+    );
+    assert!(store.list_chains().unwrap().is_empty());
+    assert!(
+        store
+            .list_rule_providers()
+            .unwrap()
+            .iter()
+            .any(|p| p.name == expected_b_name)
+    );
+
+    // 4. `resolve_matching_nodes` scopes dynamic `include_all_nodes` / `filter_regex` to `group.source_sub_id`,
+    //    and `without_disabled_subscriptions()` strips disabled subscription entities + `IpcRequest` / `ServiceStatus` helpers.
+    let sub1 = SubscriptionProfile::new("S1", "https://s1.example.net");
+    let mut sub2 = SubscriptionProfile::new("S2", "https://s2.example.net");
+    sub2.enabled = false;
+    let mut n_s1 = parse_share_link("ss://YWVzLTI1Ni1nY206cHc@hk1.edge.net:8388#HK-Sub1").unwrap();
+    n_s1.source_sub_id = Some(sub1.id);
+    let mut n_s2 = parse_share_link("ss://YWVzLTI1Ni1nY206cHc@hk2.edge.net:8388#HK-Sub2").unwrap();
+    n_s2.source_sub_id = Some(sub2.id);
+    let n_manual =
+        parse_share_link("ss://YWVzLTI1Ni1nY206cHc@hk3.edge.net:8388#HK-Manual").unwrap();
+
+    let mut grp_s1 = ProxyGroup::new("S1-Auto", ProxyGroupKind::UrlTest, vec![]);
+    grp_s1.include_all_nodes = true;
+    grp_s1.source_sub_id = Some(sub1.id);
+    assert_eq!(
+        grp_s1.resolve_matching_nodes(&[n_s1.clone(), n_s2.clone(), n_manual.clone()]),
+        vec![n_s1.id],
+        "subscription dynamic group must only match nodes from its own subscription"
+    );
+
+    let bundle = UnifiedIrBundle {
+        nodes: vec![n_s1.clone(), n_s2.clone(), n_manual.clone()],
+        subscriptions: vec![sub1, sub2],
+        proxy_groups: vec![grp_s1],
+        ..Default::default()
+    };
+    let active = bundle.without_disabled_subscriptions();
+    assert_eq!(active.nodes.len(), 2);
+    assert!(active.nodes.iter().all(|n| n.id != n_s2.id));
+
+    let st = ServiceStatus::default();
+    assert_eq!(st.config_revision, 0);
+    assert!(st.routing_mode.is_none());
+    assert!(st.default_outbound.is_none());
+    assert!(
+        IpcRequest::RefreshRuleProviders {
+            providers: vec![],
+            mirror_prefix: None,
+        }
+        .is_client_only()
+    );
 }

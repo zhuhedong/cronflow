@@ -514,6 +514,8 @@ impl CoreBinary {
 }
 
 /// Complete Unified IR bundle used for compilation, IPC handoff, and encrypted backup export.
+pub type ConfigBundle = UnifiedIrBundle;
+
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, Default)]
 pub struct UnifiedIrBundle {
     #[serde(default)]
@@ -537,6 +539,72 @@ pub struct UnifiedIrBundle {
 }
 
 impl UnifiedIrBundle {
+    /// Returns the set of `SubId`s explicitly marked `enabled == false`.
+    pub fn disabled_subscription_ids(&self) -> std::collections::HashSet<crate::SubId> {
+        self.subscriptions
+            .iter()
+            .filter(|s| !s.enabled)
+            .map(|s| s.id)
+            .collect()
+    }
+
+    /// Returns a cloned bundle with all entities owned by disabled subscriptions (`enabled == false`)
+    /// excluded and cross-references inside remaining groups scrubbed.
+    pub fn without_disabled_subscriptions(&self) -> Self {
+        let disabled = self.disabled_subscription_ids();
+        if disabled.is_empty() {
+            return self.clone();
+        }
+        let mut active = self.clone();
+        active
+            .nodes
+            .retain(|n| n.source_sub_id.is_none_or(|sid| !disabled.contains(&sid)));
+        let kept_nodes: std::collections::HashSet<crate::NodeId> =
+            active.nodes.iter().map(|n| n.id).collect();
+
+        active
+            .proxy_groups
+            .retain(|g| g.source_sub_id.is_none_or(|sid| !disabled.contains(&sid)));
+        let kept_groups: std::collections::HashSet<crate::GroupId> =
+            active.proxy_groups.iter().map(|g| g.id).collect();
+
+        active.chains.retain(|c| {
+            c.source_sub_id.is_none_or(|sid| !disabled.contains(&sid))
+                && c.effective_hop_targets().iter().all(|t| match t {
+                    OutboundTarget::Node(nid) => kept_nodes.contains(nid),
+                    OutboundTarget::Group(gid) => kept_groups.contains(gid),
+                    _ => false,
+                })
+        });
+        let kept_chains: std::collections::HashSet<crate::ChainId> =
+            active.chains.iter().map(|c| c.id).collect();
+
+        let target_alive = |t: &OutboundTarget| match t {
+            OutboundTarget::Node(nid) => kept_nodes.contains(nid),
+            OutboundTarget::Group(gid) => kept_groups.contains(gid),
+            OutboundTarget::Chain(cid) => kept_chains.contains(cid),
+            _ => true,
+        };
+
+        for g in &mut active.proxy_groups {
+            g.members.retain(|nid| kept_nodes.contains(nid));
+            g.sub_groups.retain(|gid| kept_groups.contains(gid));
+            g.chains.retain(|cid| kept_chains.contains(cid));
+            g.ordered_entries.retain(&target_alive);
+            if g.selected.as_ref().is_some_and(|sel| !target_alive(sel)) {
+                g.selected = None;
+            }
+        }
+
+        active
+            .traffic_rules
+            .retain(|r| r.source_sub_id.is_none_or(|sid| !disabled.contains(&sid)));
+        active
+            .rule_providers
+            .retain(|p| p.source_sub_id.is_none_or(|sid| !disabled.contains(&sid)));
+        active
+    }
+
     /// Returns a cloned bundle with secrets not needed by the proxy daemon stripped:
     /// - Removes VPS server private keys (`ServerReverseHints`) from every node
     /// - Clears `runtime.webdav.password` and any embedded userinfo from `runtime.webdav.url`
