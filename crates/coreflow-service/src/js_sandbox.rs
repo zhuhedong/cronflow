@@ -81,7 +81,8 @@ mod unix {
 
     const MAX_OUTPUT_BYTES: u64 = 48 * 1024 * 1024;
     const MAX_ERROR_BYTES: u64 = 64 * 1024;
-    const SANDBOX_TIMEOUT: Duration = Duration::from_secs(8);
+    // Longer than the child's own 10 s runtime cap, so the child reports the timeout itself.
+    const SANDBOX_TIMEOUT: Duration = Duration::from_secs(15);
 
     fn nobody_ids() -> (libc::uid_t, libc::gid_t) {
         unsafe {

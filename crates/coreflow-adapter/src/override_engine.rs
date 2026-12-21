@@ -845,7 +845,9 @@ const __cf_res = ({source});
 __cf_emit("{start_mark}" + __cf_res + "{end_mark}");
 "#
     );
-    let timeout = Duration::from_secs(3);
+    // Covers the runtime's cold start as well as the script: a first `node` / `deno` launch can
+    // take seconds while antivirus scans it, so a tight cap fails healthy overrides.
+    let timeout = Duration::from_secs(10);
     let strict = policy == JsRuntimePolicy::DenoOnly;
 
     // Resolve runtimes only from fixed install locations. Privileged evaluations never consult
@@ -1026,8 +1028,8 @@ __cf_emit("{start_mark}" + __cf_res + "{end_mark}");
                         let _ = child.kill();
                         let _ = child.wait();
                         return Err(AdapterError::Compile(coreflow_ir::trf!(
-                            "JS 覆写脚本执行超时（{rt_name}，超过 3 秒）",
-                            "The JS override timed out ({rt_name}, over 3 seconds)"
+                            "JS 覆写脚本执行超时（{rt_name}，超过 10 秒）",
+                            "The JS override timed out ({rt_name}, over 10 seconds)"
                         )));
                     }
                     std::thread::sleep(Duration::from_millis(15));
