@@ -10,7 +10,7 @@ members = [
 ]
 
 [workspace.package]
-version = "0.1.6"
+version = "0.1.7"
 edition = "2024"
 license = "Apache-2.0"
 # Minimum supported Rust: let-chains need 1.88; tray-icon / muda / oo7 require 1.92.
