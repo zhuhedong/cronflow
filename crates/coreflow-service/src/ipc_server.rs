@@ -31,7 +31,7 @@ use coreflow_adapter::{
 };
 #[cfg(target_os = "linux")]
 use coreflow_divert::linux::{
-    LinuxSystemProxyBackend, LinuxTunSplitBackend, detect_linux_primary_ipv6_gateway,
+    LinuxSystemProxyBackend, LinuxTunSplitBackend, detect_linux_primary_ipv6_gateway_for_interface,
 };
 use coreflow_divert::macos::{
     MacNeAppProxyBackend, NetworkEnvironment, build_bundle_path_map, detect_network_environment,
@@ -39,11 +39,11 @@ use coreflow_divert::macos::{
 };
 #[cfg(target_os = "macos")]
 use coreflow_divert::macos::{
-    MacSystemProxyBackend, MacUtunSplitBackend, detect_primary_ipv6_gateway,
+    MacSystemProxyBackend, MacUtunSplitBackend, detect_primary_ipv6_gateway_for_interface,
 };
 #[cfg(target_os = "windows")]
 use coreflow_divert::windows::{
-    WinSystemProxyBackend, WinTunSplitBackend, detect_windows_primary_ipv6_gateway,
+    WinSystemProxyBackend, WinTunSplitBackend, detect_windows_primary_ipv6_gateway_for_interface,
 };
 use coreflow_divert::{
     InterceptionPlan, NetworkChangeEvent, TargetPortEntry, TrafficInterceptor,
@@ -98,23 +98,139 @@ const MAX_INFLIGHT_REQUESTS_PER_CONN: usize = 32;
 /// Global server-wide byte budget across all concurrent in-flight IPC requests (64 MiB).
 const GLOBAL_INFLIGHT_IPC_BYTES: usize = 64 * 1024 * 1024;
 
-fn detect_any_primary_ipv6_gateway() -> Option<String> {
+fn detect_any_primary_ipv6_gateway_for_interface(primary_iface: Option<&str>) -> Option<String> {
     #[cfg(target_os = "macos")]
     {
-        detect_primary_ipv6_gateway()
+        detect_primary_ipv6_gateway_for_interface(primary_iface)
     }
     #[cfg(target_os = "linux")]
     {
-        detect_linux_primary_ipv6_gateway()
+        detect_linux_primary_ipv6_gateway_for_interface(primary_iface)
     }
     #[cfg(target_os = "windows")]
     {
-        detect_windows_primary_ipv6_gateway()
+        detect_windows_primary_ipv6_gateway_for_interface(primary_iface)
     }
     #[cfg(not(any(target_os = "macos", target_os = "linux", target_os = "windows")))]
     {
+        let _ = primary_iface;
         None
     }
+}
+
+/// Probes the host's primary physical interface, IPv4 gateway, scoped IPv6 gateway, and whether
+/// IPv6 should be disabled in compiled core configs (`disable_ipv6 == !has_usable_ipv6`).
+fn detect_primary_route_and_ipv6_state() -> ((Option<String>, Option<String>), Option<String>, bool)
+{
+    let (primary_iface, primary_gw) = NetworkGuard::detect_primary_route();
+    let has_usable_ipv6 = coreflow_divert::host_has_usable_ipv6(primary_iface.as_deref());
+    let primary_gw_v6 = if has_usable_ipv6 {
+        detect_any_primary_ipv6_gateway_for_interface(primary_iface.as_deref())
+    } else {
+        None
+    };
+    ((primary_iface, primary_gw), primary_gw_v6, !has_usable_ipv6)
+}
+
+/// Returns `true` when an `SCDynamicStore` notification touched ONLY `State:/Network/Global/DNS`
+/// and/or `State:/Network/Global/Proxies` (which CoreFlow itself mutates on TUN/SystemProxy start).
+fn is_dns_or_proxies_only_sc_event(changed_keys: &[String]) -> bool {
+    !changed_keys.is_empty()
+        && changed_keys
+            .iter()
+            .all(|k| k.ends_with("/DNS") || k.ends_with("/Proxies"))
+}
+
+/// Determines whether the active proxy core configuration must be recompiled and reloaded
+/// when the physical network route changes (`ipv6_changed` forces all cores including `SingBox`
+/// to recompile TUN/DNS IPv6 settings; `iface_changed` reloads `Mihomo`/`Xray` interface bindings).
+fn should_reload_proxy_on_route_change(
+    active_core: Option<CoreKind>,
+    iface_changed: bool,
+    ipv6_changed: bool,
+) -> bool {
+    ipv6_changed || (iface_changed && active_core != Some(CoreKind::SingBox))
+}
+
+/// Detects known third-party proxy / TUN cores (`FlClashCore`, `verge-mihomo`, `ClashX`, `Surge`)
+/// actively running on the host while strictly excluding CoreFlow's own daemon, GUI, and sidecars.
+pub(crate) fn detect_conflicting_proxy_processes(
+    processes: &[coreflow_ir::RunningProcessInfo],
+    self_pid: u32,
+    sidecar_pid: Option<u32>,
+    managed_cores_dir: &Path,
+) -> Vec<String> {
+    let cores_dir_lower = managed_cores_dir
+        .to_string_lossy()
+        .replace('\\', "/")
+        .to_ascii_lowercase();
+    let mut detected: Vec<String> = Vec::new();
+    let mut push_unique = |label: &str| {
+        if !detected.iter().any(|d| d.eq_ignore_ascii_case(label)) {
+            detected.push(label.to_string());
+        }
+    };
+
+    for proc_info in processes {
+        if proc_info.pid == 0 || proc_info.pid == self_pid || Some(proc_info.pid) == sidecar_pid {
+            continue;
+        }
+        let exe_norm = proc_info
+            .executable_path
+            .trim()
+            .replace('\\', "/")
+            .to_ascii_lowercase();
+        if exe_norm.contains("/coreflow")
+            || (!cores_dir_lower.is_empty() && exe_norm.starts_with(&cores_dir_lower))
+        {
+            continue;
+        }
+        if proc_info
+            .bundle_id
+            .as_deref()
+            .is_some_and(|b| b.to_ascii_lowercase().starts_with("com.coreflow."))
+        {
+            continue;
+        }
+
+        let raw_name = proc_info.name.trim();
+        let stem = raw_name
+            .strip_suffix(".exe")
+            .or_else(|| raw_name.strip_suffix(".EXE"))
+            .unwrap_or(raw_name)
+            .to_ascii_lowercase();
+        let bundle_lower = proc_info
+            .bundle_id
+            .as_deref()
+            .unwrap_or("")
+            .to_ascii_lowercase();
+
+        if matches!(stem.as_str(), "flclashcore" | "flclash")
+            || bundle_lower.starts_with("com.follow.clash")
+        {
+            push_unique("FlClashCore");
+        } else if matches!(
+            stem.as_str(),
+            "verge-mihomo" | "verge-mihomo-alpha" | "clash-verge" | "clash-verge-service"
+        ) || bundle_lower.contains("clash-verge")
+        {
+            push_unique("verge-mihomo");
+        } else if matches!(
+            stem.as_str(),
+            "clashx" | "clashx pro" | "clashx meta" | "com.west2online.clashx.proxyconfighelper"
+        ) || bundle_lower.starts_with("com.west2online.clashx")
+        {
+            push_unique("ClashX");
+        } else if matches!(
+            stem.as_str(),
+            "surge" | "surge-mac" | "surge-cli" | "com.nssurge.surge-mac.helper"
+        ) || bundle_lower.starts_with("com.nssurge.surge")
+        {
+            push_unique("Surge");
+        }
+    }
+
+    detected
 }
 
 /// Returns `true` when `coreflow-divert`'s userspace `SmoltcpNetstack` TUN backend should run:
@@ -468,6 +584,7 @@ pub struct ServiceRuntime {
     live_traffic_watchers: AtomicUsize,
     bundle_paths_cache: Mutex<BundlePathsCache>,
     env_cache: Arc<Mutex<Option<(Instant, NetworkEnvironment)>>>,
+    last_primary_route: Mutex<Option<PrimaryRouteKey>>,
     system_sleeping: AtomicBool,
     needs_post_wake_restart: AtomicBool,
     suppressed_circuit_break: Mutex<Option<(String, Vec<String>)>>,
@@ -572,6 +689,7 @@ impl ServiceRuntime {
             live_traffic_watchers: AtomicUsize::new(0),
             bundle_paths_cache: Mutex::new(None),
             env_cache: Arc::new(Mutex::new(None)),
+            last_primary_route: Mutex::new(None),
             system_sleeping: AtomicBool::new(false),
             needs_post_wake_restart: AtomicBool::new(false),
             suppressed_circuit_break: Mutex::new(None),
@@ -812,9 +930,6 @@ impl ServiceRuntime {
         let (mut host_rx, guard) = spawn_host_event_monitor();
         *self.host_event_guard.lock() = Some(guard);
         let handle = tokio::spawn(async move {
-            let mut last_route = tokio::task::spawn_blocking(PrimaryRouteKey::detect)
-                .await
-                .unwrap_or_default();
             let mut fallback_tick = tokio::time::interval(Duration::from_secs(30));
             fallback_tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
             loop {
@@ -850,7 +965,14 @@ impl ServiceRuntime {
                                     if changed_keys.iter().any(|k| k.contains("Proxies")) {
                                         rt.guard_system_proxy().await;
                                     }
-                                    Some(format!("SCDynamicStore ({})", changed_keys.join(", ")))
+                                    // CoreFlow itself mutates `State:/Network/Global/DNS` (sentinel 198.18.0.2)
+                                    // and `State:/Network/Global/Proxies`; never treat pure DNS/Proxy
+                                    // notifications as physical route transitions that flush connections!
+                                    if is_dns_or_proxies_only_sc_event(&changed_keys) {
+                                        None
+                                    } else {
+                                        Some(format!("SCDynamicStore ({})", changed_keys.join(", ")))
+                                    }
                                 }
                             }
                         }
@@ -924,19 +1046,47 @@ impl ServiceRuntime {
                             message: reason_msg,
                             recent_logs: logs,
                         });
+                    } else {
+                        *rt.last_primary_route.lock() = Some(current);
                     }
-                    last_route = current;
+                    continue;
+                }
+
+                let prev_route_opt = rt.last_primary_route.lock().clone();
+                let Some(last_route) = prev_route_opt else {
+                    if current.interface.is_some() {
+                        *rt.last_primary_route.lock() = Some(current);
+                    }
+                    continue;
+                };
+
+                if current == last_route && !woke_up {
+                    // Backfill newly discovered SSID without triggering a false connection flush.
+                    if last_route.ssid.is_none() && current.ssid.is_some() {
+                        let mut guard = rt.last_primary_route.lock();
+                        if let Some(saved) = guard.as_mut()
+                            && saved.ssid.is_none()
+                        {
+                            saved.ssid = current.ssid;
+                        }
+                    }
                     continue;
                 }
 
                 if (current != last_route || woke_up) && current.interface.is_some() {
                     let iface_changed = current.interface != last_route.interface;
+                    let ipv6_changed = current.has_usable_ipv6 != last_route.has_usable_ipv6;
                     tracing::info!(
                         "Reconciling host primary route ({reason}): {:?} -> {:?}",
                         last_route,
                         current
                     );
-                    last_route = current.clone();
+                    let mut next_baseline = current.clone();
+                    if next_baseline.ssid.is_none() && !iface_changed {
+                        next_baseline.ssid = last_route.ssid.clone();
+                    }
+                    *rt.last_primary_route.lock() = Some(next_baseline);
+
                     let ev = NetworkChangeEvent {
                         new_interface: current.interface.clone(),
                         new_gateway: current.gateway.clone(),
@@ -951,6 +1101,28 @@ impl ServiceRuntime {
                                     let _ = rt.sys_proxy_backend.on_network_change(ev).await;
                                 }
                                 rt.sync_utun_snapshot_routes().await;
+                                #[cfg(target_os = "macos")]
+                                if iface_changed {
+                                    let (is_sb, tun_on) = {
+                                        let st = rt.status.lock();
+                                        let tun_en = rt
+                                            .last_bundle
+                                            .lock()
+                                            .as_ref()
+                                            .is_some_and(|(b, _)| b.runtime.tun_enabled);
+                                        (st.active_core == Some(CoreKind::SingBox), tun_en)
+                                    };
+                                    if is_sb && tun_on {
+                                        let guard_dns = Arc::clone(&rt.guard);
+                                        let _ = tokio::task::spawn_blocking(move || {
+                                            let svcs =
+                                                MacSystemProxyBackend::list_active_network_services();
+                                            guard_dns.append_missing_macos_services(&svcs);
+                                            coreflow_divert::macos::point_network_services_dns_at_tun_sentinel();
+                                        })
+                                        .await;
+                                    }
+                                }
                             }
                             EngineMode::SystemProxy => {
                                 let _ = rt.sys_proxy_backend.on_network_change(ev).await;
@@ -974,7 +1146,11 @@ impl ServiceRuntime {
                         (st.state == ProxyRunState::Running, st.active_core)
                     };
                     if is_running {
-                        if iface_changed && active_core != Some(CoreKind::SingBox) {
+                        if should_reload_proxy_on_route_change(
+                            active_core,
+                            iface_changed,
+                            ipv6_changed,
+                        ) {
                             let saved = rt.last_bundle.lock().clone();
                             if let Some((bundle, bin_override)) = saved {
                                 let _ = rt.reload_proxy(bundle, bin_override).await;
@@ -1423,14 +1599,16 @@ impl ServiceRuntime {
                     ))
                 })??;
 
-        let ((primary_iface, primary_gw), primary_gw_v6) = tokio::task::spawn_blocking(|| {
-            (
-                NetworkGuard::detect_primary_route(),
-                detect_any_primary_ipv6_gateway(),
-            )
-        })
-        .await
-        .unwrap_or(((None, None), None));
+        let (((primary_iface, primary_gw), primary_gw_v6, disable_ipv6), route_key) =
+            tokio::task::spawn_blocking(|| {
+                (
+                    detect_primary_route_and_ipv6_state(),
+                    PrimaryRouteKey::detect(),
+                )
+            })
+            .await
+            .unwrap_or((((None, None), None, true), PrimaryRouteKey::default()));
+        *self.last_primary_route.lock() = Some(route_key);
         let resolved_bundle_paths = self.cached_bundle_paths().await;
         let local_ruleset_paths = self.discover_local_rulesets();
         let use_dynamic = core_kind == CoreKind::Xray
@@ -1460,6 +1638,7 @@ impl ServiceRuntime {
             mihomo_smart_supported: self.mihomo_smart_supported(core_kind).await,
             reuse_dynamic_inbounds,
             local_dns_listen_port,
+            disable_ipv6,
         };
         let bundle_for_compile = bundle.clone();
         let opts_for_compile = compile_opts.clone();
@@ -1808,14 +1987,10 @@ impl ServiceRuntime {
         let selector_tag = group_tag(group_id);
         let target_tag = resolve_select_group_target_tag(core_kind, &target, &bundle);
 
-        let ((primary_iface, primary_gw), primary_gw_v6) = tokio::task::spawn_blocking(|| {
-            (
-                NetworkGuard::detect_primary_route(),
-                detect_any_primary_ipv6_gateway(),
-            )
-        })
-        .await
-        .unwrap_or(((None, None), None));
+        let ((primary_iface, primary_gw), primary_gw_v6, disable_ipv6) =
+            tokio::task::spawn_blocking(detect_primary_route_and_ipv6_state)
+                .await
+                .unwrap_or(((None, None), None, true));
         let resolved_bundle_paths = self.cached_bundle_paths().await;
         let local_ruleset_paths = self.discover_local_rulesets();
         let secret = self.active_secret.lock().clone();
@@ -1843,6 +2018,7 @@ impl ServiceRuntime {
             mihomo_smart_supported: self.mihomo_smart_supported(core_kind).await,
             reuse_dynamic_inbounds,
             local_dns_listen_port,
+            disable_ipv6,
         };
         let bundle_for_compile = bundle.clone();
         let artifact = tokio::task::spawn_blocking(move || {
@@ -2030,14 +2206,16 @@ impl ServiceRuntime {
                     ))
                 })??;
 
-        let ((primary_iface, primary_gw), primary_gw_v6) = tokio::task::spawn_blocking(|| {
-            (
-                NetworkGuard::detect_primary_route(),
-                detect_any_primary_ipv6_gateway(),
-            )
-        })
-        .await
-        .unwrap_or(((None, None), None));
+        let (((primary_iface, primary_gw), primary_gw_v6, disable_ipv6), initial_route_key) =
+            tokio::task::spawn_blocking(|| {
+                (
+                    detect_primary_route_and_ipv6_state(),
+                    PrimaryRouteKey::detect(),
+                )
+            })
+            .await
+            .unwrap_or((((None, None), None, true), PrimaryRouteKey::default()));
+        *self.last_primary_route.lock() = Some(initial_route_key);
         let resolved_bundle_paths = self.cached_bundle_paths().await;
         let local_ruleset_paths = self.discover_local_rulesets();
         let use_userspace_divert = uses_userspace_divert_tun(engine_mode, core_kind, tun_enabled);
@@ -2059,6 +2237,7 @@ impl ServiceRuntime {
             mihomo_smart_supported: self.mihomo_smart_supported(core_kind).await,
             reuse_dynamic_inbounds: Vec::new(),
             local_dns_listen_port,
+            disable_ipv6,
         };
 
         let bundle_for_compile = bundle.clone();
@@ -2333,7 +2512,51 @@ impl ServiceRuntime {
         };
         *self.telemetry_task.lock() = Some(bridge_handle);
 
-        Ok(self.record_running_status_and_emit(&bundle, primary_iface))
+        let running_status = self.record_running_status_and_emit(&bundle, primary_iface);
+        self.warn_if_conflicting_proxy_processes(engine_mode, tun_enabled, Some(pid))
+            .await;
+
+        Ok(running_status)
+    }
+
+    async fn warn_if_conflicting_proxy_processes(
+        &self,
+        engine_mode: EngineMode,
+        tun_enabled: bool,
+        sidecar_pid: Option<u32>,
+    ) {
+        if !matches!(engine_mode, EngineMode::UtunSplit | EngineMode::WinDivert) || !tun_enabled {
+            return;
+        }
+        let self_pid = std::process::id();
+        let managed_cores_dir = self.cores.cores_dir().to_path_buf();
+        let conflicts = tokio::task::spawn_blocking(move || {
+            let procs = list_running_processes();
+            detect_conflicting_proxy_processes(&procs, self_pid, sidecar_pid, &managed_cores_dir)
+        })
+        .await
+        .unwrap_or_default();
+        if conflicts.is_empty() {
+            return;
+        }
+        let joined = conflicts.join(", ");
+        tracing::warn!(
+            conflicting_processes = %joined,
+            "Detected active third-party proxy/TUN processes while starting TUN mode"
+        );
+        let _ = self.events_tx.send(IpcEvent::Alert {
+            severity: DiagnosticSeverity::Warning,
+            title: coreflow_ir::i18n::tr(
+                "检测到其他代理软件正在运行",
+                "Conflicting third-party proxy detected",
+            )
+            .to_string(),
+            message: coreflow_ir::trf!(
+                "检测到宿主机正在运行 {joined}，可能与 CoreFlow TUN 虚拟网卡争夺系统路由或 DNS；如遇断流或分流异常，请完全退出该代理软件。",
+                "Detected {joined} running on this host, which may compete with CoreFlow TUN for system routes or DNS. Quit the other proxy tool if you experience routing conflicts."
+            ),
+            recent_logs: Vec::new(),
+        });
     }
 
     fn weak_self(&self) -> Weak<Self> {
@@ -2375,6 +2598,7 @@ impl ServiceRuntime {
         self.active_dynamic_inbounds.lock().clear();
         *self.active_dns_listen_port.lock() = None;
         *self.active_mode.lock() = None;
+        *self.last_primary_route.lock() = None;
         *self.last_bundle.lock() = None;
         *self.running_singbox_config.lock() = None;
         *self.active_compiled_config.lock() = None;
@@ -3391,10 +3615,10 @@ impl ServiceRuntime {
                 bundle,
                 target_core,
             } => {
-                let (primary_iface, _) =
-                    tokio::task::spawn_blocking(NetworkGuard::detect_primary_route)
+                let ((primary_iface, _), _, disable_ipv6) =
+                    tokio::task::spawn_blocking(detect_primary_route_and_ipv6_state)
                         .await
-                        .unwrap_or((None, None));
+                        .unwrap_or(((None, None), None, true));
                 let resolved_bundle_paths = self.cached_bundle_paths().await;
                 let local_ruleset_paths = self.discover_local_rulesets();
                 let use_dynamic = target_core == CoreKind::Xray
@@ -3421,6 +3645,7 @@ impl ServiceRuntime {
                     mihomo_smart_supported: self.mihomo_smart_supported(target_core).await,
                     reuse_dynamic_inbounds: self.active_dynamic_inbounds.lock().clone(),
                     local_dns_listen_port: preview_dns_port,
+                    disable_ipv6,
                     ..Default::default()
                 };
                 let compile_res = tokio::task::spawn_blocking(move || {
@@ -5962,11 +6187,13 @@ mod tests {
         sp_bundle.runtime.engine_mode = EngineMode::SystemProxy;
         sp_bundle.runtime.tun_enabled = false;
         sp_bundle.runtime.system_proxy_enabled = false;
+        let ((sp_iface, _), _, sp_disable_ipv6) = detect_primary_route_and_ipv6_state();
         let sp_opts = CompileOptions {
             control_api_secret: "sec".to_string(),
-            outbound_interface: NetworkGuard::detect_primary_route().0,
+            outbound_interface: sp_iface,
             local_ruleset_paths: rt.discover_local_rulesets(),
             privileged_path_roots: rt.privileged_policy_roots(),
+            disable_ipv6: sp_disable_ipv6,
             ..Default::default()
         };
         let sp_art = compile_bundle(&sp_bundle, CoreKind::SingBox, &sp_opts).unwrap();
@@ -6166,6 +6393,168 @@ mod tests {
         assert_eq!(
             compute_dns_hijack_addr(CoreKind::Xray, None),
             "127.0.0.1:23953"
+        );
+    }
+
+    #[tokio::test]
+    async fn test_preview_disable_ipv6_wiring_sc_event_filtering_and_conflicting_proxy_detection() {
+        let dir = tempdir().unwrap();
+        let rt = ServiceRuntime::new(dir.path().to_path_buf());
+        *rt.bundle_paths_cache.lock() = Some((Instant::now(), HashMap::new()));
+
+        let node = parse_share_link("socks5://u:p@1.1.1.1:1080#PreviewNode").unwrap();
+        let mut bundle = UnifiedIrBundle::default();
+        bundle.runtime.engine_mode = EngineMode::UtunSplit;
+        bundle.runtime.tun_enabled = true;
+        bundle.runtime.default_outbound = OutboundTarget::Node(node.id);
+        bundle.nodes.push(node);
+
+        let ((iface, _), _, expected_disable_ipv6) = detect_primary_route_and_ipv6_state();
+        assert_eq!(
+            expected_disable_ipv6,
+            !coreflow_divert::host_has_usable_ipv6(iface.as_deref())
+        );
+
+        // 1. Verify PreviewCompiledConfig wires `disable_ipv6` across SingBox, Mihomo, and Xray
+        let sb_preview = match rt
+            .handle_request_with_privilege(
+                IpcRequest::PreviewCompiledConfig {
+                    bundle: bundle.clone(),
+                    target_core: CoreKind::SingBox,
+                },
+                false,
+            )
+            .await
+        {
+            IpcResult::Ok {
+                data: IpcResponseData::CompiledConfigPreview(p),
+            } => p.content,
+            other => panic!("expected SingBox preview, got {other:?}"),
+        };
+        let sb_json: serde_json::Value = serde_json::from_str(&sb_preview).unwrap();
+        let tun_inbound = sb_json["inbounds"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|i| i["type"] == "tun")
+            .expect("SingBox UtunSplit preview must contain tun inbound");
+        if expected_disable_ipv6 {
+            assert_eq!(sb_json["dns"]["strategy"], "ipv4_only");
+            let tun_addrs = tun_inbound["address"].as_array().unwrap();
+            assert_eq!(tun_addrs, &[serde_json::json!("172.19.0.1/30")]);
+        } else {
+            assert_ne!(sb_json["dns"]["strategy"], "ipv4_only");
+        }
+
+        let mh_preview = match rt
+            .handle_request_with_privilege(
+                IpcRequest::PreviewCompiledConfig {
+                    bundle: bundle.clone(),
+                    target_core: CoreKind::Mihomo,
+                },
+                false,
+            )
+            .await
+        {
+            IpcResult::Ok {
+                data: IpcResponseData::CompiledConfigPreview(p),
+            } => p.content,
+            other => panic!("expected Mihomo preview, got {other:?}"),
+        };
+        let expected_mh_ipv6 = format!("ipv6: {}", !expected_disable_ipv6);
+        assert!(
+            mh_preview.contains(&expected_mh_ipv6),
+            "Mihomo preview must reflect host IPv6 state ({expected_mh_ipv6})"
+        );
+
+        // 2. Verify SCDynamicStore DNS/Proxies-only suppression & IPv6-change reload decision
+        assert!(is_dns_or_proxies_only_sc_event(&[
+            "State:/Network/Global/DNS".to_string(),
+            "State:/Network/Global/Proxies".to_string(),
+        ]));
+        assert!(!is_dns_or_proxies_only_sc_event(&[
+            "State:/Network/Global/DNS".to_string(),
+            "State:/Network/Global/IPv4".to_string(),
+        ]));
+        assert!(!is_dns_or_proxies_only_sc_event(&[]));
+
+        assert!(
+            should_reload_proxy_on_route_change(Some(CoreKind::SingBox), false, true),
+            "SingBox must reload when physical IPv6 availability changes"
+        );
+        assert!(
+            !should_reload_proxy_on_route_change(Some(CoreKind::SingBox), true, false),
+            "SingBox uses auto_detect_interface when IPv6 availability is unchanged"
+        );
+        assert!(should_reload_proxy_on_route_change(
+            Some(CoreKind::Mihomo),
+            true,
+            false
+        ));
+
+        // 3. Verify conflicting third-party proxy daemon detection (and exclusion of CoreFlow's own PIDs/binaries)
+        let procs = vec![
+            coreflow_ir::RunningProcessInfo {
+                pid: 42,
+                name: "coreflow-service".to_string(),
+                executable_path: "/Library/Application Support/CoreFlow/bin/coreflow-service"
+                    .to_string(),
+                bundle_id: None,
+            },
+            coreflow_ir::RunningProcessInfo {
+                pid: 99,
+                name: "sing-box".to_string(),
+                executable_path: rt
+                    .cores
+                    .cores_dir()
+                    .join("sing-box")
+                    .to_string_lossy()
+                    .into_owned(),
+                bundle_id: None,
+            },
+            coreflow_ir::RunningProcessInfo {
+                pid: 501,
+                name: "FlClashCore".to_string(),
+                executable_path: "/Applications/FlClash.app/Contents/MacOS/FlClashCore".to_string(),
+                bundle_id: Some("com.follow.clash".to_string()),
+            },
+            coreflow_ir::RunningProcessInfo {
+                pid: 502,
+                name: "verge-mihomo.exe".to_string(),
+                executable_path: r"C:\Program Files\Clash Verge\verge-mihomo.exe".to_string(),
+                bundle_id: None,
+            },
+            coreflow_ir::RunningProcessInfo {
+                pid: 503,
+                name: "ClashX Pro".to_string(),
+                executable_path: "/Applications/ClashX Pro.app/Contents/MacOS/ClashX Pro"
+                    .to_string(),
+                bundle_id: Some("com.west2online.ClashXPro".to_string()),
+            },
+            coreflow_ir::RunningProcessInfo {
+                pid: 504,
+                name: "com.nssurge.surge-mac.helper".to_string(),
+                executable_path: "/Library/PrivilegedHelperTools/com.nssurge.surge-mac.helper"
+                    .to_string(),
+                bundle_id: None,
+            },
+            coreflow_ir::RunningProcessInfo {
+                pid: 505,
+                name: "insurgency_server".to_string(),
+                executable_path: "/usr/local/bin/insurgency_server".to_string(),
+                bundle_id: None,
+            },
+        ];
+        let detected =
+            detect_conflicting_proxy_processes(&procs, 42, Some(99), rt.cores.cores_dir());
+        assert_eq!(
+            detected,
+            vec![
+                "FlClashCore".to_string(),
+                "verge-mihomo".to_string(),
+                "ClashX".to_string(),
+                "Surge".to_string(),
+            ]
         );
     }
 }

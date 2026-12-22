@@ -1,16 +1,17 @@
 use std::fs;
 use std::io::Write;
-#[cfg(target_os = "macos")]
-use std::net::IpAddr;
+use std::net::{IpAddr, Ipv4Addr};
 use std::path::{Path, PathBuf};
 #[cfg(any(target_os = "macos", target_os = "windows", target_os = "linux"))]
 use std::process::Command;
 
 use chrono::{DateTime, Utc};
 use coreflow_divert::InstalledRoute;
+use coreflow_divert::macos::{
+    InterfaceAddressSnapshot, detect_wifi_ssid, enumerate_active_interfaces,
+};
 #[cfg(target_os = "macos")]
 use coreflow_divert::macos::{MacSystemProxyBackend, system_proxy::sanitize_bypass_domains};
-use coreflow_divert::macos::{detect_network_environment, enumerate_active_interfaces};
 use coreflow_ir::NetworkGuardStatus;
 use parking_lot::Mutex;
 use serde::{Deserialize, Serialize};
@@ -20,41 +21,91 @@ fn default_true() -> bool {
     true
 }
 
-/// Fingerprint of the host's active physical network attachment. Includes local interface IPs
-/// and Wi-Fi SSID (when available) across macOS, Windows, and Linux so switching SSIDs or
-/// renewing to a new subnet on the same NIC/gateway still flushes dead sockets immediately.
-#[derive(Debug, Clone, Default, PartialEq, Eq)]
+/// Returns `true` iff `addr` is a routable or RFC1918 unicast IPv4 address suitable for primary
+/// interface attachment tracking (strictly excluding loopback `127.0.0.0/8`, unspecified `0.0.0.0`,
+/// link-local `169.254.0.0/16`, multicast, and broadcast).
+pub fn is_stable_primary_ipv4(addr: &str) -> bool {
+    let Ok(v4) = addr.trim().parse::<Ipv4Addr>() else {
+        return false;
+    };
+    !v4.is_loopback()
+        && !v4.is_unspecified()
+        && !v4.is_link_local()
+        && !v4.is_multicast()
+        && !v4.is_broadcast()
+}
+
+/// Fingerprint of the host's active physical network attachment.
+///
+/// Tracks ONLY stable primary routing state (`interface`, `gateway`, non-`169.254.*` primary IPv4
+/// addresses on `interface`, and physical global IPv6 availability `has_usable_ipv6`), ignoring
+/// link-local `169.254.*` / `fe80::*` churn, rotating SLAAC privacy IPv6 addresses, secondary NICs,
+/// and transient `None` Wi-Fi SSID flickers under root LaunchDaemons without Location Services.
+#[derive(Debug, Clone, Default)]
 pub struct PrimaryRouteKey {
     pub interface: Option<String>,
     pub gateway: Option<String>,
-    pub local_addrs: Vec<String>,
+    pub primary_v4_addrs: Vec<String>,
+    pub has_usable_ipv6: bool,
     pub ssid: Option<String>,
 }
 
+impl PartialEq for PrimaryRouteKey {
+    fn eq(&self, other: &Self) -> bool {
+        self.interface == other.interface
+            && self.gateway == other.gateway
+            && self.primary_v4_addrs == other.primary_v4_addrs
+            && self.has_usable_ipv6 == other.has_usable_ipv6
+            && match (&self.ssid, &other.ssid) {
+                (Some(a), Some(b)) => a == b,
+                _ => true,
+            }
+    }
+}
+
 impl PrimaryRouteKey {
-    pub fn detect() -> Self {
-        let (interface, gateway) = NetworkGuard::detect_primary_route();
-        let env = detect_network_environment();
-        let mut local_addrs = Vec::new();
-        if let Some(iface_name) = &interface {
-            for snap in enumerate_active_interfaces() {
-                if &snap.name == iface_name {
-                    local_addrs.extend(snap.ipv4);
-                    local_addrs.extend(snap.ipv6);
+    pub fn from_snapshots(
+        interface: Option<String>,
+        gateway: Option<String>,
+        interfaces: &[InterfaceAddressSnapshot],
+        has_usable_ipv6: bool,
+        ssid: Option<String>,
+    ) -> Self {
+        let mut primary_v4_addrs = Vec::new();
+        if let Some(iface_name) = interface
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+        {
+            for snap in interfaces {
+                if snap.name.eq_ignore_ascii_case(iface_name) {
+                    for v4 in &snap.ipv4 {
+                        let trimmed = v4.trim();
+                        if is_stable_primary_ipv4(trimmed) {
+                            primary_v4_addrs.push(trimmed.to_string());
+                        }
+                    }
                 }
             }
         }
-        if local_addrs.is_empty() {
-            local_addrs = env.intranet_ips();
-        }
-        local_addrs.sort();
-        local_addrs.dedup();
+        primary_v4_addrs.sort();
+        primary_v4_addrs.dedup();
+        let clean_ssid = ssid.map(|s| s.trim().to_string()).filter(|s| !s.is_empty());
         Self {
             interface,
             gateway,
-            local_addrs,
-            ssid: env.ssid,
+            primary_v4_addrs,
+            has_usable_ipv6,
+            ssid: clean_ssid,
         }
+    }
+
+    pub fn detect() -> Self {
+        let (interface, gateway) = NetworkGuard::detect_primary_route();
+        let interfaces = enumerate_active_interfaces();
+        let has_usable_ipv6 = coreflow_divert::host_has_usable_ipv6(interface.as_deref());
+        let ssid = detect_wifi_ssid();
+        Self::from_snapshots(interface, gateway, &interfaces, has_usable_ipv6, ssid)
     }
 }
 
@@ -246,9 +297,7 @@ impl NetworkGuard {
         #[cfg(target_os = "macos")]
         {
             if let Some((iface, gw)) = query_route_get(&["-n", "get", "default"])
-                && !iface.starts_with("utun")
-                && !iface.starts_with("tun")
-                && !iface.starts_with("ipsec")
+                && !coreflow_divert::is_virtual_or_tunnel_interface(&iface)
             {
                 return (Some(iface), gw);
             }
@@ -399,35 +448,13 @@ impl NetworkGuard {
         #[cfg(target_os = "macos")]
         {
             for r in snapshot.installed_routes.iter().rev() {
-                let family = if r.is_ipv6 { "-inet6" } else { "-inet" };
-                if let Some(iface) = &r.via_interface {
-                    let _ = Command::new("/sbin/route")
-                        .args([
-                            "-n",
-                            "delete",
-                            family,
-                            "-net",
-                            &r.dest_cidr,
-                            "-interface",
-                            iface,
-                        ])
-                        .status();
-                } else if let Some(gw) = &r.via_gateway {
-                    let _ = Command::new("/sbin/route")
-                        .args(["-n", "delete", family, "-net", &r.dest_cidr, gw])
-                        .status();
+                if let Some(args) = build_macos_route_delete_args(r, macos_interface_exists) {
+                    let _ = Command::new("/sbin/route").args(&args).output();
                 }
             }
             if let Some(utun) = &snapshot.active_utun {
-                for (family, cidr) in [
-                    ("-inet", "0.0.0.0/1"),
-                    ("-inet", "128.0.0.0/1"),
-                    ("-inet6", "::/1"),
-                    ("-inet6", "8000::/1"),
-                ] {
-                    let _ = Command::new("/sbin/route")
-                        .args(["-n", "delete", family, "-net", cidr, "-interface", utun])
-                        .status();
+                for args in build_macos_utun_fallback_delete_args(utun, macos_interface_exists) {
+                    let _ = Command::new("/sbin/route").args(&args).output();
                 }
             }
         }
@@ -1087,9 +1114,332 @@ fn run_networksetup(args: &[&str]) -> bool {
         .unwrap_or(false)
 }
 
+/// Returns `true` when `gw` is a valid IPv4 or IPv6 gateway literal (supporting scoped link-local
+/// IPv6 gateways like `fe80::1%en0`), and `false` for bare interface names like `utun88`.
+#[cfg_attr(not(any(target_os = "macos", test)), allow(dead_code))]
+pub fn is_valid_route_gateway_ip(gw: &str) -> bool {
+    let trimmed = gw.trim();
+    if trimmed.is_empty() {
+        return false;
+    }
+    match trimmed.split_once('%') {
+        Some((addr_part, zone)) => {
+            !zone.is_empty()
+                && !zone.chars().any(|c| c.is_whitespace() || c.is_control())
+                && addr_part.parse::<std::net::Ipv6Addr>().is_ok()
+        }
+        None => trimmed.parse::<IpAddr>().is_ok(),
+    }
+}
+
+/// Builds `/sbin/route` arguments to delete a snapshotted macOS static route:
+/// - Always passes `-interface <iface>` when deleting interface-scoped routes (including when an
+///   interface name such as `utun88` was recorded in `via_gateway`), so `/sbin/route` never parses
+///   bare `utun88` as a gateway hostname (`route: bad address: utun88`).
+/// - Skips invoking `/sbin/route` (`None`) when the referenced interface has already been torn down
+///   in the kernel (`!iface_exists(iface)`), preventing Darwin `route(8)` from falling through
+///   `getifaddrs()` into `gethostbyname`/`getaddrinfo` DNS lookups on closed `utun*` devices.
+#[cfg_attr(not(any(target_os = "macos", test)), allow(dead_code))]
+pub fn build_macos_route_delete_args<F>(
+    route: &RouteSnapshot,
+    iface_exists: F,
+) -> Option<Vec<String>>
+where
+    F: Fn(&str) -> bool,
+{
+    let dest = route.dest_cidr.trim();
+    if dest.is_empty() {
+        return None;
+    }
+    let family = if route.is_ipv6 { "-inet6" } else { "-inet" };
+    if let Some(iface) = route
+        .via_interface
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+    {
+        if !iface_exists(iface) {
+            return None;
+        }
+        return Some(vec![
+            "-n".to_string(),
+            "delete".to_string(),
+            family.to_string(),
+            "-net".to_string(),
+            dest.to_string(),
+            "-interface".to_string(),
+            iface.to_string(),
+        ]);
+    }
+
+    let gw = route
+        .via_gateway
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())?;
+    if is_valid_route_gateway_ip(gw) {
+        if let Some((_, zone)) = gw.split_once('%')
+            && !iface_exists(zone)
+        {
+            return None;
+        }
+        Some(vec![
+            "-n".to_string(),
+            "delete".to_string(),
+            family.to_string(),
+            "-net".to_string(),
+            dest.to_string(),
+            gw.to_string(),
+        ])
+    } else {
+        if !iface_exists(gw) {
+            return None;
+        }
+        Some(vec![
+            "-n".to_string(),
+            "delete".to_string(),
+            family.to_string(),
+            "-net".to_string(),
+            dest.to_string(),
+            "-interface".to_string(),
+            gw.to_string(),
+        ])
+    }
+}
+
+/// Builds fallback `/sbin/route` delete commands for split default routes on `utun` when the
+/// virtual interface still exists in the kernel (`iface_exists(utun) == true`).
+#[cfg_attr(not(any(target_os = "macos", test)), allow(dead_code))]
+pub fn build_macos_utun_fallback_delete_args<F>(utun: &str, iface_exists: F) -> Vec<Vec<String>>
+where
+    F: Fn(&str) -> bool,
+{
+    let utun = utun.trim();
+    if utun.is_empty() || !iface_exists(utun) {
+        return Vec::new();
+    }
+    [
+        ("-inet", "0.0.0.0/1"),
+        ("-inet", "128.0.0.0/1"),
+        ("-inet6", "::/1"),
+        ("-inet6", "8000::/1"),
+    ]
+    .into_iter()
+    .map(|(family, cidr)| {
+        vec![
+            "-n".to_string(),
+            "delete".to_string(),
+            family.to_string(),
+            "-net".to_string(),
+            cidr.to_string(),
+            "-interface".to_string(),
+            utun.to_string(),
+        ]
+    })
+    .collect()
+}
+
+#[cfg(target_os = "macos")]
+fn macos_interface_exists(iface: &str) -> bool {
+    let trimmed = iface.trim();
+    if trimmed.is_empty() {
+        return false;
+    }
+    std::ffi::CString::new(trimmed)
+        .ok()
+        .is_some_and(|c_name| unsafe { libc::if_nametoindex(c_name.as_ptr()) != 0 })
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn test_primary_route_key_stability_ignores_link_local_ipv6_churn_secondary_nics_and_none_ssid()
+    {
+        let snaps_t0 = vec![
+            InterfaceAddressSnapshot {
+                name: "en0".to_string(),
+                ipv4: vec!["192.168.1.24".to_string(), "169.254.12.34".to_string()],
+                ipv6: vec![
+                    "fe80::1c2b:3a4f:5e6d:7890".to_string(),
+                    "2408:8207:abcd:1::100".to_string(),
+                ],
+            },
+            InterfaceAddressSnapshot {
+                name: "en1".to_string(),
+                ipv4: vec!["192.168.1.50".to_string(), "169.254.88.99".to_string()],
+                ipv6: vec!["fe80::9999".to_string()],
+            },
+        ];
+        let key_t0 = PrimaryRouteKey::from_snapshots(
+            Some("en0".to_string()),
+            Some("192.168.1.1".to_string()),
+            &snaps_t0,
+            false,
+            Some("Office-WiFi".to_string()),
+        );
+        assert_eq!(key_t0.primary_v4_addrs, vec!["192.168.1.24".to_string()]);
+        assert!(!key_t0.has_usable_ipv6);
+
+        // Rotate link-local 169.254.*, fe80::*, temporary SLAAC IPv6, secondary NIC en1 IP,
+        // and drop SSID to None (root LaunchDaemon without Location permission): MUST compare equal!
+        let snaps_t1 = vec![
+            InterfaceAddressSnapshot {
+                name: "en0".to_string(),
+                ipv4: vec!["169.254.77.66".to_string(), "192.168.1.24".to_string()],
+                ipv6: vec![
+                    "fe80::dead:beef".to_string(),
+                    "2408:8207:abcd:1:9f8e:7d6c:5b4a:3210".to_string(),
+                ],
+            },
+            InterfaceAddressSnapshot {
+                name: "en1".to_string(),
+                ipv4: vec!["10.0.99.5".to_string()],
+                ipv6: Vec::new(),
+            },
+        ];
+        let key_t1 = PrimaryRouteKey::from_snapshots(
+            Some("en0".to_string()),
+            Some("192.168.1.1".to_string()),
+            &snaps_t1,
+            false,
+            None,
+        );
+        assert_eq!(
+            key_t0, key_t1,
+            "169.254.*, fe80::*, temp IPv6, secondary NICs, and None SSID flicker must NOT trigger route change!"
+        );
+
+        // Explicit SSID change (Some("Office-WiFi") -> Some("Phone-Hotspot")) on same 192.168.1.1 MUST differ!
+        let key_new_ssid = PrimaryRouteKey::from_snapshots(
+            Some("en0".to_string()),
+            Some("192.168.1.1".to_string()),
+            &snaps_t1,
+            false,
+            Some("Phone-Hotspot".to_string()),
+        );
+        assert_ne!(key_t0, key_new_ssid);
+
+        // Usable physical IPv6 availability flip (false -> true) MUST differ so cores recompile disable_ipv6!
+        let key_v6_up = PrimaryRouteKey::from_snapshots(
+            Some("en0".to_string()),
+            Some("192.168.1.1".to_string()),
+            &snaps_t1,
+            true,
+            None,
+        );
+        assert_ne!(key_t1, key_v6_up);
+
+        // Primary IPv4 lease change on en0 MUST differ!
+        let snaps_new_v4 = vec![InterfaceAddressSnapshot {
+            name: "en0".to_string(),
+            ipv4: vec!["192.168.1.88".to_string()],
+            ipv6: Vec::new(),
+        }];
+        let key_new_v4 = PrimaryRouteKey::from_snapshots(
+            Some("en0".to_string()),
+            Some("192.168.1.1".to_string()),
+            &snaps_new_v4,
+            false,
+            None,
+        );
+        assert_ne!(key_t1, key_new_v4);
+    }
+
+    #[test]
+    fn test_macos_route_delete_args_always_uses_interface_flag_and_skips_closed_utun() {
+        // 1. Interface route on live utun88 -> always emits `-interface utun88`
+        let utun_route = RouteSnapshot {
+            dest_cidr: "0.0.0.0/1".to_string(),
+            is_ipv6: false,
+            via_interface: Some("utun88".to_string()),
+            via_gateway: None,
+        };
+        assert_eq!(
+            build_macos_route_delete_args(&utun_route, |iface| iface == "utun88"),
+            Some(vec![
+                "-n".to_string(),
+                "delete".to_string(),
+                "-inet".to_string(),
+                "-net".to_string(),
+                "0.0.0.0/1".to_string(),
+                "-interface".to_string(),
+                "utun88".to_string(),
+            ])
+        );
+
+        // 2. Closed/destroyed utun88 (`if_nametoindex == 0`) -> skipped (`None` / empty) so `/sbin/route`
+        //    never falls back to DNS lookup (`route: bad address: utun88` / `nodename nor servname`)!
+        assert_eq!(build_macos_route_delete_args(&utun_route, |_| false), None);
+        assert!(build_macos_utun_fallback_delete_args("utun88", |_| false).is_empty());
+
+        let live_fallback =
+            build_macos_utun_fallback_delete_args("utun88", |iface| iface == "utun88");
+        assert_eq!(live_fallback.len(), 4);
+        for cmd_args in &live_fallback {
+            assert_eq!(cmd_args[5], "-interface");
+            assert_eq!(cmd_args[6], "utun88");
+        }
+
+        // 3. Misrecorded interface name `utun88` in `via_gateway` MUST rewrite to `-interface utun88`
+        //    rather than passing bare `utun88` as a gateway hostname!
+        let misrecorded = RouteSnapshot {
+            dest_cidr: "::/1".to_string(),
+            is_ipv6: true,
+            via_interface: None,
+            via_gateway: Some("utun88".to_string()),
+        };
+        assert_eq!(
+            build_macos_route_delete_args(&misrecorded, |iface| iface == "utun88"),
+            Some(vec![
+                "-n".to_string(),
+                "delete".to_string(),
+                "-inet6".to_string(),
+                "-net".to_string(),
+                "::/1".to_string(),
+                "-interface".to_string(),
+                "utun88".to_string(),
+            ])
+        );
+
+        // 4. Real IPv4 and scoped IPv6 gateway literals pass gateway without `-interface`
+        let v4_gw_route = RouteSnapshot {
+            dest_cidr: "203.0.113.9/32".to_string(),
+            is_ipv6: false,
+            via_interface: None,
+            via_gateway: Some("192.168.1.1".to_string()),
+        };
+        assert_eq!(
+            build_macos_route_delete_args(&v4_gw_route, |_| false),
+            Some(vec![
+                "-n".to_string(),
+                "delete".to_string(),
+                "-inet".to_string(),
+                "-net".to_string(),
+                "203.0.113.9/32".to_string(),
+                "192.168.1.1".to_string(),
+            ])
+        );
+
+        let v6_gw_route = RouteSnapshot {
+            dest_cidr: "2001:db8::9/128".to_string(),
+            is_ipv6: true,
+            via_interface: None,
+            via_gateway: Some("fe80::1%en0".to_string()),
+        };
+        assert_eq!(
+            build_macos_route_delete_args(&v6_gw_route, |iface| iface == "en0"),
+            Some(vec![
+                "-n".to_string(),
+                "delete".to_string(),
+                "-inet6".to_string(),
+                "-net".to_string(),
+                "2001:db8::9/128".to_string(),
+                "fe80::1%en0".to_string(),
+            ])
+        );
+    }
 
     #[test]
     fn test_parse_networksetup_and_windows_reg_proxy_outputs() {
