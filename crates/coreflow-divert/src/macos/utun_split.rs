@@ -17,7 +17,7 @@ use crate::macos::system_proxy::MacSystemProxyBackend;
 use crate::macos::system_proxy::PreApplyServiceHook;
 use crate::stack::{
     DivertTelemetry, NetstackConfig, NetstackControl, ProcessResolverFn, SmoltcpNetstack,
-    is_routable_public_vps_ip,
+    is_routable_public_vps_ip, is_valid_ipv6_gateway_addr, is_virtual_or_tunnel_interface,
 };
 pub use crate::traits::InstalledRoute;
 use crate::{
@@ -199,9 +199,15 @@ impl MacUtunSplitBackend {
             }
         }
 
+        let gw6 = plan
+            .primary_gateway_v6
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty());
+
         // Off-link global IPv6 VPS endpoints MUST route via an IPv6 gateway (never a bare `-interface`
         // route on Ethernet, which breaks NDP resolution).
-        if let Some(gw6) = &plan.primary_gateway_v6 {
+        if let Some(gw6) = gw6 {
             let mut seen = HashSet::new();
             for &v6 in resolved_vps_v6 {
                 if is_routable_public_vps_ip(IpAddr::V6(v6)) && seen.insert(v6) {
@@ -209,7 +215,7 @@ impl MacUtunSplitBackend {
                         dest_cidr: format!("{v6}/128"),
                         is_ipv6: true,
                         via_interface: None,
-                        via_gateway: Some(gw6.clone()),
+                        via_gateway: Some(gw6.to_string()),
                     });
                 }
             }
@@ -230,7 +236,8 @@ impl MacUtunSplitBackend {
             });
         }
 
-        // 3. Capture global IPv4 (`0.0.0.0/1`, `128.0.0.0/1`) and IPv6 (`::/1`, `8000::/1`) via utun
+        // 3. Capture global IPv4 (`0.0.0.0/1`, `128.0.0.0/1`) via utun; only capture global IPv6
+        // (`::/1`, `8000::/1`) when the physical host actually has a usable IPv6 gateway (`gw6.is_some()`).
         for cidr in ["0.0.0.0/1", "128.0.0.0/1"] {
             routes.push(InstalledRoute {
                 dest_cidr: cidr.to_string(),
@@ -239,13 +246,15 @@ impl MacUtunSplitBackend {
                 via_gateway: None,
             });
         }
-        for cidr6 in ["::/1", "8000::/1"] {
-            routes.push(InstalledRoute {
-                dest_cidr: cidr6.to_string(),
-                is_ipv6: true,
-                via_interface: Some(utun_name.to_string()),
-                via_gateway: None,
-            });
+        if gw6.is_some() {
+            for cidr6 in ["::/1", "8000::/1"] {
+                routes.push(InstalledRoute {
+                    dest_cidr: cidr6.to_string(),
+                    is_ipv6: true,
+                    via_interface: Some(utun_name.to_string()),
+                    via_gateway: None,
+                });
+            }
         }
 
         routes
@@ -474,10 +483,13 @@ impl TrafficInterceptor for MacUtunSplitBackend {
         self.stopping.store(false, Ordering::SeqCst);
 
         if plan.primary_gateway_v6.is_none() {
-            plan.primary_gateway_v6 = tokio::task::spawn_blocking(detect_primary_ipv6_gateway)
-                .await
-                .ok()
-                .flatten();
+            let iface_for_v6 = plan.primary_interface.clone();
+            plan.primary_gateway_v6 = tokio::task::spawn_blocking(move || {
+                detect_primary_ipv6_gateway_for_interface(iface_for_v6.as_deref())
+            })
+            .await
+            .ok()
+            .flatten();
         }
 
         self.router.update_plan(&plan);
@@ -729,13 +741,17 @@ impl TrafficInterceptor for MacUtunSplitBackend {
             if self.active_utun.lock().is_none() {
                 return Ok(());
             }
-            let gw6 = tokio::task::spawn_blocking(detect_primary_ipv6_gateway)
-                .await
-                .ok()
-                .flatten();
-            if gw6.is_some() {
-                *self.primary_gateway_v6.lock() = gw6.clone();
-            }
+            let iface_for_v6 = event
+                .new_interface
+                .clone()
+                .or_else(|| self.shared_outbound_iface.read().clone());
+            let gw6 = tokio::task::spawn_blocking(move || {
+                detect_primary_ipv6_gateway_for_interface(iface_for_v6.as_deref())
+            })
+            .await
+            .ok()
+            .flatten();
+            *self.primary_gateway_v6.lock() = gw6.clone();
             let vps_list = self.vps_targets.lock().clone();
             let (v4_list, v6_list) = resolve_host_ips_batch(&vps_list).await;
             let routes_arc = Arc::clone(&self.installed_routes);
@@ -746,7 +762,7 @@ impl TrafficInterceptor for MacUtunSplitBackend {
                 .clone()
                 .or_else(|| self.primary_gateway.lock().clone());
             let new_iface = event.new_interface.clone();
-            let effective_gw6 = gw6.or_else(|| self.primary_gateway_v6.lock().clone());
+            let effective_gw6 = gw6;
 
             let newly_dns = tokio::task::spawn_blocking(move || {
                 // Collect ALL existing gateway routes so pre-existing `/32` & `/128` routes are
@@ -996,38 +1012,150 @@ pub fn compute_macos_vps_route_diff(
     (to_upsert, to_remove)
 }
 
-/// Detects the current macOS default IPv6 gateway via `/sbin/route -n get -inet6 default`.
-pub fn detect_primary_ipv6_gateway() -> Option<String> {
-    #[cfg(target_os = "macos")]
+/// Parses `/sbin/route -n get -inet6 [-ifscope <iface>] default` stdout and returns the gateway
+/// string iff:
+/// - `interface:` (and any `%zone` suffix on `gateway:`) is a physical non-tunnel interface
+///   matching `expected_iface` (when supplied),
+/// - `flags:` (when `<...>` flags are present) includes `GATEWAY`, and
+/// - `gateway:` parses as a valid non-tunnel router `Ipv6Addr` (rejecting macOS Continuity's
+///   `fe80::%utun0`, bare all-zero-IID `fe80::`, ULA `fc00::/7`, loopback, and unspecified).
+pub fn parse_macos_route_get_ipv6_gateway(
+    text: &str,
+    expected_iface: Option<&str>,
+) -> Option<String> {
+    let expected = expected_iface.map(str::trim).filter(|s| !s.is_empty());
+    if expected.is_some_and(is_virtual_or_tunnel_interface) {
+        return None;
+    }
+
+    let mut gateway_raw: Option<&str> = None;
+    let mut route_iface: Option<&str> = None;
+    let mut flags_raw: Option<&str> = None;
+
+    for line in text.lines() {
+        let trimmed = line.trim();
+        if let Some(gw) = trimmed.strip_prefix("gateway:") {
+            gateway_raw = Some(gw.trim());
+        } else if let Some(iface) = trimmed.strip_prefix("interface:") {
+            route_iface = Some(iface.trim());
+        } else if let Some(fl) = trimmed.strip_prefix("flags:") {
+            flags_raw = Some(fl.trim());
+        }
+    }
+
+    if let Some(fl) = flags_raw
+        && fl.contains('<')
+        && !fl.contains("GATEWAY")
     {
-        let out = Command::new("/sbin/route")
-            .args(["-n", "get", "-inet6", "default"])
-            .output()
-            .ok()?;
-        if !out.status.success() {
+        return None;
+    }
+
+    if let Some(iface) = route_iface {
+        if iface.is_empty() || is_virtual_or_tunnel_interface(iface) {
             return None;
         }
-        let text = String::from_utf8_lossy(&out.stdout);
-        for line in text.lines() {
-            let trimmed = line.trim();
-            if let Some(gw) = trimmed.strip_prefix("gateway:") {
-                let gw = gw.trim();
-                if gw.is_empty() || gw.starts_with("link#") {
-                    return None;
-                }
-                // Strip optional zone ID (`%en0`) only for validation, preserve original for `route`
-                let addr_part = gw.split('%').next().unwrap_or(gw);
-                if addr_part.parse::<Ipv6Addr>().is_ok() {
-                    return Some(gw.to_string());
-                }
-            }
+        if let Some(exp) = expected
+            && !iface.eq_ignore_ascii_case(exp)
+        {
+            return None;
         }
-        None
+    } else if expected.is_some() {
+        return None;
+    }
+
+    let gw = gateway_raw?;
+    if gw.is_empty() || gw.starts_with("link#") {
+        return None;
+    }
+
+    let (addr_part, zone_opt) = match gw.split_once('%') {
+        Some((a, z)) => (a, Some(z)),
+        None => (gw, None),
+    };
+    if let Some(zone) = zone_opt {
+        if zone.is_empty() || is_virtual_or_tunnel_interface(zone) {
+            return None;
+        }
+        if let Some(exp) = expected
+            && !zone.eq_ignore_ascii_case(exp)
+        {
+            return None;
+        }
+        if let Some(iface) = route_iface
+            && !zone.eq_ignore_ascii_case(iface)
+        {
+            return None;
+        }
+    }
+
+    let v6 = addr_part.parse::<Ipv6Addr>().ok()?;
+    if !is_valid_ipv6_gateway_addr(v6) {
+        return None;
+    }
+    Some(gw.to_string())
+}
+
+/// Detects the current macOS default IPv6 gateway scoped to `primary_iface` (or the active default
+/// physical interface), requiring that the physical interface also holds at least one Global Unicast
+/// IPv6 address (`2000::/3`).
+pub fn detect_primary_ipv6_gateway_for_interface(primary_iface: Option<&str>) -> Option<String> {
+    #[cfg(target_os = "macos")]
+    {
+        let interfaces = crate::macos::enumerate_active_interfaces();
+        detect_primary_ipv6_gateway_with_snapshots(primary_iface, &interfaces)
     }
     #[cfg(not(target_os = "macos"))]
     {
+        let _ = primary_iface;
         None
     }
+}
+
+#[cfg(target_os = "macos")]
+pub(crate) fn detect_primary_ipv6_gateway_with_snapshots(
+    primary_iface: Option<&str>,
+    interfaces: &[crate::macos::InterfaceAddressSnapshot],
+) -> Option<String> {
+    let phys_iface = match primary_iface.map(str::trim).filter(|s| !s.is_empty()) {
+        Some(iface) if !is_virtual_or_tunnel_interface(iface) => iface.to_string(),
+        Some(_) => return None,
+        None => crate::macos::wifi_env::resolve_macos_primary_physical_interface(interfaces)?,
+    };
+
+    if !crate::stack::interface_has_global_unicast_ipv6(interfaces, Some(&phys_iface)) {
+        return None;
+    }
+
+    if let Ok(out) = Command::new("/sbin/route")
+        .args(["-n", "get", "-inet6", "-ifscope", &phys_iface, "default"])
+        .output()
+        && out.status.success()
+    {
+        let text = String::from_utf8_lossy(&out.stdout);
+        if let Some(gw6) = parse_macos_route_get_ipv6_gateway(&text, Some(&phys_iface)) {
+            return Some(gw6);
+        }
+    }
+
+    if let Ok(out) = Command::new("/sbin/route")
+        .args(["-n", "get", "-inet6", "default"])
+        .output()
+        && out.status.success()
+    {
+        let text = String::from_utf8_lossy(&out.stdout);
+        if let Some(gw6) = parse_macos_route_get_ipv6_gateway(&text, Some(&phys_iface)) {
+            return Some(gw6);
+        }
+    }
+
+    None
+}
+
+/// Detects the current macOS default IPv6 gateway on the primary physical interface.
+/// Returns `None` on IPv4-only / link-local-only / ULA-only networks (even when Continuity installs
+/// `default fe80::%utun0 UGcIg utun0`).
+pub fn detect_primary_ipv6_gateway() -> Option<String> {
+    detect_primary_ipv6_gateway_for_interface(None)
 }
 
 #[cfg(target_os = "macos")]
@@ -1306,7 +1434,8 @@ mod tests {
                 .any(|r| r.dest_cidr == "8000::/1" && r.is_ipv6)
         );
 
-        // Without an IPv6 gateway, never emit a bare `-interface` route for global IPv6 VPS endpoints
+        // Without an IPv6 gateway, never emit global IPv6 TUN split routes (`::/1`, `8000::/1`)
+        // or a bare `-interface` route for global IPv6 VPS endpoints
         let mut plan_no_v6_gw = plan;
         plan_no_v6_gw.primary_gateway_v6 = None;
         let routes_no_v6 = MacUtunSplitBackend::compute_dual_stack_routes("utun88", &plan_no_v6_gw);
@@ -1315,6 +1444,13 @@ mod tests {
                 .iter()
                 .any(|r| r.dest_cidr == "2001:db8::99/128"),
             "global IPv6 VPS route must not fall back to bare -interface without IPv6 gateway"
+        );
+        assert!(
+            !routes_no_v6
+                .iter()
+                .any(|r| r.is_ipv6
+                    && matches!(r.dest_cidr.as_str(), "::/1" | "8000::/1" | "2000::/3")),
+            "global IPv6 TUN split routes must be omitted when primary_gateway_v6 is None"
         );
     }
 }

@@ -1534,3 +1534,327 @@ async fn test_smoltcp_dns_hijack_sentinel_tunnels_over_socks5_and_live_bypass_pi
     dns_udp_task.abort();
     echo_task.abort();
 }
+
+fn synth_raw_tcp_ip_packet(
+    src: SocketAddr,
+    dst: SocketAddr,
+    seq_num: u32,
+    ack_num: Option<u32>,
+    control: smoltcp::wire::TcpControl,
+    psh: bool,
+    payload: &[u8],
+) -> Vec<u8> {
+    use smoltcp::phy::ChecksumCapabilities;
+    use smoltcp::wire::{
+        IpProtocol, Ipv4Packet, Ipv4Repr, Ipv6Packet, Ipv6Repr, TcpPacket, TcpRepr, TcpSeqNumber,
+    };
+
+    let checksum_caps = ChecksumCapabilities::default();
+    let tcp_repr = TcpRepr {
+        src_port: src.port(),
+        dst_port: dst.port(),
+        control,
+        seq_number: TcpSeqNumber(seq_num as i32),
+        ack_number: ack_num.map(|a| TcpSeqNumber(a as i32)),
+        window_len: 65535,
+        window_scale: None,
+        max_seg_size: None,
+        sack_permitted: false,
+        sack_ranges: [None, None, None],
+        timestamp: None,
+        payload,
+    };
+    let tcp_len = tcp_repr.buffer_len();
+
+    match (src.ip(), dst.ip()) {
+        (IpAddr::V4(sv4), IpAddr::V4(dv4)) => {
+            let ip_repr = Ipv4Repr {
+                src_addr: sv4,
+                dst_addr: dv4,
+                next_header: IpProtocol::Tcp,
+                payload_len: tcp_len,
+                hop_limit: 64,
+            };
+            let mut buf = vec![0u8; ip_repr.buffer_len() + tcp_len];
+            let mut ip_pkt = Ipv4Packet::new_unchecked(&mut buf);
+            ip_repr.emit(&mut ip_pkt, &checksum_caps);
+            let mut tcp_pkt = TcpPacket::new_unchecked(ip_pkt.payload_mut());
+            tcp_repr.emit(
+                &mut tcp_pkt,
+                &IpAddress::Ipv4(sv4),
+                &IpAddress::Ipv4(dv4),
+                &checksum_caps,
+            );
+            if psh {
+                tcp_pkt.set_psh(true);
+                tcp_pkt.fill_checksum(&IpAddress::Ipv4(sv4), &IpAddress::Ipv4(dv4));
+            }
+            buf
+        }
+        (IpAddr::V6(sv6), IpAddr::V6(dv6)) => {
+            let ip_repr = Ipv6Repr {
+                src_addr: sv6,
+                dst_addr: dv6,
+                next_header: IpProtocol::Tcp,
+                payload_len: tcp_len,
+                hop_limit: 64,
+            };
+            let mut buf = vec![0u8; ip_repr.buffer_len() + tcp_len];
+            let mut ip_pkt = Ipv6Packet::new_unchecked(&mut buf);
+            ip_repr.emit(&mut ip_pkt);
+            let mut tcp_pkt = TcpPacket::new_unchecked(ip_pkt.payload_mut());
+            tcp_repr.emit(
+                &mut tcp_pkt,
+                &IpAddress::Ipv6(sv6),
+                &IpAddress::Ipv6(dv6),
+                &checksum_caps,
+            );
+            if psh {
+                tcp_pkt.set_psh(true);
+                tcp_pkt.fill_checksum(&IpAddress::Ipv6(sv6), &IpAddress::Ipv6(dv6));
+            }
+            buf
+        }
+        _ => unreachable!("mismatched IP versions"),
+    }
+}
+
+#[tokio::test]
+async fn test_smoltcp_unknown_midstream_tcp_emits_immediate_valid_rst_v4_and_v6() {
+    use smoltcp::wire::{
+        IpListenEndpoint, Ipv4Packet, Ipv6Packet, TcpControl, TcpPacket, TcpSeqNumber,
+    };
+    use std::net::Ipv6Addr;
+
+    let router = Arc::new(ProcessFlowRouter::new());
+    router.update_plan(&InterceptionPlan {
+        mode: EngineMode::UtunSplit,
+        app_whitelist_only: true,
+        ..Default::default()
+    });
+    let resolver: ProcessResolverFn = Arc::new(|_, _| None);
+    let telemetry = DivertTelemetry::new();
+    let netstack = SmoltcpNetstack::new(
+        NetstackConfig::default(),
+        router,
+        resolver,
+        Arc::clone(&telemetry),
+    );
+
+    let (to_stack_tx, to_stack_rx) = mpsc::channel::<Vec<u8>>(64);
+    let (from_stack_tx, mut from_stack_rx) = mpsc::channel::<Vec<u8>>(64);
+    let stack_task = tokio::spawn(netstack.run_loop(to_stack_rx, from_stack_tx));
+
+    // 1. IPv4 unknown mid-stream `PSH+ACK` (reproducing pre-TUN WeChat `192.168.1.24:56422 -> 14.116.242.216:80`)
+    let v4_client = IpAddr::V4(Ipv4Addr::new(192, 168, 1, 24));
+    let v4_server = IpAddr::V4(Ipv4Addr::new(14, 116, 242, 216));
+    let psh_ack_v4 = synth_raw_tcp_ip_packet(
+        SocketAddr::new(v4_client, 56422),
+        SocketAddr::new(v4_server, 80),
+        0x1122_3344,
+        Some(0x5566_7788),
+        TcpControl::None,
+        true,
+        b"POST /mmtls/00000001 HTTP/1.1\r\nHost: short.weixin.qq.com\r\n\r\n",
+    );
+    to_stack_tx.send(psh_ack_v4).await.unwrap();
+
+    let rst_v4_raw = tokio::time::timeout(Duration::from_millis(500), from_stack_rx.recv())
+        .await
+        .expect("expected immediate IPv4 TCP RST for unknown mid-stream PSH+ACK")
+        .unwrap();
+    let ip4 = Ipv4Packet::new_checked(&rst_v4_raw).expect("valid IPv4 packet");
+    assert!(ip4.verify_checksum(), "IPv4 header checksum must be valid");
+    assert_eq!(ip4.src_addr(), Ipv4Addr::new(14, 116, 242, 216));
+    assert_eq!(ip4.dst_addr(), Ipv4Addr::new(192, 168, 1, 24));
+    let tcp4 = TcpPacket::new_checked(ip4.payload()).expect("valid TCP segment");
+    assert!(
+        tcp4.verify_checksum(
+            &IpAddress::Ipv4(ip4.src_addr()),
+            &IpAddress::Ipv4(ip4.dst_addr()),
+        ),
+        "IPv4 TCP checksum must be valid"
+    );
+    assert_eq!(tcp4.src_port(), 80);
+    assert_eq!(tcp4.dst_port(), 56422);
+    assert!(tcp4.rst(), "RST flag must be set");
+    assert!(
+        !tcp4.ack(),
+        "ACK flag must be clear when replying to ACKed mid-stream segment"
+    );
+    assert_eq!(tcp4.seq_number(), TcpSeqNumber(0x5566_7788u32 as i32));
+
+    // 2. IPv6 unknown mid-stream `PSH+ACK` (`[2001:db8::24]:56423 -> [2606:4700:4700::1111]:443`)
+    let v6_client: Ipv6Addr = "2001:db8::24".parse().unwrap();
+    let v6_server: Ipv6Addr = "2606:4700:4700::1111".parse().unwrap();
+    let psh_ack_v6 = synth_raw_tcp_ip_packet(
+        SocketAddr::new(IpAddr::V6(v6_client), 56423),
+        SocketAddr::new(IpAddr::V6(v6_server), 443),
+        0x2233_4455,
+        Some(0x99AA_BBCC),
+        TcpControl::None,
+        true,
+        b"\x17\x03\x03\x00\x05hello",
+    );
+    to_stack_tx.send(psh_ack_v6).await.unwrap();
+
+    let rst_v6_raw = tokio::time::timeout(Duration::from_millis(500), from_stack_rx.recv())
+        .await
+        .expect("expected immediate IPv6 TCP RST for unknown mid-stream PSH+ACK")
+        .unwrap();
+    let ip6 = Ipv6Packet::new_checked(&rst_v6_raw).expect("valid IPv6 packet");
+    assert_eq!(ip6.src_addr(), v6_server);
+    assert_eq!(ip6.dst_addr(), v6_client);
+    let tcp6 = TcpPacket::new_checked(ip6.payload()).expect("valid IPv6 TCP segment");
+    assert!(
+        tcp6.verify_checksum(
+            &IpAddress::Ipv6(ip6.src_addr()),
+            &IpAddress::Ipv6(ip6.dst_addr()),
+        ),
+        "IPv6 TCP checksum must be valid"
+    );
+    assert_eq!(tcp6.src_port(), 443);
+    assert_eq!(tcp6.dst_port(), 56423);
+    assert!(tcp6.rst(), "RST flag must be set");
+    assert!(!tcp6.ack(), "ACK flag must be clear");
+    assert_eq!(tcp6.seq_number(), TcpSeqNumber(0x99AA_BBCCu32 as i32));
+
+    // 3. Non-ACK unknown segment (`ACK` flag clear, 12-byte payload) -> `RST|ACK`, `seq = 0`, `ack = seq + len`
+    let no_ack_pkt = synth_raw_tcp_ip_packet(
+        SocketAddr::new(v4_client, 56424),
+        SocketAddr::new(v4_server, 80),
+        0x0102_0304,
+        None,
+        TcpControl::None,
+        true,
+        b"twelve-bytes",
+    );
+    to_stack_tx.send(no_ack_pkt).await.unwrap();
+    let rst_ack_raw = tokio::time::timeout(Duration::from_millis(500), from_stack_rx.recv())
+        .await
+        .expect("expected RST|ACK for non-ACK unknown TCP segment")
+        .unwrap();
+    let ip4_noack = Ipv4Packet::new_checked(&rst_ack_raw).unwrap();
+    let tcp4_noack = TcpPacket::new_checked(ip4_noack.payload()).unwrap();
+    assert!(tcp4_noack.verify_checksum(
+        &IpAddress::Ipv4(ip4_noack.src_addr()),
+        &IpAddress::Ipv4(ip4_noack.dst_addr()),
+    ));
+    assert!(tcp4_noack.rst() && tcp4_noack.ack());
+    assert_eq!(tcp4_noack.seq_number(), TcpSeqNumber(0));
+    assert_eq!(tcp4_noack.ack_number(), TcpSeqNumber(0x0102_0304 + 12));
+
+    // 4. Incoming unknown `RST` MUST NOT trigger a reply `RST` (preventing RST storms)
+    let incoming_rst = synth_raw_tcp_ip_packet(
+        SocketAddr::new(v4_client, 56425),
+        SocketAddr::new(v4_server, 80),
+        0x4455_6677,
+        None,
+        TcpControl::Rst,
+        false,
+        &[],
+    );
+    to_stack_tx.send(incoming_rst).await.unwrap();
+    assert!(
+        tokio::time::timeout(Duration::from_millis(120), from_stack_rx.recv())
+            .await
+            .is_err(),
+        "unknown incoming RST must be dropped without replying RST"
+    );
+
+    // 5. Real `smoltcp` TCP state-machine verification: establish a pre-TUN socket against an old
+    // peer first, then cut over its outbound `PSH+ACK` into `SmoltcpNetstack` and confirm the
+    // client socket immediately transitions `Established -> Closed`!
+    let epoch = StdInstant::now();
+    let mut cli_dev = VirtualIpDevice::new(1500);
+    let mut cli_cfg = IfaceConfig::new(HardwareAddress::Ip);
+    cli_cfg.random_seed = 0xCAFE_1234;
+    let mut cli_iface = Interface::new(cli_cfg, &mut cli_dev, SmolInstant::from_millis(0));
+    cli_iface.update_ip_addrs(|a| {
+        let _ = a.push(IpCidr::new(IpAddress::v4(192, 168, 1, 24), 24));
+    });
+    let _ = cli_iface
+        .routes_mut()
+        .add_default_ipv4_route(Ipv4Address::new(192, 168, 1, 1));
+    let mut cli_sockets = SocketSet::new(vec![]);
+    let cli_h = cli_sockets.add(tcp::Socket::new(
+        tcp::SocketBuffer::new(vec![0u8; 8192]),
+        tcp::SocketBuffer::new(vec![0u8; 8192]),
+    ));
+
+    let mut srv_dev = VirtualIpDevice::new(1500);
+    let mut srv_cfg = IfaceConfig::new(HardwareAddress::Ip);
+    srv_cfg.random_seed = 0xBEEF_5678;
+    let mut srv_iface = Interface::new(srv_cfg, &mut srv_dev, SmolInstant::from_millis(0));
+    srv_iface.set_any_ip(true);
+    srv_iface.update_ip_addrs(|a| {
+        let _ = a.push(IpCidr::new(IpAddress::v4(14, 116, 242, 216), 32));
+    });
+    let _ = srv_iface
+        .routes_mut()
+        .add_default_ipv4_route(Ipv4Address::new(14, 116, 242, 216));
+    let mut srv_sockets = SocketSet::new(vec![]);
+    let srv_h = srv_sockets.add(tcp::Socket::new(
+        tcp::SocketBuffer::new(vec![0u8; 8192]),
+        tcp::SocketBuffer::new(vec![0u8; 8192]),
+    ));
+    srv_sockets
+        .get_mut::<tcp::Socket>(srv_h)
+        .listen(IpListenEndpoint {
+            addr: Some(IpAddress::v4(14, 116, 242, 216)),
+            port: 80,
+        })
+        .unwrap();
+    cli_sockets
+        .get_mut::<tcp::Socket>(cli_h)
+        .connect(
+            cli_iface.context(),
+            IpEndpoint::new(IpAddress::v4(14, 116, 242, 216), 80),
+            56499,
+        )
+        .unwrap();
+
+    for _ in 0..8 {
+        let now = SmolInstant::from_millis(epoch.elapsed().as_millis() as i64);
+        cli_iface.poll(now, &mut cli_dev, &mut cli_sockets);
+        while let Some(p) = cli_dev.tx_queue.pop_front() {
+            srv_dev.rx_queue.push_back(p);
+        }
+        srv_iface.poll(now, &mut srv_dev, &mut srv_sockets);
+        while let Some(p) = srv_dev.tx_queue.pop_front() {
+            cli_dev.rx_queue.push_back(p);
+        }
+    }
+    assert_eq!(
+        cli_sockets.get::<tcp::Socket>(cli_h).state(),
+        tcp::State::Established,
+        "pre-TUN client socket should be Established before TUN cutover"
+    );
+
+    // Now simulate TUN starting: client writes payload on the pre-TUN socket, and its `PSH+ACK`
+    // enters `SmoltcpNetstack` instead of the physical gateway!
+    cli_sockets
+        .get_mut::<tcp::Socket>(cli_h)
+        .send_slice(b"wechat-keepalive")
+        .unwrap();
+    let now_send = SmolInstant::from_millis(epoch.elapsed().as_millis() as i64);
+    cli_iface.poll(now_send, &mut cli_dev, &mut cli_sockets);
+    while let Some(pkt) = cli_dev.tx_queue.pop_front() {
+        to_stack_tx.send(pkt).await.unwrap();
+    }
+
+    let rst_reply = tokio::time::timeout(Duration::from_millis(500), from_stack_rx.recv())
+        .await
+        .expect("expected immediate RST from SmoltcpNetstack for pre-TUN Established socket")
+        .unwrap();
+    cli_dev.rx_queue.push_back(rst_reply);
+    let now_rx = SmolInstant::from_millis(epoch.elapsed().as_millis() as i64);
+    cli_iface.poll(now_rx, &mut cli_dev, &mut cli_sockets);
+    assert_eq!(
+        cli_sockets.get::<tcp::Socket>(cli_h).state(),
+        tcp::State::Closed,
+        "client TCP state machine must accept synthesized RST and immediately close stale pre-TUN socket"
+    );
+
+    stack_task.abort();
+}

@@ -735,3 +735,278 @@ async fn test_split_backends_reload_rules_and_update_bypass_pids_in_place() {
         FlowAction::Block
     );
 }
+
+#[test]
+fn test_ipv6_connectivity_detection_rejects_utun0_link_local_and_ula() {
+    use coreflow_divert::linux::{parse_linux_ip6_default_routes, parse_linux_proc_net_ipv6_route};
+    use coreflow_divert::macos::{
+        InterfaceAddressSnapshot, detect_primary_ipv6_gateway_for_interface,
+        parse_macos_route_get_ipv6_gateway,
+    };
+    use coreflow_divert::windows::detect_windows_primary_ipv6_gateway_for_interface;
+    use coreflow_divert::windows::win_net::parse_windows_netsh_ipv6_default_route;
+
+    // 1. macOS Continuity dummy IPv6 route (`default fe80::%utun0 UGcIg utun0`) MUST be rejected!
+    let macos_continuity_route = "\
+   route to: default
+destination: default
+       mask: default
+    gateway: fe80::%utun0
+  interface: utun0
+      flags: <UP,GATEWAY,DONE,CLONING,IFSCOPE>
+";
+    assert_eq!(
+        parse_macos_route_get_ipv6_gateway(macos_continuity_route, None),
+        None,
+        "macOS Continuity fe80::%utun0 route must never be treated as a physical IPv6 gateway"
+    );
+
+    // Every virtual/tunnel/link-only interface in `interface:` or `%zone` must be rejected
+    for virt_if in [
+        "utun0",
+        "utun88",
+        "tun0",
+        "tap0",
+        "ipsec0",
+        "gif0",
+        "stf0",
+        "awdl0",
+        "llw0",
+        "bridge0",
+        "lo0",
+        "veth0",
+        "CoreFlowTun",
+        "MihomoTun",
+        "wintun0",
+    ] {
+        assert!(
+            is_virtual_or_tunnel_interface(virt_if),
+            "expected {virt_if} to be classified as virtual/tunnel"
+        );
+        let sample =
+            format!("gateway: fe80::1%{virt_if}\ninterface: {virt_if}\nflags: <UP,GATEWAY,DONE>\n");
+        assert_eq!(parse_macos_route_get_ipv6_gateway(&sample, None), None);
+    }
+
+    // Legitimate physical interface names (including Windows "Local Area Connection") must NOT be rejected
+    for phys_if in [
+        "en0",
+        "en1",
+        "eth0",
+        "wlan0",
+        "Wi-Fi",
+        "Ethernet",
+        "Local Area Connection",
+    ] {
+        assert!(
+            !is_virtual_or_tunnel_interface(phys_if),
+            "expected {phys_if} to be accepted as physical interface"
+        );
+    }
+
+    // Bare all-zero-IID `fe80::%en0`, ULA `fc00::1%en0`, and interface mismatch must be rejected
+    let bare_fe80_en0 = "gateway: fe80::%en0\ninterface: en0\nflags: <UP,GATEWAY,DONE>\n";
+    assert_eq!(
+        parse_macos_route_get_ipv6_gateway(bare_fe80_en0, Some("en0")),
+        None
+    );
+    let ula_gw_en0 = "gateway: fdfe:dcba:9876::1%en0\ninterface: en0\nflags: <UP,GATEWAY,DONE>\n";
+    assert_eq!(
+        parse_macos_route_get_ipv6_gateway(ula_gw_en0, Some("en0")),
+        None
+    );
+    let valid_en0 =
+        "gateway: fe80::1%en0\ninterface: en0\nflags: <UP,GATEWAY,DONE,STATIC,IFSCOPE>\n";
+    assert_eq!(
+        parse_macos_route_get_ipv6_gateway(valid_en0, Some("en1")),
+        None
+    );
+    assert_eq!(
+        parse_macos_route_get_ipv6_gateway(valid_en0, Some("en0")).as_deref(),
+        Some("fe80::1%en0")
+    );
+
+    // 2. Windows `netsh` & Linux `/proc/net/ipv6_route` + `ip -6 route` parsers reject virtual/ULA/fe80::
+    let win_sample = "\
+No  Manual    1    ::/0   18  fe80::%utun0
+No  Manual    2    ::/0   19  fdfe:dcba:9876::1
+No  Manual    5    ::/0   MihomoTun  fe80::1
+No  Autoconf  256  ::/0   12  fe80::21a:2bff:fe3c:4d5e%12
+";
+    assert_eq!(
+        parse_windows_netsh_ipv6_default_route(win_sample),
+        Some(("12".to_string(), "fe80::21a:2bff:fe3c:4d5e".to_string()))
+    );
+
+    let linux_proc_v6 = "\
+00000000000000000000000000000000 00 00000000000000000000000000000000 00 fe800000000000000000000000000000 00000001 00000001 00000000 00000003 utun0
+00000000000000000000000000000000 00 00000000000000000000000000000000 00 fdfedcba987600000000000000000001 00000002 00000001 00000000 00000003 eth0
+00000000000000000000000000000000 00 00000000000000000000000000000000 00 fe800000000000000000000000000001 00000005 00000001 00000000 00000003 veth0
+00000000000000000000000000000000 00 00000000000000000000000000000000 00 fe800000000000000000000000000001 00000064 00000001 00000000 00000003 eth0
+";
+    assert_eq!(
+        parse_linux_proc_net_ipv6_route(linux_proc_v6),
+        Some(("eth0".to_string(), "fe80::1".to_string()))
+    );
+    let linux_ip6_cmd = "\
+default via fe80:: dev utun0 metric 1024
+default via fe80::1 dev MihomoTun metric 10
+default via fdfe:dcba:9876::1 dev eth0 metric 20
+default via fe80::1 dev eth0 proto ra metric 100
+";
+    assert_eq!(
+        parse_linux_ip6_default_routes(linux_ip6_cmd),
+        vec![("eth0".to_string(), "fe80::1".to_string())]
+    );
+
+    // 3. Global Unicast IPv6 (`2000::/3`) requirement on physical interface snapshots
+    let snapshots = vec![
+        InterfaceAddressSnapshot {
+            name: "en0".to_string(),
+            ipv4: vec!["192.168.1.24".to_string()],
+            ipv6: vec![
+                "fe80::1234%en0".to_string(),
+                "fd12:3456:789a::24".to_string(),
+            ],
+        },
+        InterfaceAddressSnapshot {
+            name: "utun88".to_string(),
+            ipv4: vec!["172.19.0.1".to_string()],
+            ipv6: vec!["2001:db8::1".to_string()],
+        },
+    ];
+    assert!(
+        !interface_has_global_unicast_ipv6(&snapshots, Some("en0")),
+        "link-local fe80::/10 and ULA fc00::/7 must NOT count as usable global unicast IPv6"
+    );
+    assert!(
+        !interface_has_global_unicast_ipv6(&snapshots, None),
+        "virtual utun88 GUA must NOT satisfy physical host global IPv6 check"
+    );
+
+    let dual_stack_snapshots = vec![InterfaceAddressSnapshot {
+        name: "en0".to_string(),
+        ipv4: vec!["192.168.1.24".to_string()],
+        ipv6: vec!["240e:390:1234::88".to_string()],
+    }];
+    assert!(interface_has_global_unicast_ipv6(
+        &dual_stack_snapshots,
+        Some("en0")
+    ));
+
+    // 4. Live host verification: virtual/nonexistent interfaces ALWAYS return false/None, and any
+    // IPv4-only host without a 2000::/3 physical address MUST return None / false!
+    assert!(!host_has_usable_ipv6(Some("utun0")));
+    assert!(!host_has_usable_ipv6(Some("CoreFlowTun")));
+    assert!(!host_has_usable_ipv6(Some("MihomoTun")));
+    assert!(!host_has_usable_ipv6(Some("nonexistent_phys99")));
+    assert_eq!(
+        detect_primary_ipv6_gateway_for_interface(Some("utun0")),
+        None
+    );
+    assert_eq!(
+        detect_windows_primary_ipv6_gateway_for_interface(Some("CoreFlowTun")),
+        None
+    );
+    assert_eq!(
+        coreflow_divert::linux::detect_linux_primary_ipv6_gateway_for_interface(Some("tun0")),
+        None
+    );
+
+    let live_ifaces = coreflow_divert::macos::enumerate_active_interfaces();
+    if !interface_has_global_unicast_ipv6(&live_ifaces, None) {
+        assert_eq!(
+            coreflow_divert::macos::detect_primary_ipv6_gateway(),
+            None,
+            "IPv4-only host without 2000::/3 GUA must return None for detect_primary_ipv6_gateway()"
+        );
+        assert!(
+            !host_has_usable_ipv6(None),
+            "IPv4-only host without 2000::/3 GUA must return false for host_has_usable_ipv6(None)"
+        );
+    }
+}
+
+#[test]
+fn test_split_backends_omit_ipv6_tun_routes_when_primary_gateway_v6_is_none() {
+    use coreflow_divert::linux::LinuxTunSplitBackend;
+    use coreflow_divert::macos::MacUtunSplitBackend;
+    use coreflow_divert::windows::WinTunSplitBackend;
+
+    let plan_v4_only = InterceptionPlan {
+        mode: EngineMode::UtunSplit,
+        primary_interface: Some("en0".to_string()),
+        primary_gateway: Some("192.168.1.1".to_string()),
+        primary_gateway_v6: None,
+        vps_server_ips: vec![
+            "203.0.113.88".to_string(),
+            "2606:4700:4700::1111".to_string(),
+        ],
+        ..Default::default()
+    };
+
+    // 1. macOS `MacUtunSplitBackend`
+    let mac_routes = MacUtunSplitBackend::compute_dual_stack_routes("utun88", &plan_v4_only);
+    assert!(
+        mac_routes
+            .iter()
+            .any(|r| r.dest_cidr == "0.0.0.0/1" && !r.is_ipv6)
+    );
+    assert!(
+        mac_routes
+            .iter()
+            .any(|r| r.dest_cidr == "128.0.0.0/1" && !r.is_ipv6)
+    );
+    assert!(
+        mac_routes
+            .iter()
+            .any(|r| r.dest_cidr == "203.0.113.88/32" && !r.is_ipv6)
+    );
+    assert!(
+        !mac_routes.iter().any(|r| {
+            r.via_interface.as_deref() == Some("utun88") && r.is_ipv6
+                || matches!(r.dest_cidr.as_str(), "::/1" | "8000::/1" | "2000::/3")
+        }),
+        "macOS utun must NOT install global IPv6 split routes when primary_gateway_v6 is None"
+    );
+
+    // 2. Windows `WinTunSplitBackend`
+    let win_cmds = WinTunSplitBackend::build_windows_route_commands("CoreFlowTun", &plan_v4_only);
+    assert!(
+        win_cmds
+            .iter()
+            .any(|(add, _)| add.contains(&"0.0.0.0/1".to_string()))
+    );
+    assert!(
+        win_cmds
+            .iter()
+            .any(|(add, _)| add.contains(&"128.0.0.0/1".to_string()))
+    );
+    assert!(
+        !win_cmds.iter().any(|(add, _)| {
+            add.iter()
+                .any(|arg| matches!(arg.as_str(), "::/1" | "8000::/1" | "2000::/3"))
+        }),
+        "Windows Wintun must NOT install global IPv6 split routes when primary_gateway_v6 is None"
+    );
+
+    // 3. Linux `LinuxTunSplitBackend`
+    let linux_cmds = LinuxTunSplitBackend::build_linux_route_commands("cftun0", &plan_v4_only);
+    assert!(
+        linux_cmds
+            .iter()
+            .any(|(add, _)| add.contains(&"0.0.0.0/1".to_string()))
+    );
+    assert!(
+        linux_cmds
+            .iter()
+            .any(|(add, _)| add.contains(&"128.0.0.0/1".to_string()))
+    );
+    assert!(
+        !linux_cmds.iter().any(|(add, _)| {
+            add.iter()
+                .any(|arg| matches!(arg.as_str(), "::/1" | "8000::/1" | "2000::/3"))
+        }),
+        "Linux TUN must NOT install global IPv6 split routes when primary_gateway_v6 is None"
+    );
+}

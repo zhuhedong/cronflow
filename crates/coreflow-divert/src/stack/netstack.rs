@@ -19,9 +19,10 @@ use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio::sync::{mpsc, oneshot, watch};
 
 use crate::stack::{
-    PacketFiveTuple, Socks5UdpAssociation, build_tcp_rst_ip_packet, build_udp_ip_packet,
+    PacketFiveTuple, Socks5UdpAssociation, TCP_FLAG_ACK, TCP_FLAG_FIN, TCP_FLAG_RST, TCP_FLAG_SYN,
+    build_tcp_rst_ip_packet, build_tcp_rst_ip_packet_with_seq_ack, build_udp_ip_packet,
     dial_direct_bound_tcp, dial_direct_bound_udp, dial_socks5_tcp, extract_stream_hostname,
-    is_routable_public_vps_ip, is_tun_or_fake_ip_addr, parse_ip_five_tuple, parse_tcp_syn_with_seq,
+    is_routable_public_vps_ip, is_tun_or_fake_ip_addr, parse_tcp_header, parse_tcp_syn_with_seq,
     parse_udp_datagram,
 };
 use crate::{DivertError, FlowAction, ProcessFlowRouter};
@@ -1099,11 +1100,47 @@ impl SmoltcpNetstack {
                     shutdown_rx.clone(),
                 );
             }
-        } else if let Some(tuple) = parse_ip_five_tuple(&packet)
-            && tuple.protocol == 6
-            && let Some(&handle) = self.active_tcp_tuples.get(&tuple)
-        {
-            self.dirty_handles.insert(handle);
+        } else if let Some(tcp_hdr) = parse_tcp_header(&packet) {
+            if let Some(&handle) = self.active_tcp_tuples.get(&tcp_hdr.tuple) {
+                self.dirty_handles.insert(handle);
+            } else {
+                // Unknown TCP flow with no active entry in `tcp_sessions` (e.g. a pre-TUN socket
+                // such as WeChat's keepalive/request `ACK` or `PSH+ACK` opened before TUN started).
+                // Never reply `RST` to an incoming `RST`; for non-`SYN` / non-`RST` segments,
+                // emit an immediate RFC 793 TCP `RST` back to TUN so the app reconnects in <1ms!
+                if (tcp_hdr.flags & TCP_FLAG_RST) != 0 {
+                    return;
+                }
+                if (tcp_hdr.flags & TCP_FLAG_SYN) == 0 {
+                    let src_ip = tcp_hdr.tuple.src_ip;
+                    let dst_ip = tcp_hdr.tuple.dst_ip;
+                    if !src_ip.is_unspecified()
+                        && !src_ip.is_multicast()
+                        && !dst_ip.is_unspecified()
+                        && !dst_ip.is_multicast()
+                        && self.device.tx_queue.len() < MAX_TX_QUEUE_PACKETS
+                    {
+                        let (rst_seq, rst_ack) = if (tcp_hdr.flags & TCP_FLAG_ACK) != 0 {
+                            (tcp_hdr.ack_num, None)
+                        } else {
+                            let seg_len = (tcp_hdr.payload_len as u32)
+                                .wrapping_add(u32::from((tcp_hdr.flags & TCP_FLAG_FIN) != 0));
+                            (0, Some(tcp_hdr.seq_num.wrapping_add(seg_len)))
+                        };
+                        if let Some(rst_pkt) = build_tcp_rst_ip_packet_with_seq_ack(
+                            dst_ip,
+                            tcp_hdr.tuple.dst_port,
+                            src_ip,
+                            tcp_hdr.tuple.src_port,
+                            rst_seq,
+                            rst_ack,
+                        ) {
+                            self.device.tx_queue.push_back(rst_pkt);
+                        }
+                    }
+                    return;
+                }
+            }
         }
 
         self.device.rx_queue.push_back(packet);

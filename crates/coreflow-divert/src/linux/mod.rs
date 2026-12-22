@@ -19,7 +19,10 @@ use tokio::sync::mpsc;
 use crate::macos::resolve_host_ips;
 #[cfg(target_os = "linux")]
 use crate::macos::resolve_host_ips_batch;
-use crate::stack::{DivertTelemetry, NetstackControl, is_routable_public_vps_ip};
+use crate::stack::{
+    DivertTelemetry, NetstackControl, is_routable_public_vps_ip, is_valid_ipv6_gateway_addr,
+    is_virtual_or_tunnel_interface,
+};
 #[cfg(target_os = "linux")]
 use crate::stack::{NetstackConfig, ParentResolverFn, ProcessResolverFn, SmoltcpNetstack};
 use crate::traits::InstalledRoute;
@@ -131,9 +134,10 @@ impl LinuxTunSplitBackend {
         let mut pairs = Vec::new();
         let gw6 = plan
             .primary_gateway_v6
-            .clone()
-            .filter(|s| !s.trim().is_empty())
-            .or_else(detect_linux_primary_ipv6_gateway);
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(str::to_string);
 
         if let Some(iface) = plan
             .primary_interface
@@ -248,40 +252,31 @@ impl LinuxTunSplitBackend {
             ));
 
             // 4. Direct `/128` bypass routes for public IPv6 VPS endpoints (with `via <gw6>` on broadcast links)
-            for &v6 in resolved_v6s {
-                if !is_routable_public_vps_ip(IpAddr::V6(v6)) {
-                    continue;
+            if let Some(ref g6) = gw6 {
+                for &v6 in resolved_v6s {
+                    if !is_routable_public_vps_ip(IpAddr::V6(v6)) {
+                        continue;
+                    }
+                    let cidr6 = format!("{v6}/128");
+                    pairs.push((
+                        vec![
+                            "-6".into(),
+                            "route".into(),
+                            "replace".into(),
+                            cidr6.clone(),
+                            "via".into(),
+                            g6.clone(),
+                            "dev".into(),
+                            iface.to_string(),
+                        ],
+                        vec!["-6".into(), "route".into(), "del".into(), cidr6],
+                    ));
                 }
-                let cidr6 = format!("{v6}/128");
-                let add_cmd = if let Some(ref g6) = gw6 {
-                    vec![
-                        "-6".into(),
-                        "route".into(),
-                        "replace".into(),
-                        cidr6.clone(),
-                        "via".into(),
-                        g6.clone(),
-                        "dev".into(),
-                        iface.to_string(),
-                    ]
-                } else {
-                    vec![
-                        "-6".into(),
-                        "route".into(),
-                        "replace".into(),
-                        cidr6.clone(),
-                        "dev".into(),
-                        iface.to_string(),
-                    ]
-                };
-                pairs.push((
-                    add_cmd,
-                    vec!["-6".into(), "route".into(), "del".into(), cidr6],
-                ));
             }
         }
 
-        // 5. Dual-stack split default routes (`0.0.0.0/1`, `128.0.0.0/1`, `::/1`, `8000::/1`) into TUN
+        // 5. Split default routes (`0.0.0.0/1`, `128.0.0.0/1` for IPv4; `::/1`, `8000::/1` for IPv6
+        // ONLY when `gw6.is_some()` so IPv4-only hosts never blackhole IPv6 into TUN)
         for cidr in ["0.0.0.0/1", "128.0.0.0/1"] {
             pairs.push((
                 vec![
@@ -302,25 +297,27 @@ impl LinuxTunSplitBackend {
                 ],
             ));
         }
-        for cidr6 in ["::/1", "8000::/1"] {
-            pairs.push((
-                vec![
-                    "-6".into(),
-                    "route".into(),
-                    "replace".into(),
-                    cidr6.into(),
-                    "dev".into(),
-                    tun_name.into(),
-                ],
-                vec![
-                    "-6".into(),
-                    "route".into(),
-                    "del".into(),
-                    cidr6.into(),
-                    "dev".into(),
-                    tun_name.into(),
-                ],
-            ));
+        if gw6.is_some() {
+            for cidr6 in ["::/1", "8000::/1"] {
+                pairs.push((
+                    vec![
+                        "-6".into(),
+                        "route".into(),
+                        "replace".into(),
+                        cidr6.into(),
+                        "dev".into(),
+                        tun_name.into(),
+                    ],
+                    vec![
+                        "-6".into(),
+                        "route".into(),
+                        "del".into(),
+                        cidr6.into(),
+                        "dev".into(),
+                        tun_name.into(),
+                    ],
+                ));
+            }
         }
 
         pairs
@@ -385,7 +382,7 @@ impl TrafficInterceptor for LinuxTunSplitBackend {
                 .primary_gateway_v6
                 .clone()
                 .filter(|s| !s.trim().is_empty())
-                .or_else(detect_linux_primary_ipv6_gateway);
+                .or_else(|| detect_linux_primary_ipv6_gateway_for_interface(Some(&primary_iface)));
 
             *self.shared_outbound_iface.write() = Some(primary_iface.clone());
             *self.primary_gateway.lock() = plan.primary_gateway.clone();
@@ -439,12 +436,15 @@ impl TrafficInterceptor for LinuxTunSplitBackend {
                 &resolved_v6,
             );
 
-            let fatal_prefixes: HashSet<String> = primary_v4
+            let mut fatal_prefixes: HashSet<String> = primary_v4
                 .iter()
                 .map(|ip| format!("{ip}/32"))
-                .chain(primary_v6.iter().map(|ip| format!("{ip}/128")))
-                .chain(["0.0.0.0/1", "128.0.0.0/1", "::/1", "8000::/1"].map(str::to_string))
+                .chain(["0.0.0.0/1", "128.0.0.0/1"].map(str::to_string))
                 .collect();
+            if effective_gw6.is_some() {
+                fatal_prefixes.extend(primary_v6.iter().map(|ip| format!("{ip}/128")));
+                fatal_prefixes.extend(["::/1", "8000::/1"].map(str::to_string));
+            }
 
             let gw4_snapshot = effective_plan.primary_gateway.clone();
             let gw6_snapshot = effective_gw6.clone();
@@ -630,7 +630,7 @@ impl TrafficInterceptor for LinuxTunSplitBackend {
             .new_gateway
             .filter(|s| !s.trim().is_empty())
             .or(detected_gw);
-        let next_gw6 = detect_linux_primary_ipv6_gateway();
+        let next_gw6 = detect_linux_primary_ipv6_gateway_for_interface(next_if.as_deref());
 
         if let Some(ref iface) = next_if {
             *self.shared_outbound_iface.write() = Some(iface.clone());
@@ -638,9 +638,7 @@ impl TrafficInterceptor for LinuxTunSplitBackend {
         if next_gw.is_some() {
             *self.primary_gateway.lock() = next_gw;
         }
-        if next_gw6.is_some() {
-            *self.primary_gateway_v6.lock() = next_gw6;
-        }
+        *self.primary_gateway_v6.lock() = next_gw6;
 
         #[cfg(target_os = "linux")]
         {
@@ -742,11 +740,13 @@ impl LinuxTunSplitBackend {
 
         if let Ok((new_teardowns, new_installed)) = tokio::task::spawn_blocking(move || {
             for del_args in prev_teardowns.into_iter().rev() {
-                // Keep TUN split routes active while swapping physical bypass routes first;
-                // `ip route replace` below atomically refreshes TUN routes too.
+                // Keep TUN split routes active while swapping physical bypass routes first
+                // (except IPv6 TUN split routes when roaming onto an IPv4-only network);
+                // `ip route replace` below atomically refreshes active TUN routes too.
                 if del_args
                     .windows(2)
                     .any(|w| w[0] == "dev" && w[1] == tun_owned)
+                    && (gw6.is_some() || del_args.first().is_none_or(|f| f != "-6"))
                 {
                     continue;
                 }
@@ -1244,13 +1244,57 @@ pub fn detect_linux_primary_route() -> (Option<String>, Option<String>) {
 }
 
 /// Detects the active physical Linux IPv6 default gateway from `/proc/net/ipv6_route`
-/// (with `ip -6 route show default` fallback), ignoring virtual TUN interfaces.
+/// (with `ip -6 route show default` fallback), ignoring virtual TUN interfaces and requiring at
+/// least one Global Unicast IPv6 address (`2000::/3`) on the physical NIC.
 pub fn detect_linux_primary_ipv6_gateway() -> Option<String> {
-    if let Ok(text) = fs::read_to_string("/proc/net/ipv6_route")
-        && let Some((_, gw6)) = parse_linux_proc_net_ipv6_route(&text)
+    detect_linux_primary_ipv6_gateway_for_interface(None)
+}
+
+/// Detects the active physical Linux IPv6 default gateway scoped to `primary_iface` (or the active
+/// primary physical interface when `None`).
+pub fn detect_linux_primary_ipv6_gateway_for_interface(
+    primary_iface: Option<&str>,
+) -> Option<String> {
+    #[cfg(target_os = "linux")]
     {
-        return Some(gw6);
+        let interfaces = crate::macos::enumerate_active_interfaces();
+        detect_linux_primary_ipv6_gateway_with_snapshots(primary_iface, &interfaces)
     }
+    #[cfg(not(target_os = "linux"))]
+    {
+        let _ = primary_iface;
+        let _ = detect_linux_primary_ipv6_gateway_with_snapshots;
+        None
+    }
+}
+
+pub(crate) fn detect_linux_primary_ipv6_gateway_with_snapshots(
+    primary_iface: Option<&str>,
+    interfaces: &[crate::macos::InterfaceAddressSnapshot],
+) -> Option<String> {
+    let target_iface = match primary_iface.map(str::trim).filter(|s| !s.is_empty()) {
+        Some(iface) if !is_linux_virtual_tun(iface) => Some(iface.to_string()),
+        Some(_) => return None,
+        None => detect_linux_primary_route().0,
+    };
+
+    if !crate::stack::interface_has_global_unicast_ipv6(interfaces, target_iface.as_deref()) {
+        return None;
+    }
+
+    if let Ok(text) = fs::read_to_string("/proc/net/ipv6_route") {
+        for (_metric, iface, gw6) in parse_linux_proc_net_ipv6_routes(&text) {
+            if let Some(ref exp) = target_iface
+                && iface != *exp
+            {
+                continue;
+            }
+            if crate::stack::interface_has_global_unicast_ipv6(interfaces, Some(&iface)) {
+                return Some(gw6);
+            }
+        }
+    }
+
     #[cfg(target_os = "linux")]
     if let Ok(out) = Command::new("ip")
         .args(["-6", "route", "show", "default"])
@@ -1258,26 +1302,59 @@ pub fn detect_linux_primary_ipv6_gateway() -> Option<String> {
         && out.status.success()
     {
         let text = String::from_utf8_lossy(&out.stdout);
-        for line in text.lines() {
-            let mut gw = None;
-            let mut dev = None;
-            let mut toks = line.split_whitespace();
-            while let Some(tok) = toks.next() {
-                if tok == "via" {
-                    gw = toks.next().map(str::to_string);
-                } else if tok == "dev" {
-                    dev = toks.next().map(str::to_string);
-                }
-            }
-            if let (Some(iface), Some(gw6)) = (dev, gw)
-                && !is_linux_virtual_tun(&iface)
-                && !gw6.is_empty()
+        for (iface, gw6) in parse_linux_ip6_default_routes(&text) {
+            if let Some(ref exp) = target_iface
+                && iface != *exp
             {
+                continue;
+            }
+            if crate::stack::interface_has_global_unicast_ipv6(interfaces, Some(&iface)) {
                 return Some(gw6);
             }
         }
     }
     None
+}
+
+/// Parses `ip -6 route show default` lines into `(iface, gw6)` pairs, rejecting virtual/tunnel
+/// interfaces (`utun*`, `tun*`, `veth*`, `bridge*`, etc.) and invalid/ULA/dummy-`fe80::` gateways.
+pub fn parse_linux_ip6_default_routes(text: &str) -> Vec<(String, String)> {
+    let mut out = Vec::new();
+    for line in text.lines() {
+        let mut gw = None;
+        let mut dev = None;
+        let mut toks = line.split_whitespace();
+        while let Some(tok) = toks.next() {
+            if tok == "via" {
+                gw = toks.next();
+            } else if tok == "dev" {
+                dev = toks.next();
+            }
+        }
+        let (Some(iface), Some(gw_raw)) = (dev, gw) else {
+            continue;
+        };
+        if is_linux_virtual_tun(iface) {
+            continue;
+        }
+        let (addr_part, zone_opt) = match gw_raw.split_once('%') {
+            Some((a, z)) => (a, Some(z)),
+            None => (gw_raw, None),
+        };
+        if let Some(zone) = zone_opt
+            && (is_linux_virtual_tun(zone) || zone != iface)
+        {
+            continue;
+        }
+        let Ok(v6) = addr_part.parse::<Ipv6Addr>() else {
+            continue;
+        };
+        if !is_valid_ipv6_gateway_addr(v6) {
+            continue;
+        }
+        out.push((iface.to_string(), addr_part.to_string()));
+    }
+    out
 }
 
 pub fn parse_linux_proc_net_route(text: &str) -> Option<(Option<String>, Option<String>)> {
@@ -1312,10 +1389,11 @@ pub fn parse_linux_proc_net_route(text: &str) -> Option<(Option<String>, Option<
     best.map(|(_, iface, gw)| (Some(iface), gw))
 }
 
-/// Parses `/proc/net/ipv6_route` default route (`0000..00/00` with `RTF_UP | RTF_GATEWAY`).
-pub fn parse_linux_proc_net_ipv6_route(text: &str) -> Option<(String, String)> {
+/// Parses `/proc/net/ipv6_route` default routes (`0000..00/00` with `RTF_UP | RTF_GATEWAY`),
+/// sorted by ascending metric.
+pub fn parse_linux_proc_net_ipv6_routes(text: &str) -> Vec<(u32, String, String)> {
     const ZERO_V6_HEX: &str = "00000000000000000000000000000000";
-    let mut best: Option<(u32, String, String)> = None;
+    let mut candidates: Vec<(u32, String, String)> = Vec::new();
     for line in text.lines() {
         let cols: Vec<&str> = line.split_whitespace().collect();
         if cols.len() < 10 {
@@ -1343,26 +1421,26 @@ pub fn parse_linux_proc_net_ipv6_route(text: &str) -> Option<(String, String)> {
             continue;
         };
         let gw6 = Ipv6Addr::from(nh_u128);
-        if gw6.is_unspecified() {
+        if !is_valid_ipv6_gateway_addr(gw6) {
             continue;
         }
         let metric = u32::from_str_radix(metric_hex, 16).unwrap_or(u32::MAX);
-        if best.as_ref().is_none_or(|(best_m, _, _)| metric < *best_m) {
-            best = Some((metric, iface.to_string(), gw6.to_string()));
-        }
+        candidates.push((metric, iface.to_string(), gw6.to_string()));
     }
-    best.map(|(_, iface, gw6)| (iface, gw6))
+    candidates.sort_by_key(|(metric, _, _)| *metric);
+    candidates
+}
+
+/// Parses `/proc/net/ipv6_route` default route (`0000..00/00` with `RTF_UP | RTF_GATEWAY`).
+pub fn parse_linux_proc_net_ipv6_route(text: &str) -> Option<(String, String)> {
+    parse_linux_proc_net_ipv6_routes(text)
+        .into_iter()
+        .next()
+        .map(|(_, iface, gw6)| (iface, gw6))
 }
 
 fn is_linux_virtual_tun(iface: &str) -> bool {
-    let lower = iface.to_ascii_lowercase();
-    lower == "lo"
-        || lower.starts_with("cftun")
-        || lower.starts_with("coreflow")
-        || lower.starts_with("tun")
-        || lower.starts_with("utun")
-        || lower.starts_with("wg")
-        || lower.starts_with("tailscale")
+    is_virtual_or_tunnel_interface(iface)
 }
 
 /// Enumerates all running Linux user/daemon processes from `/proc/<pid>/{exe,comm}`.
@@ -1821,6 +1899,24 @@ mod tests {
         assert!(
             cmds.iter()
                 .any(|(add, _)| add.contains(&"::/1".to_string()))
+        );
+
+        let mut plan_v4_only = plan;
+        plan_v4_only.primary_gateway_v6 = None;
+        let cmds_v4_only =
+            LinuxTunSplitBackend::build_linux_route_commands("cftun0", &plan_v4_only);
+        assert!(
+            !cmds_v4_only
+                .iter()
+                .any(|(add, _)| add.contains(&"::/1".to_string())
+                    || add.contains(&"8000::/1".to_string())),
+            "Linux TUN global IPv6 split routes must be omitted when primary_gateway_v6 is None"
+        );
+        assert!(
+            !cmds_v4_only
+                .iter()
+                .any(|(add, _)| add.contains(&"2001:db8::55/128".to_string())),
+            "Linux IPv6 VPS /128 route must be omitted when primary_gateway_v6 is None"
         );
     }
 

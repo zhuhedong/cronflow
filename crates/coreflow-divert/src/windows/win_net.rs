@@ -385,16 +385,7 @@ fn interface_if_type_by_alias(alias: &str) -> Option<u16> {
 }
 
 pub(crate) fn is_virtual_tun_alias(alias: &str, gw: Ipv4Addr) -> bool {
-    let lower = alias.to_ascii_lowercase();
-    lower == "coreflowtun"
-        || lower.contains("wintun")
-        || lower.contains("sing-box")
-        || lower.contains("mihomo")
-        || lower.contains("tailscale")
-        || lower.contains("wireguard")
-        || lower.starts_with("utun")
-        || lower.starts_with("tun")
-        || gw.octets()[0..2] == [198, 18]
+    crate::stack::is_virtual_or_tunnel_interface(alias) || gw.octets()[0..2] == [198, 18]
 }
 
 /// Detects the active physical Windows network interface alias and IPv4 default gateway from the
@@ -451,43 +442,84 @@ pub fn detect_windows_primary_route() -> (Option<String>, Option<String>) {
     }
 }
 
-/// Detects the active physical Windows IPv6 default gateway (`::/0`), skipping virtual Wintun routes.
+/// Detects the active physical Windows IPv6 default gateway (`::/0`), skipping virtual Wintun/TUN
+/// routes and requiring at least one Global Unicast IPv6 address (`2000::/3`) on the physical NIC.
 pub fn detect_windows_primary_ipv6_gateway() -> Option<String> {
+    detect_windows_primary_ipv6_gateway_for_interface(None)
+}
+
+/// Detects the active physical Windows IPv6 default gateway (`::/0`) scoped to `primary_iface`
+/// (or the active primary physical interface when `None`).
+pub fn detect_windows_primary_ipv6_gateway_for_interface(
+    primary_iface: Option<&str>,
+) -> Option<String> {
     #[cfg(target_os = "windows")]
     {
-        use std::os::windows::process::CommandExt;
-        const CREATE_NO_WINDOW: u32 = 0x0800_0000;
-        let out = std::process::Command::new("netsh")
-            .args(["interface", "ipv6", "show", "route"])
-            .creation_flags(CREATE_NO_WINDOW)
-            .output()
-            .ok()?;
-        if !out.status.success() {
-            return None;
-        }
-        let text = String::from_utf8_lossy(&out.stdout);
-        let (if_tok, gw6) = parse_windows_netsh_ipv6_default_route(&text)?;
-        if let Ok(idx) = if_tok.parse::<u32>()
-            && let Some(alias) = interface_alias_from_index(idx)
-            && is_virtual_tun_alias(&alias, Ipv4Addr::UNSPECIFIED)
-        {
-            return None;
-        }
-        if is_virtual_tun_alias(&if_tok, Ipv4Addr::UNSPECIFIED) {
-            return None;
-        }
-        Some(gw6)
+        let interfaces = enumerate_windows_active_interfaces();
+        detect_windows_primary_ipv6_gateway_with_snapshots(primary_iface, &interfaces)
     }
-
     #[cfg(not(target_os = "windows"))]
     {
+        let _ = primary_iface;
         None
     }
 }
 
-/// Parses `netsh interface ipv6 show route` output for the lowest-metric `::/0` physical gateway.
-pub fn parse_windows_netsh_ipv6_default_route(text: &str) -> Option<(String, String)> {
-    let mut best: Option<(u32, String, String)> = None;
+#[cfg(target_os = "windows")]
+pub(crate) fn detect_windows_primary_ipv6_gateway_with_snapshots(
+    primary_iface: Option<&str>,
+    interfaces: &[InterfaceAddressSnapshot],
+) -> Option<String> {
+    use std::os::windows::process::CommandExt;
+    const CREATE_NO_WINDOW: u32 = 0x0800_0000;
+
+    let target_iface = match primary_iface.map(str::trim).filter(|s| !s.is_empty()) {
+        Some(iface) if !crate::stack::is_virtual_or_tunnel_interface(iface) => {
+            Some(iface.to_string())
+        }
+        Some(_) => return None,
+        None => detect_windows_primary_route().0,
+    };
+
+    if !crate::stack::interface_has_global_unicast_ipv6(interfaces, target_iface.as_deref()) {
+        return None;
+    }
+
+    let out = std::process::Command::new("netsh")
+        .args(["interface", "ipv6", "show", "route"])
+        .creation_flags(CREATE_NO_WINDOW)
+        .output()
+        .ok()?;
+    if !out.status.success() {
+        return None;
+    }
+    let text = String::from_utf8_lossy(&out.stdout);
+    for (_metric, if_tok, gw6) in parse_windows_netsh_ipv6_default_routes(&text) {
+        let resolved_alias = if let Ok(idx) = if_tok.parse::<u32>() {
+            interface_alias_from_index(idx).unwrap_or_else(|| if_tok.clone())
+        } else {
+            if_tok
+        };
+        if is_virtual_tun_alias(&resolved_alias, Ipv4Addr::UNSPECIFIED) {
+            continue;
+        }
+        if let Some(ref exp) = target_iface
+            && !resolved_alias.eq_ignore_ascii_case(exp)
+        {
+            continue;
+        }
+        if !crate::stack::interface_has_global_unicast_ipv6(interfaces, Some(&resolved_alias)) {
+            continue;
+        }
+        return Some(gw6);
+    }
+    None
+}
+
+/// Parses `netsh interface ipv6 show route` output for all valid `::/0` physical gateway candidates,
+/// sorted by ascending metric.
+pub fn parse_windows_netsh_ipv6_default_routes(text: &str) -> Vec<(u32, String, String)> {
+    let mut candidates: Vec<(u32, String, String)> = Vec::new();
     for line in text.lines() {
         let cols: Vec<&str> = line.split_whitespace().collect();
         // Typical row: `No  Manual  256  ::/0  14  fe80::1` or `Yes  Autoconf  256  ::/0  12  fe80::1234`
@@ -499,20 +531,40 @@ pub fn parse_windows_netsh_ipv6_default_route(text: &str) -> Option<(String, Str
         }
         let metric = cols[prefix_pos - 1].parse::<u32>().unwrap_or(u32::MAX);
         let iface_tok = cols[prefix_pos + 1];
+        if iface_tok.parse::<u32>().is_err()
+            && crate::stack::is_virtual_or_tunnel_interface(iface_tok)
+        {
+            continue;
+        }
         let gw_tok = cols[prefix_pos + 2];
-        // Strip optional `%scope` zone index for `netsh add route`
-        let gw_clean = gw_tok.split('%').next().unwrap_or(gw_tok);
+        let (gw_clean, zone_opt) = match gw_tok.split_once('%') {
+            Some((a, z)) => (a, Some(z)),
+            None => (gw_tok, None),
+        };
+        if let Some(zone) = zone_opt
+            && zone.parse::<u32>().is_err()
+            && crate::stack::is_virtual_or_tunnel_interface(zone)
+        {
+            continue;
+        }
         let Ok(v6) = gw_clean.parse::<std::net::Ipv6Addr>() else {
             continue;
         };
-        if v6.is_unspecified() || v6 == std::net::Ipv6Addr::new(0xfc00, 0, 0, 0, 0, 0, 0, 1) {
+        if !crate::stack::is_valid_ipv6_gateway_addr(v6) {
             continue;
         }
-        if best.as_ref().is_none_or(|(best_m, _, _)| metric < *best_m) {
-            best = Some((metric, iface_tok.to_string(), gw_clean.to_string()));
-        }
+        candidates.push((metric, iface_tok.to_string(), gw_clean.to_string()));
     }
-    best.map(|(_, iface, gw)| (iface, gw))
+    candidates.sort_by_key(|(metric, _, _)| *metric);
+    candidates
+}
+
+/// Parses `netsh interface ipv6 show route` output for the lowest-metric `::/0` physical gateway.
+pub fn parse_windows_netsh_ipv6_default_route(text: &str) -> Option<(String, String)> {
+    parse_windows_netsh_ipv6_default_routes(text)
+        .into_iter()
+        .next()
+        .map(|(_, iface, gw)| (iface, gw))
 }
 
 /// Enumerates active non-loopback, non-tunnel Windows interfaces and their preferred IPv4/IPv6

@@ -477,37 +477,50 @@ pub(crate) fn select_primary_intranet_ips(
 
 #[cfg(unix)]
 fn is_virtual_or_ignored_interface(name: &str) -> bool {
-    let lower = name.to_ascii_lowercase();
-    const IGNORED_PREFIXES: &[&str] = &[
-        "lo",
-        "utun",
-        "cftun",
-        "coreflow",
-        "tun",
-        "tap",
-        "wg",
-        "tailscale",
-        "sing",
-        "mihomo",
-        "gif",
-        "stf",
-        "awdl",
-        "llw",
-        "anpi",
-        "pktap",
-        "ipsec",
-        "ppp",
-        "vmnet",
-        "vboxnet",
-        "vmenet",
-        "docker",
-        "br-",
-        "veth",
-        "virbr",
-        "cni",
-        "flannel",
-    ];
-    IGNORED_PREFIXES.iter().any(|p| lower.starts_with(p))
+    crate::stack::is_virtual_or_tunnel_interface(name)
+}
+
+#[cfg(target_os = "macos")]
+pub(crate) fn resolve_macos_primary_physical_interface(
+    interfaces: &[InterfaceAddressSnapshot],
+) -> Option<String> {
+    if let Some(default_if) = query_default_physical_interface()
+        && !is_virtual_or_ignored_interface(&default_if)
+    {
+        return Some(default_if);
+    }
+
+    // When `utun*` currently owns the global default route, probe physical interfaces via `-ifscope`.
+    for snap in interfaces {
+        if is_virtual_or_ignored_interface(&snap.name) {
+            continue;
+        }
+        if let Ok(out) = Command::new("/sbin/route")
+            .args(["-n", "get", "-ifscope", &snap.name, "default"])
+            .output()
+            && out.status.success()
+        {
+            let text = String::from_utf8_lossy(&out.stdout);
+            if let Some(scoped_if) = parse_route_default_interface(&text)
+                && !is_virtual_or_ignored_interface(&scoped_if)
+            {
+                return Some(scoped_if);
+            }
+        }
+    }
+
+    interfaces
+        .iter()
+        .find(|i| {
+            !is_virtual_or_ignored_interface(&i.name)
+                && i.ipv4.iter().any(|ip| !ip.starts_with("169.254."))
+        })
+        .or_else(|| {
+            interfaces
+                .iter()
+                .find(|i| !is_virtual_or_ignored_interface(&i.name))
+        })
+        .map(|i| i.name.clone())
 }
 
 #[cfg(unix)]

@@ -100,6 +100,121 @@ pub fn is_routable_public_vps_ip(ip: IpAddr) -> bool {
     }
 }
 
+/// Returns `true` iff `ip` is a routable IPv6 Global Unicast Address (`2000::/3`, i.e.,
+/// `(ip.segments()[0] & 0xe000) == 0x2000`), strictly excluding link-local (`fe80::/10`),
+/// Unique Local (`fc00::/7`), loopback (`::1`), unspecified (`::`), and multicast (`ff00::/8`).
+pub fn is_global_unicast_ipv6(ip: Ipv6Addr) -> bool {
+    (ip.segments()[0] & 0xe000) == 0x2000
+}
+
+/// Validates whether `ip` is a legitimate next-hop router IPv6 gateway address on a physical link:
+/// accepts either a Global Unicast Address (`2000::/3`) or a link-local unicast router address
+/// (`fe80::/10` with a non-zero 64-bit interface identifier, rejecting macOS Continuity's dummy
+/// all-zero-IID `fe80::` route as well as ULA `fc00::/7`, loopback, unspecified, and multicast).
+pub fn is_valid_ipv6_gateway_addr(ip: Ipv6Addr) -> bool {
+    if ip.is_unspecified() || ip.is_loopback() || ip.is_multicast() || ip.to_ipv4_mapped().is_some()
+    {
+        return false;
+    }
+    let segs = ip.segments();
+    let seg0 = segs[0];
+    // Reject Unique Local `fc00::/7` (including CoreFlow `fc00::1` and `fdfe:dcba:9876::1`)
+    if (seg0 & 0xfe00) == 0xfc00 {
+        return false;
+    }
+    // Link-local `fe80::/10`: require non-zero 64-bit interface ID (rejects bare `fe80::` / subnet-router anycast)
+    if (seg0 & 0xffc0) == 0xfe80 {
+        return segs[4..8] != [0, 0, 0, 0];
+    }
+    is_global_unicast_ipv6(ip)
+}
+
+/// Returns `true` when `name` identifies a virtual, tunnel, loopback, bridge, or link-only
+/// interface (`utun*`, `tun*`, `tap*`, `ipsec*`, `gif*`, `stf*`, `awdl*`, `llw*`, `bridge*`,
+/// `lo*`, `veth*`, `CoreFlowTun`, `MihomoTun`, `wintun*`, etc.) that must never be treated as
+/// an upstream physical internet gateway.
+pub fn is_virtual_or_tunnel_interface(name: &str) -> bool {
+    let trimmed = name.trim();
+    if trimmed.is_empty() {
+        return true;
+    }
+    let lower = trimmed.to_ascii_lowercase();
+    if lower == "lo"
+        || lower.starts_with("loopback")
+        || (lower.starts_with("lo") && lower[2..].chars().all(|c| c.is_ascii_digit()))
+    {
+        return true;
+    }
+    const VIRTUAL_PREFIXES: &[&str] = &[
+        "utun",
+        "tun",
+        "tap",
+        "ipsec",
+        "gif",
+        "stf",
+        "awdl",
+        "llw",
+        "bridge",
+        "veth",
+        "cftun",
+        "coreflow",
+        "mihomo",
+        "wintun",
+        "wg",
+        "tailscale",
+        "sing",
+        "anpi",
+        "pktap",
+        "ppp",
+        "vmnet",
+        "vboxnet",
+        "vmenet",
+        "docker",
+        "br-",
+        "virbr",
+        "cni",
+        "flannel",
+        "teredo",
+        "isatap",
+        "6to4",
+    ];
+    if VIRTUAL_PREFIXES.iter().any(|p| lower.starts_with(p)) {
+        return true;
+    }
+    lower.contains("wintun")
+        || lower.contains("mihomo")
+        || lower.contains("sing-box")
+        || lower.contains("coreflow")
+        || lower.contains("tailscale")
+        || lower.contains("wireguard")
+}
+
+/// Checks whether the specified physical interface (or any active physical interface when
+/// `primary_iface` is `None`) holds at least one Global Unicast IPv6 address (`2000::/3`).
+pub fn interface_has_global_unicast_ipv6(
+    interfaces: &[crate::macos::InterfaceAddressSnapshot],
+    primary_iface: Option<&str>,
+) -> bool {
+    let has_gua = |snap: &crate::macos::InterfaceAddressSnapshot| -> bool {
+        !is_virtual_or_tunnel_interface(&snap.name)
+            && snap.ipv6.iter().any(|raw| {
+                let clean = raw.trim().split('%').next().unwrap_or("");
+                clean.parse::<Ipv6Addr>().is_ok_and(is_global_unicast_ipv6)
+            })
+    };
+
+    if let Some(target) = primary_iface.map(str::trim).filter(|s| !s.is_empty()) {
+        if is_virtual_or_tunnel_interface(target) {
+            return false;
+        }
+        interfaces
+            .iter()
+            .any(|snap| snap.name.eq_ignore_ascii_case(target) && has_gua(snap))
+    } else {
+        interfaces.iter().any(has_gua)
+    }
+}
+
 /// Bounded-staleness cache of the kernel's `local port -> owning PID` socket tables.
 ///
 /// Process attribution runs inline on the `smoltcp` packet loop for new flows:
@@ -338,23 +453,94 @@ pub fn parse_ip_five_tuple_with_offset(packet: &[u8]) -> Option<(PacketFiveTuple
     }
 }
 
-/// Returns `Some((five_tuple, syn_seq_number))` iff `packet` is a TCP pure SYN packet (SYN=1, ACK=0).
-pub fn parse_tcp_syn_with_seq(packet: &[u8]) -> Option<(PacketFiveTuple, u32)> {
+pub const TCP_FLAG_FIN: u8 = 0x01;
+pub const TCP_FLAG_SYN: u8 = 0x02;
+pub const TCP_FLAG_RST: u8 = 0x04;
+pub const TCP_FLAG_PSH: u8 = 0x08;
+pub const TCP_FLAG_ACK: u8 = 0x10;
+
+/// Parsed Layer-4 TCP segment metadata used for SYN detection and immediate RFC 793 `RST` generation
+/// on stale pre-TUN mid-stream packets.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct ParsedTcpHeader {
+    pub tuple: PacketFiveTuple,
+    pub seq_num: u32,
+    pub ack_num: u32,
+    pub flags: u8,
+    pub payload_len: usize,
+}
+
+/// Parses an unfragmented IPv4 or IPv6 TCP packet into its 5-tuple, sequence/ack numbers, flags,
+/// and exact TCP payload byte length.
+pub fn parse_tcp_header(packet: &[u8]) -> Option<ParsedTcpHeader> {
     let (tuple, l4_off) = parse_ip_five_tuple_with_offset(packet)?;
-    if tuple.protocol != 6 || packet.len() < l4_off + 14 {
+    if tuple.protocol != 6 {
         return None;
     }
+    let ip_end = match packet[0] >> 4 {
+        4 => {
+            let total_len = u16::from_be_bytes([packet[2], packet[3]]) as usize;
+            if total_len == 0 {
+                packet.len()
+            } else if total_len <= packet.len() {
+                total_len
+            } else {
+                return None;
+            }
+        }
+        6 => {
+            let payload_len = u16::from_be_bytes([packet[4], packet[5]]) as usize;
+            if payload_len == 0 {
+                packet.len()
+            } else {
+                let end = 40usize.checked_add(payload_len)?;
+                if end <= packet.len() {
+                    end
+                } else {
+                    return None;
+                }
+            }
+        }
+        _ => return None,
+    };
+    if ip_end < l4_off + 20 {
+        return None;
+    }
+    let data_offset = ((packet[l4_off + 12] >> 4) as usize) * 4;
+    if data_offset < 20 || l4_off + data_offset > ip_end {
+        return None;
+    }
+    let seq_num = u32::from_be_bytes([
+        packet[l4_off + 4],
+        packet[l4_off + 5],
+        packet[l4_off + 6],
+        packet[l4_off + 7],
+    ]);
+    let ack_num = u32::from_be_bytes([
+        packet[l4_off + 8],
+        packet[l4_off + 9],
+        packet[l4_off + 10],
+        packet[l4_off + 11],
+    ]);
     let flags = packet[l4_off + 13];
-    const TCP_SYN: u8 = 0x02;
-    const TCP_ACK: u8 = 0x10;
-    if (flags & TCP_SYN) != 0 && (flags & TCP_ACK) == 0 {
-        let seq = u32::from_be_bytes([
-            packet[l4_off + 4],
-            packet[l4_off + 5],
-            packet[l4_off + 6],
-            packet[l4_off + 7],
-        ]);
-        Some((tuple, seq))
+    let payload_len = ip_end - (l4_off + data_offset);
+    Some(ParsedTcpHeader {
+        tuple,
+        seq_num,
+        ack_num,
+        flags,
+        payload_len,
+    })
+}
+
+/// Returns `Some((five_tuple, syn_seq_number))` iff `packet` is a TCP pure SYN packet (SYN=1, ACK=0).
+pub fn parse_tcp_syn_with_seq(packet: &[u8]) -> Option<(PacketFiveTuple, u32)> {
+    let hdr = parse_tcp_header(packet)?;
+    if (hdr.flags & TCP_FLAG_SYN) != 0
+        && (hdr.flags & TCP_FLAG_ACK) == 0
+        && (hdr.flags & TCP_FLAG_RST) == 0
+    {
+        Some((hdr.tuple, hdr.seq_num))
     } else {
         None
     }
@@ -379,22 +565,23 @@ pub fn parse_udp_datagram(packet: &[u8]) -> Option<(PacketFiveTuple, Vec<u8>)> {
     Some((tuple, payload))
 }
 
-/// Synthesizes a valid IPv4 or IPv6 TCP `RST+ACK` packet using `smoltcp::wire` so blocked SYNs
-/// immediately return `ECONNREFUSED` to local callers instead of hanging for 60–75s.
-pub fn build_tcp_rst_ip_packet(
+/// Synthesizes a valid IPv4 or IPv6 TCP `RST` (when `ack_num` is `None`) or `RST+ACK` (when
+/// `ack_num` is `Some(...)`) packet with RFC 793 sequence/acknowledgment numbers and L3/L4 checksums.
+pub fn build_tcp_rst_ip_packet_with_seq_ack(
     src_ip: IpAddr,
     src_port: u16,
     dst_ip: IpAddr,
     dst_port: u16,
-    ack_num: u32,
+    seq_num: u32,
+    ack_num: Option<u32>,
 ) -> Option<Vec<u8>> {
     let checksum_caps = ChecksumCapabilities::default();
     let tcp_repr = TcpRepr {
         src_port,
         dst_port,
         control: TcpControl::Rst,
-        seq_number: TcpSeqNumber(0),
-        ack_number: Some(TcpSeqNumber(ack_num as i32)),
+        seq_number: TcpSeqNumber(seq_num as i32),
+        ack_number: ack_num.map(|ack| TcpSeqNumber(ack as i32)),
         window_len: 0,
         window_scale: None,
         max_seg_size: None,
@@ -450,6 +637,18 @@ pub fn build_tcp_rst_ip_packet(
         }
         _ => None,
     }
+}
+
+/// Synthesizes a valid IPv4 or IPv6 TCP `RST+ACK` packet using `smoltcp::wire` so blocked SYNs
+/// immediately return `ECONNREFUSED` to local callers instead of hanging for 60–75s.
+pub fn build_tcp_rst_ip_packet(
+    src_ip: IpAddr,
+    src_port: u16,
+    dst_ip: IpAddr,
+    dst_port: u16,
+    ack_num: u32,
+) -> Option<Vec<u8>> {
+    build_tcp_rst_ip_packet_with_seq_ack(src_ip, src_port, dst_ip, dst_port, 0, Some(ack_num))
 }
 
 /// Synthesizes a valid IPv4 or IPv6 + UDP packet with properly computed IP & UDP checksums

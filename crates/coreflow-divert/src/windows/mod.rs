@@ -29,7 +29,8 @@ use crate::{
 
 pub mod win_net;
 pub use win_net::{
-    detect_windows_primary_ipv6_gateway, detect_windows_primary_route, notify_wininet_proxy_changed,
+    detect_windows_primary_ipv6_gateway, detect_windows_primary_ipv6_gateway_for_interface,
+    detect_windows_primary_route, notify_wininet_proxy_changed,
 };
 
 #[cfg(target_os = "windows")]
@@ -186,9 +187,10 @@ impl WinTunSplitBackend {
         let mut pairs = Vec::new();
         let gw6 = plan
             .primary_gateway_v6
-            .clone()
-            .filter(|s| !s.trim().is_empty())
-            .or_else(detect_windows_primary_ipv6_gateway);
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(str::to_string);
 
         if let Some(iface) = plan
             .primary_interface
@@ -326,7 +328,8 @@ impl WinTunSplitBackend {
             }
         }
 
-        // 5. Dual-stack split default routes (`0.0.0.0/1`, `128.0.0.0/1`, `::/1`, `8000::/1`) into Wintun
+        // 5. Split default routes (`0.0.0.0/1`, `128.0.0.0/1` for IPv4; `::/1`, `8000::/1` for IPv6
+        // ONLY when `gw6.is_some()` so IPv4-only hosts never blackhole IPv6 into Wintun)
         for cidr in ["0.0.0.0/1", "128.0.0.0/1"] {
             pairs.push((
                 vec![
@@ -350,27 +353,29 @@ impl WinTunSplitBackend {
             ));
         }
 
-        for cidr6 in ["::/1", "8000::/1"] {
-            pairs.push((
-                vec![
-                    "interface".into(),
-                    "ipv6".into(),
-                    "add".into(),
-                    "route".into(),
-                    cidr6.into(),
-                    tun_name.into(),
-                    "fc00::1".into(),
-                    "metric=2".into(),
-                ],
-                vec![
-                    "interface".into(),
-                    "ipv6".into(),
-                    "delete".into(),
-                    "route".into(),
-                    cidr6.into(),
-                    tun_name.into(),
-                ],
-            ));
+        if gw6.is_some() {
+            for cidr6 in ["::/1", "8000::/1"] {
+                pairs.push((
+                    vec![
+                        "interface".into(),
+                        "ipv6".into(),
+                        "add".into(),
+                        "route".into(),
+                        cidr6.into(),
+                        tun_name.into(),
+                        "fc00::1".into(),
+                        "metric=2".into(),
+                    ],
+                    vec![
+                        "interface".into(),
+                        "ipv6".into(),
+                        "delete".into(),
+                        "route".into(),
+                        cidr6.into(),
+                        tun_name.into(),
+                    ],
+                ));
+            }
         }
 
         pairs
@@ -428,7 +433,9 @@ impl TrafficInterceptor for WinTunSplitBackend {
                 .primary_gateway_v6
                 .clone()
                 .filter(|s| !s.trim().is_empty())
-                .or_else(detect_windows_primary_ipv6_gateway);
+                .or_else(|| {
+                    detect_windows_primary_ipv6_gateway_for_interface(Some(&primary_iface))
+                });
 
             *self.shared_outbound_iface.write() = Some(primary_iface.clone());
             *self.primary_gateway.lock() = plan.primary_gateway.clone();
@@ -488,12 +495,15 @@ impl TrafficInterceptor for WinTunSplitBackend {
                 &resolved_v6,
             );
 
-            let fatal_prefixes: HashSet<String> = primary_v4
+            let mut fatal_prefixes: HashSet<String> = primary_v4
                 .iter()
                 .map(|ip| format!("{ip}/32"))
-                .chain(primary_v6.iter().map(|ip| format!("{ip}/128")))
-                .chain(["0.0.0.0/1", "128.0.0.0/1", "::/1", "8000::/1"].map(str::to_string))
+                .chain(["0.0.0.0/1", "128.0.0.0/1"].map(str::to_string))
                 .collect();
+            if effective_gw6.is_some() {
+                fatal_prefixes.extend(primary_v6.iter().map(|ip| format!("{ip}/128")));
+                fatal_prefixes.extend(["::/1", "8000::/1"].map(str::to_string));
+            }
 
             let gw4_snapshot = effective_plan.primary_gateway.clone();
             let gw6_snapshot = effective_gw6.clone();
@@ -681,7 +691,7 @@ impl TrafficInterceptor for WinTunSplitBackend {
             .new_gateway
             .filter(|s| !s.trim().is_empty())
             .or(detected_gw);
-        let next_gw6 = detect_windows_primary_ipv6_gateway();
+        let next_gw6 = detect_windows_primary_ipv6_gateway_for_interface(next_if.as_deref());
 
         if let Some(ref iface) = next_if {
             *self.shared_outbound_iface.write() = Some(iface.clone());
@@ -689,9 +699,7 @@ impl TrafficInterceptor for WinTunSplitBackend {
         if next_gw.is_some() {
             *self.primary_gateway.lock() = next_gw;
         }
-        if next_gw6.is_some() {
-            *self.primary_gateway_v6.lock() = next_gw6;
-        }
+        *self.primary_gateway_v6.lock() = next_gw6;
 
         #[cfg(target_os = "windows")]
         {
@@ -793,7 +801,9 @@ impl WinTunSplitBackend {
 
         if let Ok((new_teardowns, new_installed)) = tokio::task::spawn_blocking(move || {
             for del_args in prev_teardowns.into_iter().rev() {
-                if del_args.get(5).is_some_and(|s| s == &tun_owned) {
+                if del_args.get(5).is_some_and(|s| s == &tun_owned)
+                    && (gw6.is_some() || del_args.get(1).is_none_or(|f| f != "ipv6"))
+                {
                     continue;
                 }
                 let _ = hidden_win_command("netsh").args(&del_args).status();
@@ -1242,6 +1252,18 @@ mod tests {
         assert!(
             cmds.iter()
                 .any(|(add, _)| add.contains(&"::/1".to_string()))
+        );
+
+        let mut plan_v4_only = plan.clone();
+        plan_v4_only.primary_gateway_v6 = None;
+        let cmds_v4_only =
+            WinTunSplitBackend::build_windows_route_commands("CoreFlowTun", &plan_v4_only);
+        assert!(
+            !cmds_v4_only
+                .iter()
+                .any(|(add, _)| add.contains(&"::/1".to_string())
+                    || add.contains(&"8000::/1".to_string())),
+            "Windows Wintun global IPv6 split routes must be omitted when primary_gateway_v6 is None"
         );
 
         let reg_cmds = WinSystemProxyBackend::build_enable_reg_commands(7897, &plan.bypass_domains);
