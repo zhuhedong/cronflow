@@ -3268,3 +3268,406 @@ fn test_wave1_compat_scoping_disabled_subs_whitelist_dynamic_reuse_and_overrides
     assert_eq!(xr_mrules.len(), 1);
     assert_eq!(xr_mrules[0]["outboundTag"], group_tag(sub2_grp.id));
 }
+
+#[test]
+fn test_disable_ipv6_and_ikuuu_catchall_wechat_sniffer_and_tcp_only_udp_false_across_all_cores() {
+    // 1. Parse realistic `ikuuu`-style Clash YAML with `udp: false` TCP-only nodes,
+    //    `GEOIP,CN,DIRECT` + `DOMAIN-KEYWORD,.,Proxy` catch-all wildcard, and specific rules.
+    let ikuuu_yaml = r#"
+proxies:
+  - { name: "JP-TCP-Only", type: ss, server: jp.ikuuu.example, port: 8388, cipher: aes-256-gcm, password: pw, udp: false, udp-over-tcp: true }
+  - { name: "SG-Dual", type: vless, server: sg.ikuuu.example, port: 443, uuid: "11111111-2222-3333-4444-555555555555", tls: true, servername: sg.ikuuu.example, udp: true }
+  - { name: "HK-AnyTLS-NoUDP", type: anytls, server: hk.ikuuu.example, port: 443, password: pw, sni: hk.ikuuu.example, udp: false }
+  - { name: "US-HY2-NoUDP", type: hysteria2, server: us.ikuuu.example, port: 443, password: pw, sni: us.ikuuu.example, udp: false }
+  - { name: "DE-HTTP-NoUDP", type: http, server: de.ikuuu.example, port: 8080, udp: false }
+proxy-groups:
+  - { name: "Proxy", type: select, proxies: ["JP-TCP-Only", "SG-Dual", "HK-AnyTLS-NoUDP", "US-HY2-NoUDP", "DE-HTTP-NoUDP", "DIRECT"] }
+rules:
+  - DOMAIN-SUFFIX,google.com,Proxy
+  - GEOIP,CN,DIRECT
+  - DOMAIN-KEYWORD,.,Proxy
+  - MATCH,Proxy
+"#;
+    let parsed = parse_subscription_full(ikuuu_yaml, "Ikuuu", None).unwrap();
+    let jp_id = parsed
+        .nodes
+        .iter()
+        .find(|n| n.name == "JP-TCP-Only")
+        .unwrap()
+        .id;
+    let sg_id = parsed
+        .nodes
+        .iter()
+        .find(|n| n.name == "SG-Dual")
+        .unwrap()
+        .id;
+    let anytls_id = parsed
+        .nodes
+        .iter()
+        .find(|n| n.name == "HK-AnyTLS-NoUDP")
+        .unwrap()
+        .id;
+    let hy2_id = parsed
+        .nodes
+        .iter()
+        .find(|n| n.name == "US-HY2-NoUDP")
+        .unwrap()
+        .id;
+    let proxy_gid = parsed.proxy_groups[0].id;
+
+    // Simulate a pre-existing saved RuntimeConfig with minimal legacy `fake_ip_filter` & `skip_domains`
+    let mut rt = RuntimeConfig {
+        routing_mode: RoutingMode::Rule,
+        engine_mode: EngineMode::UtunSplit,
+        tun_enabled: true,
+        default_outbound: OutboundTarget::Group(proxy_gid),
+        ..Default::default()
+    };
+    rt.geo_routing.bypass_cn = true;
+    rt.geo_routing.block_ads = true;
+    rt.dns.fake_ip_filter = vec!["*.lan".to_string()];
+    rt.sniffer.skip_domains = vec!["Mijia Cloud".to_string()];
+
+    let bundle = UnifiedIrBundle {
+        nodes: parsed.nodes.clone(),
+        proxy_groups: parsed.proxy_groups.clone(),
+        traffic_rules: parsed.traffic_rules.clone(),
+        runtime: rt,
+        ..Default::default()
+    };
+
+    let v4_opts = CompileOptions {
+        control_api_secret: "cf-v4-test".to_string(),
+        outbound_interface: Some("en0".to_string()),
+        disable_ipv6: true,
+        ..Default::default()
+    };
+
+    // ---- A. SingBox (`disable_ipv6: true`, WeChat DNS/route protection, FakeIP resolve, sniff skip, `network: "tcp"`) ----
+    let sb = compile_bundle(&bundle, CoreKind::SingBox, &v4_opts).unwrap();
+    run_core_check(CoreKind::SingBox, &sb.config_content, "json");
+    let sb_v: serde_json::Value = serde_json::from_str(&sb.config_content).unwrap();
+
+    // TUN must install IPv4-only address & exclude CIDRs (zero IPv6 routes on utun88)
+    let tun_in = sb_v["inbounds"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|i| i["type"] == "tun")
+        .unwrap();
+    assert_eq!(tun_in["address"], serde_json::json!(["172.19.0.1/30"]));
+    let excludes = tun_in["route_exclude_address"].as_array().unwrap();
+    assert!(
+        excludes.iter().all(|c| !c.as_str().unwrap().contains(':')),
+        "disable_ipv6 must omit all IPv6 route_exclude_address CIDRs"
+    );
+
+    // DNS: strategy=ipv4_only, reverse_mapping=true, fakeip omits inet6_range, top rule suppresses AAAA & HTTPS(SVCB)
+    assert_eq!(sb_v["dns"]["strategy"], "ipv4_only");
+    assert_eq!(sb_v["dns"]["reverse_mapping"], true);
+    assert_eq!(
+        sb_v["route"]["default_domain_resolver"],
+        serde_json::json!({ "server": "domestic-dns", "strategy": "ipv4_only" })
+    );
+    let fip_srv = sb_v["dns"]["servers"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|s| s["tag"] == "fakeip")
+        .unwrap();
+    assert!(fip_srv.get("inet6_range").is_none());
+
+    let dns_rules = sb_v["dns"]["rules"].as_array().unwrap();
+    assert_eq!(
+        dns_rules[0],
+        serde_json::json!({
+            "query_type": ["AAAA", "HTTPS"],
+            "action": "predefined",
+            "rcode": "NOERROR"
+        })
+    );
+    let dom_dns_idx = dns_rules
+        .iter()
+        .position(|r| {
+            r["server"] == "domestic-dns"
+                && r["domain_suffix"].as_array().is_some_and(|a| {
+                    a.iter().any(|x| x == "weixin.qq.com")
+                        && a.iter().any(|x| x == "wechat.com")
+                        && a.iter().any(|x| x == "qq.com")
+                        && a.iter().any(|x| x == "push.apple.com")
+                })
+        })
+        .expect(
+            "essential WeChat/QQ/APNs suffixes must route to domestic-dns even on legacy DnsConfig",
+        );
+    for (idx, r) in dns_rules.iter().enumerate() {
+        if r["server"] == "fakeip" {
+            assert_eq!(r["query_type"], serde_json::json!(["A"]));
+            assert!(
+                dom_dns_idx < idx,
+                "essential WeChat/QQ/APNs domestic-dns rule must precede fakeip"
+            );
+        }
+    }
+
+    // Sniffer: logical inverted rule skipping port 5223 & WeChat / APNs domains (no unsupported `override_destination`)
+    let route_rules = sb_v["route"]["rules"].as_array().unwrap();
+    let sniff_rule = route_rules
+        .iter()
+        .find(|r| r["action"] == "sniff")
+        .expect("sniff rule");
+    assert_eq!(sniff_rule["type"], "logical");
+    assert_eq!(sniff_rule["mode"], "or");
+    assert_eq!(sniff_rule["invert"], true);
+    assert!(sniff_rule.get("override_destination").is_none());
+    let sniff_subs = sniff_rule["rules"].as_array().unwrap();
+    assert!(
+        sniff_subs
+            .iter()
+            .any(|s| s["port"] == serde_json::json!([5223]))
+    );
+    assert!(sniff_subs.iter().any(|s| {
+        s["domain_suffix"].as_array().is_some_and(|a| {
+            a.iter().any(|x| x == "wechat.com")
+                && a.iter().any(|x| x == "weixin.qq.com")
+                && a.iter().any(|x| x == "push.apple.com")
+        })
+    }));
+
+    // Ordering: google.com -> Proxy BEFORE geosite-cn/geoip-cn, and geosite-cn/geoip-cn/block_ads/resolve BEFORE `DOMAIN-KEYWORD,.`!
+    let google_idx = route_rules
+        .iter()
+        .position(|r| r["domain_suffix"][0] == "google.com")
+        .unwrap();
+    let ads_idx = route_rules
+        .iter()
+        .position(|r| r["rule_set"][0] == "geosite-category-ads-all" && r["action"] == "reject")
+        .unwrap();
+    let geosite_cn_idx = route_rules
+        .iter()
+        .position(|r| r["rule_set"][0] == "geosite-cn" && r["outbound"] == "direct")
+        .unwrap();
+    let resolve_idx = route_rules
+        .iter()
+        .position(|r| {
+            r["action"] == "resolve"
+                && r["ip_cidr"] == serde_json::json!(["198.18.0.0/15"])
+                && r["strategy"] == "ipv4_only"
+        })
+        .expect("Fake-IP resolve rule must be emitted with IPv4-only CIDR & strategy");
+    let catchall_idx = route_rules
+        .iter()
+        .position(|r| r["domain_keyword"][0] == ".")
+        .unwrap();
+    assert!(google_idx < geosite_cn_idx);
+    assert!(ads_idx < catchall_idx);
+    assert!(geosite_cn_idx < catchall_idx);
+    assert!(resolve_idx < catchall_idx);
+
+    // Outbounds: `udp: false` emits `"network": "tcp"` on SS & HY2, omits `"network"` on AnyTLS & HTTP, and omits on `udp: true` VLESS
+    let sb_outs = sb_v["outbounds"].as_array().unwrap();
+    let jp_out = sb_outs
+        .iter()
+        .find(|o| o["tag"] == node_tag(jp_id))
+        .unwrap();
+    assert_eq!(jp_out["network"], "tcp");
+    assert!(
+        jp_out.get("udp_over_tcp").is_none(),
+        "udp_over_tcp must not be set when udp is disabled"
+    );
+    let hy2_out = sb_outs
+        .iter()
+        .find(|o| o["tag"] == node_tag(hy2_id))
+        .unwrap();
+    assert_eq!(hy2_out["network"], "tcp");
+    let anytls_out = sb_outs
+        .iter()
+        .find(|o| o["tag"] == node_tag(anytls_id))
+        .unwrap();
+    assert!(anytls_out.get("network").is_none());
+    let sg_out = sb_outs
+        .iter()
+        .find(|o| o["tag"] == node_tag(sg_id))
+        .unwrap();
+    assert!(sg_out.get("network").is_none());
+
+    // Zero-restart hot-switch still works between Rule and Global when `disable_ipv6: true`,
+    // while toggling `disable_ipv6` forces a full restart (`None`).
+    let mut global_bundle = bundle.clone();
+    global_bundle.runtime.routing_mode = RoutingMode::Global;
+    let sb_global = compile_bundle(&global_bundle, CoreKind::SingBox, &v4_opts).unwrap();
+    let plan = singbox_hot_switch_plan_for_bundle(
+        &sb.config_content,
+        &sb_global.config_content,
+        &global_bundle,
+        &v4_opts,
+    )
+    .expect("Rule -> Global must still hot-switch with disable_ipv6=true");
+    assert_eq!(plan.mode.as_deref(), Some("Global"));
+
+    let mut dual_opts = v4_opts.clone();
+    dual_opts.disable_ipv6 = false;
+    let sb_dual = compile_bundle(&bundle, CoreKind::SingBox, &dual_opts).unwrap();
+    run_core_check(CoreKind::SingBox, &sb_dual.config_content, "json");
+    assert!(
+        singbox_hot_switch_plan_for_bundle(
+            &sb.config_content,
+            &sb_dual.config_content,
+            &bundle,
+            &dual_opts,
+        )
+        .is_none(),
+        "changing disable_ipv6 must force core restart so TUN IPv6 routes update"
+    );
+
+    // ---- B. Mihomo (`ipv6: false`, `dns.ipv6: false`, WeChat DNS/skip-domain, `udp: false`, catch-all ordering) ----
+    let mh = compile_bundle(&bundle, CoreKind::Mihomo, &v4_opts).unwrap();
+    run_core_check(CoreKind::Mihomo, &mh.config_content, "yaml");
+    let mh_v: serde_yaml::Value = serde_yaml::from_str(&mh.config_content).unwrap();
+    assert_eq!(mh_v["ipv6"].as_bool(), Some(false));
+    assert_eq!(mh_v["dns"]["ipv6"].as_bool(), Some(false));
+    assert!(mh_v["dns"].get("fake-ip-range6").is_none());
+
+    let mh_fip_filter = mh_v["dns"]["fake-ip-filter"].as_sequence().unwrap();
+    assert!(
+        mh_fip_filter
+            .iter()
+            .any(|v| v.as_str() == Some("+.weixin.qq.com"))
+    );
+    assert!(
+        mh_fip_filter
+            .iter()
+            .any(|v| v.as_str() == Some("+.push.apple.com"))
+    );
+
+    let mh_skip = mh_v["sniffer"]["skip-domain"].as_sequence().unwrap();
+    assert!(
+        mh_skip
+            .iter()
+            .any(|v| v.as_str() == Some("+.weixin.qq.com"))
+    );
+    assert!(mh_skip.iter().any(|v| v.as_str() == Some("+.wechat.com")));
+    assert!(
+        mh_skip
+            .iter()
+            .any(|v| v.as_str() == Some("+.push.apple.com"))
+    );
+
+    let mh_proxies = mh_v["proxies"].as_sequence().unwrap();
+    let mh_jp = mh_proxies
+        .iter()
+        .find(|p| p["name"].as_str() == Some(node_tag(jp_id).as_str()))
+        .unwrap();
+    assert_eq!(mh_jp["udp"].as_bool(), Some(false));
+    let mh_sg = mh_proxies
+        .iter()
+        .find(|p| p["name"].as_str() == Some(node_tag(sg_id).as_str()))
+        .unwrap();
+    assert_eq!(mh_sg["udp"].as_bool(), Some(true));
+
+    let mh_rules: Vec<&str> = mh_v["rules"]
+        .as_sequence()
+        .unwrap()
+        .iter()
+        .filter_map(|r| r.as_str())
+        .collect();
+    let mh_google_pos = mh_rules
+        .iter()
+        .position(|r| r.starts_with("DOMAIN-SUFFIX,google.com,"))
+        .unwrap();
+    let mh_geosite_cn_pos = mh_rules
+        .iter()
+        .position(|r| r.eq_ignore_ascii_case("GEOSITE,cn,DIRECT"))
+        .unwrap();
+    let mh_catchall_pos = mh_rules
+        .iter()
+        .position(|r| r.starts_with("DOMAIN-KEYWORD,.,"))
+        .unwrap();
+    assert!(mh_google_pos < mh_geosite_cn_pos);
+    assert!(
+        mh_geosite_cn_pos < mh_catchall_pos,
+        "GEOSITE,cn,DIRECT must be placed BEFORE catch-all DOMAIN-KEYWORD,."
+    );
+
+    // ---- C. Xray (`dns.queryStrategy = "UseIPv4"`, WeChat DNS/route, catch-all ordering, TCP-only UDP block) ----
+    let mut xr_bundle = bundle.clone();
+    xr_bundle.nodes.retain(|n| {
+        !matches!(
+            n.protocol,
+            ProtocolConfig::AnyTls(_) | ProtocolConfig::Hysteria2(_)
+        )
+    });
+    for g in &mut xr_bundle.proxy_groups {
+        g.members.retain(|id| *id != anytls_id && *id != hy2_id);
+        g.ordered_entries.retain(
+            |e| !matches!(e, OutboundTarget::Node(id) if *id == anytls_id || *id == hy2_id),
+        );
+    }
+    let xr = compile_bundle(&xr_bundle, CoreKind::Xray, &v4_opts).unwrap();
+    run_core_check(CoreKind::Xray, &xr.config_content, "json");
+    let xr_v: serde_json::Value = serde_json::from_str(&xr.config_content).unwrap();
+    assert_eq!(xr_v["dns"]["queryStrategy"], "UseIPv4");
+
+    let xr_rules = xr_v["routing"]["rules"].as_array().unwrap();
+    let xr_geosite_cn_pos = xr_rules
+        .iter()
+        .position(|r| r["domain"][0] == "geosite:cn" && r["outboundTag"] == "direct")
+        .unwrap();
+    let xr_catchall_pos = xr_rules.iter().position(|r| r["domain"][0] == ".").unwrap();
+    assert!(
+        xr_geosite_cn_pos < xr_catchall_pos,
+        "Xray geosite:cn -> direct must precede catch-all DOMAIN-KEYWORD,."
+    );
+    // Group resolves to JP-TCP-Only (`udp: false`), so UDP to that target must be rejected (`block`)
+    assert!(
+        xr_rules
+            .iter()
+            .any(|r| { r["network"] == "udp" && r["outboundTag"] == "block" })
+    );
+
+    // ---- D. Verify all other catch-all wildcard patterns (`DomainSuffix(".")`, `DomainWildcard("*")`, `DomainRegex(".*" / "^.+$")`)
+    //         and `override_destination = false` across Mihomo & Xray ----
+    for (kind, payload) in [
+        (TrafficRuleKind::DomainSuffix, "."),
+        (TrafficRuleKind::DomainWildcard, "*"),
+        (TrafficRuleKind::DomainRegex, ".*"),
+        (TrafficRuleKind::DomainRegex, "^.+$"),
+    ] {
+        let mut wc_bundle = xr_bundle.clone();
+        wc_bundle.runtime.sniffer.override_destination = false;
+        wc_bundle.traffic_rules = vec![TrafficRule::new(
+            kind,
+            payload,
+            OutboundTarget::Group(proxy_gid),
+        )];
+        let sb_wc = compile_bundle(&wc_bundle, CoreKind::SingBox, &v4_opts).unwrap();
+        run_core_check(CoreKind::SingBox, &sb_wc.config_content, "json");
+        let sb_wc_v: serde_json::Value = serde_json::from_str(&sb_wc.config_content).unwrap();
+        let rr = sb_wc_v["route"]["rules"].as_array().unwrap();
+        let cn_pos = rr
+            .iter()
+            .position(|r| r["rule_set"][0] == "geosite-cn" && r["outbound"] == "direct")
+            .unwrap();
+        let wc_pos = rr
+            .iter()
+            .position(|r| r["outbound"] == group_tag(proxy_gid))
+            .unwrap();
+        assert!(
+            cn_pos < wc_pos,
+            "geosite-cn must precede catch-all {kind:?}({payload})"
+        );
+
+        let mh_wc = compile_bundle(&wc_bundle, CoreKind::Mihomo, &v4_opts).unwrap();
+        run_core_check(CoreKind::Mihomo, &mh_wc.config_content, "yaml");
+        let mh_wc_v: serde_yaml::Value = serde_yaml::from_str(&mh_wc.config_content).unwrap();
+        assert_eq!(
+            mh_wc_v["sniffer"]["override-destination"].as_bool(),
+            Some(false)
+        );
+
+        let xr_wc = compile_bundle(&wc_bundle, CoreKind::Xray, &v4_opts).unwrap();
+        run_core_check(CoreKind::Xray, &xr_wc.config_content, "json");
+        let xr_wc_v: serde_json::Value = serde_json::from_str(&xr_wc.config_content).unwrap();
+        assert_eq!(xr_wc_v["inbounds"][0]["sniffing"]["routeOnly"], true);
+    }
+}

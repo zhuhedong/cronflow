@@ -2,9 +2,10 @@ use std::collections::{HashMap, HashSet};
 use std::net::IpAddr;
 
 use coreflow_ir::{
-    ChainId, CoreKind, GroupId, NodeDialOptions, NodeId, OutboundTarget, ProtocolConfig,
-    ProxyGroup, RoutingMode, SnifferConfig, StandaloneNode, TlsSettings, TrafficRuleKind,
-    TransportSettings, UnifiedIrBundle,
+    ChainId, CoreKind, ESSENTIAL_DOMESTIC_FAKE_IP_FILTER, ESSENTIAL_SNIFF_SKIP_DOMAINS, GroupId,
+    NodeDialOptions, NodeId, OutboundTarget, ProtocolConfig, ProxyGroup, RoutingMode,
+    SnifferConfig, StandaloneNode, TlsSettings, TrafficRuleKind, TransportSettings,
+    UnifiedIrBundle,
 };
 use serde_json::{Value, json};
 
@@ -14,8 +15,9 @@ use crate::compat::{
 use crate::compiler::{
     CompileOptions, CompiledArtifact, CoreCompiler, GroupDefaultDisposition, OutboundIndex,
     active_default_outbound_sub_id, build_dynamic_inbound_map_with_options, chain_hop_tag,
-    collect_group_compatible_nodes, group_tag, is_traffic_rule_active_for_default_sub, node_tag,
-    resolve_dialer_tag, resolve_group_default_disposition, resolved_group_ordered_entries,
+    collect_group_compatible_nodes, group_tag, is_catch_all_traffic_rule,
+    is_traffic_rule_active_for_default_sub, node_tag, resolve_dialer_tag,
+    resolve_group_default_disposition, resolved_group_ordered_entries,
     should_redirect_sub_group_rule,
 };
 use crate::override_engine::{deep_merge_json, run_js_override};
@@ -185,8 +187,21 @@ fn build_xray_sniffing(sniffer: &SnifferConfig, include_quic: bool) -> Value {
         "destOverride": dest_override,
         "routeOnly": !sniffer.override_destination
     });
-    if !sniffer.skip_domains.is_empty() {
-        obj["domainsExcluded"] = json!(sniffer.skip_domains);
+    let mut seen_excl = HashSet::new();
+    let mut excluded: Vec<String> = Vec::new();
+    for s in sniffer
+        .skip_domains
+        .iter()
+        .map(String::as_str)
+        .chain(ESSENTIAL_SNIFF_SKIP_DOMAINS.iter().copied())
+    {
+        let trimmed = s.trim();
+        if !trimmed.is_empty() && seen_excl.insert(trimmed.to_string()) {
+            excluded.push(trimmed.to_string());
+        }
+    }
+    if !excluded.is_empty() {
+        obj["domainsExcluded"] = json!(excluded);
     }
     obj
 }
@@ -316,10 +331,15 @@ impl CoreCompiler for XrayCompiler {
         let outbound_iface = opts.outbound_interface.as_deref();
         let mut outbounds: Vec<Value> = Vec::new();
         let mut compiled_node_ids: HashSet<NodeId> = HashSet::new();
+        let mut tcp_only_outbound_tags: HashSet<String> = HashSet::new();
         for node in &bundle.nodes {
-            match compile_xray_outbound(node, node_tag(node.id), None, outbound_iface) {
+            let tag = node_tag(node.id);
+            match compile_xray_outbound(node, tag.clone(), None, outbound_iface) {
                 Ok(v) => {
                     compiled_node_ids.insert(node.id);
+                    if !node.dial_opts.udp {
+                        tcp_only_outbound_tags.insert(tag);
+                    }
                     outbounds.push(v);
                 }
                 Err(err) => {
@@ -459,6 +479,9 @@ impl CoreCompiler for XrayCompiler {
             }
             if let Some(last_n) = last_resolved_node {
                 chain_exit_node_by_id.insert(chain.id, last_n);
+                if !last_n.dial_opts.udp && hop_targets.len() >= 2 {
+                    tcp_only_outbound_tags.insert(chain_hop_tag(chain.id, hop_targets.len() - 1));
+                }
             }
             outbounds.extend(c_outs);
             compiled_chain_ids.insert(chain.id);
@@ -553,6 +576,9 @@ impl CoreCompiler for XrayCompiler {
                 &mut visited,
             ) {
                 XrayGroupResolved::Node(chosen) => {
+                    if !chosen.dial_opts.udp {
+                        tcp_only_outbound_tags.insert(g_tag.clone());
+                    }
                     outbounds.push(compile_xray_outbound(
                         chosen,
                         g_tag,
@@ -564,6 +590,9 @@ impl CoreCompiler for XrayCompiler {
                     if let Some(chain) = bundle.chains.iter().find(|c| c.id == cid)
                         && let Some(&last_node) = chain_exit_node_by_id.get(&cid)
                     {
+                        if !last_node.dial_opts.udp {
+                            tcp_only_outbound_tags.insert(g_tag.clone());
+                        }
                         let prev_tag = if chain.hop_len() >= 2 {
                             Some(chain_hop_tag(chain.id, chain.hop_len() - 2))
                         } else {
@@ -694,6 +723,14 @@ impl CoreCompiler for XrayCompiler {
                 {
                     continue;
                 }
+                if tcp_only_outbound_tags.contains(&dyn_in.target_outbound_tag) {
+                    rules.push(json!({
+                        "type": "field",
+                        "inboundTag": [dyn_in.inbound_tag],
+                        "network": "udp",
+                        "outboundTag": "block"
+                    }));
+                }
                 rules.push(json!({
                     "type": "field",
                     "inboundTag": [dyn_in.inbound_tag],
@@ -703,6 +740,46 @@ impl CoreCompiler for XrayCompiler {
         }
 
         if rt.routing_mode == RoutingMode::Rule && !rt.app_whitelist_only {
+            let emit_xray_geo_rules = |rules_out: &mut Vec<Value>, done: &mut bool| {
+                if *done {
+                    return;
+                }
+                *done = true;
+                if rt.geo_routing.block_ads {
+                    rules_out.push(json!({
+                        "type": "field",
+                        "domain": ["geosite:category-ads-all"],
+                        "outboundTag": "block"
+                    }));
+                }
+                if rt.geo_routing.bypass_cn {
+                    let essential_domains: Vec<String> = ESSENTIAL_DOMESTIC_FAKE_IP_FILTER
+                        .iter()
+                        .map(|s| s.trim_start_matches("+.").trim_start_matches('.'))
+                        .filter(|s| !s.is_empty())
+                        .map(|s| format!("domain:{s}"))
+                        .collect();
+                    if !essential_domains.is_empty() {
+                        rules_out.push(json!({
+                            "type": "field",
+                            "domain": essential_domains,
+                            "outboundTag": "direct"
+                        }));
+                    }
+                    rules_out.push(json!({
+                        "type": "field",
+                        "domain": ["geosite:cn"],
+                        "outboundTag": "direct"
+                    }));
+                    rules_out.push(json!({
+                        "type": "field",
+                        "ip": ["geoip:cn"],
+                        "outboundTag": "direct"
+                    }));
+                }
+            };
+
+            let mut geo_emitted = false;
             let active_default_sub = active_default_outbound_sub_id(bundle);
             let mut sorted_traffic: Vec<_> = bundle
                 .traffic_rules
@@ -714,6 +791,12 @@ impl CoreCompiler for XrayCompiler {
                 let p = tr.payload.trim();
                 if p.is_empty() {
                     continue;
+                }
+                if !geo_emitted
+                    && (rt.geo_routing.bypass_cn || rt.geo_routing.block_ads)
+                    && is_catch_all_traffic_rule(tr)
+                {
+                    emit_xray_geo_rules(&mut rules, &mut geo_emitted);
                 }
                 let out_tag = if should_redirect_sub_group_rule(
                     &rt.default_outbound,
@@ -731,11 +814,22 @@ impl CoreCompiler for XrayCompiler {
                         "domain": [format!("full:{p}")],
                         "outboundTag": out_tag
                     }),
-                    TrafficRuleKind::DomainSuffix => json!({
-                        "type": "field",
-                        "domain": [format!("domain:{}", p.trim_start_matches('.'))],
-                        "outboundTag": out_tag
-                    }),
+                    TrafficRuleKind::DomainSuffix => {
+                        let clean = p
+                            .trim_start_matches("*.")
+                            .trim_start_matches("+.")
+                            .trim_start_matches('.');
+                        let dom_expr = if clean.is_empty() || clean == "*" {
+                            "regexp:.+".to_string()
+                        } else {
+                            format!("domain:{clean}")
+                        };
+                        json!({
+                            "type": "field",
+                            "domain": [dom_expr],
+                            "outboundTag": out_tag
+                        })
+                    }
                     TrafficRuleKind::DomainKeyword => json!({
                         "type": "field",
                         "domain": [p],
@@ -853,30 +947,36 @@ impl CoreCompiler for XrayCompiler {
                         }
                     }
                 };
-                rules.push(rule_obj);
+                if tcp_only_outbound_tags.contains(&out_tag) {
+                    let mut rule_mut = rule_obj;
+                    if let Some(net_str) = rule_mut.get("network").and_then(|v| v.as_str()) {
+                        if net_str.eq_ignore_ascii_case("udp") {
+                            rule_mut["outboundTag"] = json!("block");
+                        }
+                        rules.push(rule_mut);
+                    } else {
+                        let mut udp_reject = rule_mut.clone();
+                        udp_reject["network"] = json!("udp");
+                        udp_reject["outboundTag"] = json!("block");
+                        rule_mut["network"] = json!("tcp");
+                        rules.push(udp_reject);
+                        rules.push(rule_mut);
+                    }
+                } else {
+                    rules.push(rule_obj);
+                }
             }
 
-            if rt.geo_routing.block_ads {
-                rules.push(json!({
-                    "type": "field",
-                    "domain": ["geosite:category-ads-all"],
-                    "outboundTag": "block"
-                }));
-            }
-            if rt.geo_routing.bypass_cn {
-                rules.push(json!({
-                    "type": "field",
-                    "domain": ["geosite:cn"],
-                    "outboundTag": "direct"
-                }));
-                rules.push(json!({
-                    "type": "field",
-                    "ip": ["geoip:cn"],
-                    "outboundTag": "direct"
-                }));
-            }
+            emit_xray_geo_rules(&mut rules, &mut geo_emitted);
         }
 
+        if tcp_only_outbound_tags.contains(&default_tag) {
+            rules.push(json!({
+                "type": "field",
+                "network": "udp",
+                "outboundTag": "block"
+            }));
+        }
         rules.push(json!({
             "type": "field",
             "network": "tcp,udp",
@@ -886,7 +986,17 @@ impl CoreCompiler for XrayCompiler {
         let remote_dns = normalize_xray_dns_server(&rt.dns.remote_dns);
         let domestic_dns = normalize_xray_dns_server(&rt.dns.domestic_dns);
         let dns_servers = if rt.routing_mode == RoutingMode::Rule && rt.geo_routing.bypass_cn {
+            let essential_dns_domains: Vec<String> = ESSENTIAL_DOMESTIC_FAKE_IP_FILTER
+                .iter()
+                .map(|s| s.trim_start_matches("+.").trim_start_matches('.'))
+                .filter(|s| !s.is_empty())
+                .map(|s| format!("domain:{s}"))
+                .collect();
             json!([
+                {
+                    "address": domestic_dns,
+                    "domains": essential_dns_domains
+                },
                 {
                     "address": domestic_dns,
                     "domains": ["geosite:cn", "domain:lan", "domain:local"],
@@ -906,6 +1016,13 @@ impl CoreCompiler for XrayCompiler {
             ])
         };
 
+        let mut dns_obj = json!({
+            "servers": dns_servers
+        });
+        if opts.disable_ipv6 {
+            dns_obj["queryStrategy"] = json!("UseIPv4");
+        }
+
         let control_api_addr = format!("127.0.0.1:{}", rt.control_api_port);
         let mut root = json!({
             "log": { "loglevel": "warning" },
@@ -922,9 +1039,7 @@ impl CoreCompiler for XrayCompiler {
                     "statsOutboundDownlink": true
                 }
             },
-            "dns": {
-                "servers": dns_servers
-            },
+            "dns": dns_obj,
             "inbounds": inbounds,
             "outbounds": outbounds,
             "routing": {
@@ -1173,7 +1288,7 @@ fn compile_xray_outbound(
                 "method": cfg.method,
                 "password": cfg.password
             });
-            if node.dial_opts.udp_over_tcp {
+            if node.dial_opts.udp && node.dial_opts.udp_over_tcp {
                 srv["uot"] = json!(true);
             }
             json!({

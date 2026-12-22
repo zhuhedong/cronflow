@@ -2,10 +2,10 @@ use std::collections::{HashMap, HashSet};
 use std::net::IpAddr;
 
 use coreflow_ir::{
-    AppMatcher, ChainId, CoreKind, EngineMode, GroupId, NodeDialOptions, NodeId, OutboundTarget,
-    ProtocolConfig, ProxyGroup, ProxyGroupKind, RoutingMode, StandaloneNode, TlsSettings,
-    TrafficRuleKind, TransportSettings, UnifiedIrBundle, normalize_ruleset_behavior,
-    normalize_ruleset_format, sanitize_ruleset_stem,
+    AppMatcher, ChainId, CoreKind, ESSENTIAL_DOMESTIC_FAKE_IP_FILTER, ESSENTIAL_SNIFF_SKIP_DOMAINS,
+    EngineMode, GroupId, NodeDialOptions, NodeId, OutboundTarget, ProtocolConfig, ProxyGroup,
+    ProxyGroupKind, RoutingMode, StandaloneNode, TlsSettings, TrafficRuleKind, TransportSettings,
+    UnifiedIrBundle, normalize_ruleset_behavior, normalize_ruleset_format, sanitize_ruleset_stem,
 };
 use serde_yaml::{Mapping, Value};
 
@@ -15,8 +15,9 @@ use crate::compat::{
 use crate::compiler::{
     CompileOptions, CompiledArtifact, CoreCompiler, GroupDefaultDisposition, OutboundIndex,
     active_default_outbound_sub_id, build_dynamic_inbound_map_with_options, chain_hop_tag,
-    collect_group_compatible_nodes, group_tag, is_traffic_rule_active_for_default_sub, node_tag,
-    resolve_dialer_tag, resolve_group_default_disposition, resolved_group_ordered_entries,
+    collect_group_compatible_nodes, group_tag, is_catch_all_traffic_rule,
+    is_traffic_rule_active_for_default_sub, node_tag, resolve_dialer_tag,
+    resolve_group_default_disposition, resolved_group_ordered_entries,
     should_redirect_sub_group_rule,
 };
 use crate::override_engine::{apply_js_override_to_yaml, apply_yaml_deep_merge};
@@ -101,6 +102,7 @@ impl CoreCompiler for MihomoCompiler {
             "bind-address",
             Value::String("127.0.0.1".to_string()),
         );
+        insert_kv(&mut root, "ipv6", Value::Bool(!opts.disable_ipv6));
         insert_kv(&mut root, "mode", Value::String(mode_str.to_string()));
         insert_kv(&mut root, "log-level", Value::String("info".to_string()));
         insert_kv(&mut root, "unified-delay", Value::Bool(true));
@@ -205,19 +207,22 @@ impl CoreCompiler for MihomoCompiler {
                 insert_kv(&mut sniff_map, "QUIC", Value::Mapping(q));
             }
             insert_kv(&mut sniffer, "sniff", Value::Mapping(sniff_map));
-            if !rt.sniffer.skip_domains.is_empty() {
-                insert_kv(
-                    &mut sniffer,
-                    "skip-domain",
-                    Value::Sequence(
-                        rt.sniffer
-                            .skip_domains
-                            .iter()
-                            .cloned()
-                            .map(Value::String)
-                            .collect(),
-                    ),
-                );
+            let mut seen_skip = HashSet::new();
+            let mut skip_seq: Vec<Value> = Vec::new();
+            for s in rt
+                .sniffer
+                .skip_domains
+                .iter()
+                .map(String::as_str)
+                .chain(ESSENTIAL_SNIFF_SKIP_DOMAINS.iter().copied())
+            {
+                let trimmed = s.trim();
+                if !trimmed.is_empty() && seen_skip.insert(trimmed.to_string()) {
+                    skip_seq.push(Value::String(trimmed.to_string()));
+                }
+            }
+            if !skip_seq.is_empty() {
+                insert_kv(&mut sniffer, "skip-domain", Value::Sequence(skip_seq));
             }
             insert_kv(&mut root, "sniffer", Value::Mapping(sniffer));
         }
@@ -235,7 +240,7 @@ impl CoreCompiler for MihomoCompiler {
                 Value::String(format!("127.0.0.1:{dns_port}")),
             );
         }
-        insert_kv(&mut dns, "ipv6", Value::Bool(true));
+        insert_kv(&mut dns, "ipv6", Value::Bool(!opts.disable_ipv6));
         insert_kv(&mut dns, "respect-rules", Value::Bool(true));
         insert_kv(
             &mut dns,
@@ -251,22 +256,33 @@ impl CoreCompiler for MihomoCompiler {
             "fake-ip-range",
             Value::String(rt.dns.fake_ip_v4_range.clone()),
         );
-        insert_kv(
-            &mut dns,
-            "fake-ip-range6",
-            Value::String(rt.dns.fake_ip_v6_range.clone()),
-        );
-        insert_kv(
-            &mut dns,
-            "fake-ip-filter",
-            Value::Sequence(
-                rt.dns
-                    .fake_ip_filter
-                    .iter()
-                    .map(|s| Value::String(s.clone()))
-                    .collect(),
-            ),
-        );
+        if !opts.disable_ipv6 {
+            insert_kv(
+                &mut dns,
+                "fake-ip-range6",
+                Value::String(rt.dns.fake_ip_v6_range.clone()),
+            );
+        }
+        let mut seen_fip_filter = HashSet::new();
+        let mut fip_filter_seq: Vec<Value> = Vec::new();
+        let extra_fip: &[&str] = if rt.geo_routing.bypass_cn {
+            ESSENTIAL_DOMESTIC_FAKE_IP_FILTER
+        } else {
+            &[]
+        };
+        for s in rt
+            .dns
+            .fake_ip_filter
+            .iter()
+            .map(String::as_str)
+            .chain(extra_fip.iter().copied())
+        {
+            let trimmed = s.trim();
+            if !trimmed.is_empty() && seen_fip_filter.insert(trimmed.to_string()) {
+                fip_filter_seq.push(Value::String(trimmed.to_string()));
+            }
+        }
+        insert_kv(&mut dns, "fake-ip-filter", Value::Sequence(fip_filter_seq));
         insert_kv(
             &mut dns,
             "default-nameserver",
@@ -302,6 +318,11 @@ impl CoreCompiler for MihomoCompiler {
                 insert_kv(
                     &mut ns_policy,
                     "geosite:cn,private",
+                    Value::String(rt.dns.domestic_dns.clone()),
+                );
+                insert_kv(
+                    &mut ns_policy,
+                    &ESSENTIAL_DOMESTIC_FAKE_IP_FILTER.join(","),
                     Value::String(rt.dns.domestic_dns.clone()),
                 );
             }
@@ -998,6 +1019,52 @@ impl CoreCompiler for MihomoCompiler {
             }
 
             if !rt.app_whitelist_only {
+                let emit_mihomo_geo_rules = |rules_out: &mut Vec<Value>, done: &mut bool| {
+                    if *done {
+                        return;
+                    }
+                    *done = true;
+                    if rt.geo_routing.block_ads {
+                        let has_ads = rules_out
+                            .iter()
+                            .any(|r| r.as_str().is_some_and(|s| s.contains("category-ads-all")));
+                        if !has_ads {
+                            rules_out
+                                .push(Value::String("GEOSITE,category-ads-all,REJECT".to_string()));
+                        }
+                    }
+                    if rt.geo_routing.bypass_cn {
+                        for dom in ESSENTIAL_DOMESTIC_FAKE_IP_FILTER {
+                            let clean = dom.trim_start_matches("+.").trim_start_matches('.');
+                            if !clean.is_empty() {
+                                let rule_line = format!("DOMAIN-SUFFIX,{clean},DIRECT");
+                                let already = rules_out.iter().any(|r| {
+                                    r.as_str()
+                                        .is_some_and(|s| s.eq_ignore_ascii_case(&rule_line))
+                                });
+                                if !already {
+                                    rules_out.push(Value::String(rule_line));
+                                }
+                            }
+                        }
+                        let has_geosite_cn = rules_out.iter().any(|r| {
+                            r.as_str()
+                                .is_some_and(|s| s.to_ascii_uppercase().starts_with("GEOSITE,CN,"))
+                        });
+                        if !has_geosite_cn {
+                            rules_out.push(Value::String("GEOSITE,cn,DIRECT".to_string()));
+                        }
+                        let has_geoip_cn = rules_out.iter().any(|r| {
+                            r.as_str()
+                                .is_some_and(|s| s.to_ascii_uppercase().starts_with("GEOIP,CN,"))
+                        });
+                        if !has_geoip_cn {
+                            rules_out.push(Value::String("GEOIP,cn,DIRECT,no-resolve".to_string()));
+                        }
+                    }
+                };
+
+                let mut geo_emitted = false;
                 let active_default_sub = active_default_outbound_sub_id(bundle);
                 let mut sorted_traffic: Vec<_> = bundle
                     .traffic_rules
@@ -1009,6 +1076,12 @@ impl CoreCompiler for MihomoCompiler {
                     let raw_payload = tr.payload.trim();
                     if raw_payload.is_empty() {
                         continue;
+                    }
+                    if !geo_emitted
+                        && (rt.geo_routing.bypass_cn || rt.geo_routing.block_ads)
+                        && is_catch_all_traffic_rule(tr)
+                    {
+                        emit_mihomo_geo_rules(&mut rules, &mut geo_emitted);
                     }
                     let target = if should_redirect_sub_group_rule(
                         &rt.default_outbound,
@@ -1040,23 +1113,31 @@ impl CoreCompiler for MihomoCompiler {
                         continue;
                     }
 
-                    let payload = match tr.kind {
-                        TrafficRuleKind::GeoSite => raw_payload
-                            .strip_prefix("geosite-")
-                            .or_else(|| raw_payload.strip_prefix("GEOSITE-"))
-                            .unwrap_or(raw_payload)
-                            .to_string(),
-                        TrafficRuleKind::GeoIp => raw_payload
-                            .strip_prefix("geoip-")
-                            .or_else(|| raw_payload.strip_prefix("GEOIP-"))
-                            .unwrap_or(raw_payload)
-                            .to_string(),
-                        TrafficRuleKind::DstPort | TrafficRuleKind::SrcPort => {
-                            raw_payload.replace(':', "-")
+                    let is_wildcard_suffix = tr.kind == TrafficRuleKind::DomainSuffix
+                        && matches!(raw_payload, "." | "*" | "*." | "+.");
+                    let payload = if is_wildcard_suffix {
+                        "*".to_string()
+                    } else {
+                        match tr.kind {
+                            TrafficRuleKind::GeoSite => raw_payload
+                                .strip_prefix("geosite-")
+                                .or_else(|| raw_payload.strip_prefix("GEOSITE-"))
+                                .unwrap_or(raw_payload)
+                                .to_string(),
+                            TrafficRuleKind::GeoIp => raw_payload
+                                .strip_prefix("geoip-")
+                                .or_else(|| raw_payload.strip_prefix("GEOIP-"))
+                                .unwrap_or(raw_payload)
+                                .to_string(),
+                            TrafficRuleKind::DstPort | TrafficRuleKind::SrcPort => {
+                                raw_payload.replace(':', "-")
+                            }
+                            _ => raw_payload.to_string(),
                         }
-                        _ => raw_payload.to_string(),
                     };
-                    let effective_kind = if tr.kind == TrafficRuleKind::IpCidr && tr.source_match {
+                    let effective_kind = if is_wildcard_suffix {
+                        TrafficRuleKind::DomainWildcard
+                    } else if tr.kind == TrafficRuleKind::IpCidr && tr.source_match {
                         TrafficRuleKind::SrcIpCidr
                     } else {
                         tr.kind
@@ -1090,29 +1171,7 @@ impl CoreCompiler for MihomoCompiler {
                     )));
                 }
 
-                if rt.geo_routing.block_ads {
-                    let has_ads = rules
-                        .iter()
-                        .any(|r| r.as_str().is_some_and(|s| s.contains("category-ads-all")));
-                    if !has_ads {
-                        rules.push(Value::String("GEOSITE,category-ads-all,REJECT".to_string()));
-                    }
-                }
-
-                if rt.geo_routing.bypass_cn {
-                    let has_geosite_cn = rules
-                        .iter()
-                        .any(|r| r.as_str().is_some_and(|s| s.starts_with("GEOSITE,cn,")));
-                    if !has_geosite_cn {
-                        rules.push(Value::String("GEOSITE,cn,DIRECT".to_string()));
-                    }
-                    let has_geoip_cn = rules
-                        .iter()
-                        .any(|r| r.as_str().is_some_and(|s| s.starts_with("GEOIP,cn,")));
-                    if !has_geoip_cn {
-                        rules.push(Value::String("GEOIP,cn,DIRECT,no-resolve".to_string()));
-                    }
-                }
+                emit_mihomo_geo_rules(&mut rules, &mut geo_emitted);
             }
         }
 
@@ -1494,7 +1553,7 @@ fn compile_mihomo_proxy(
     if !omit_port {
         insert_kv(&mut m, "port", Value::Number(node.port.into()));
     }
-    insert_kv(&mut m, "udp", Value::Bool(true));
+    insert_kv(&mut m, "udp", Value::Bool(node.dial_opts.udp));
 
     if node.dial_opts.tfo {
         insert_kv(&mut m, "tfo", Value::Bool(true));
@@ -1723,7 +1782,7 @@ fn compile_mihomo_proxy(
             insert_kv(&mut m, "type", Value::String("ss".to_string()));
             insert_kv(&mut m, "cipher", Value::String(cfg.method.clone()));
             insert_kv(&mut m, "password", Value::String(cfg.password.clone()));
-            if node.dial_opts.udp_over_tcp {
+            if node.dial_opts.udp && node.dial_opts.udp_over_tcp {
                 insert_kv(&mut m, "udp-over-tcp", Value::Bool(true));
             }
             if let Some(plugin) = &cfg.plugin
@@ -1857,7 +1916,7 @@ fn compile_mihomo_proxy(
         }
         ProtocolConfig::Socks5(cfg) => {
             insert_kv(&mut m, "type", Value::String("socks5".to_string()));
-            if node.dial_opts.udp_over_tcp {
+            if node.dial_opts.udp && node.dial_opts.udp_over_tcp {
                 insert_kv(&mut m, "udp-over-tcp", Value::Bool(true));
             }
             if let Some(u) = &cfg.username

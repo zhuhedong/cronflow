@@ -3,10 +3,10 @@ use std::net::{IpAddr, Ipv4Addr, Ipv6Addr};
 
 use base64::Engine as _;
 use coreflow_ir::{
-    AppMatcher, ChainId, CoreKind, EngineMode, GroupId, NodeDialOptions, NodeId, OutboundTarget,
-    ProtocolConfig, ProxyGroup, ProxyGroupKind, RoutingMode, StandaloneNode, TlsSettings,
-    TrafficRuleKind, TransportSettings, UnifiedIrBundle, normalize_ruleset_format,
-    sanitize_ruleset_stem,
+    AppMatcher, ChainId, CoreKind, ESSENTIAL_DOMESTIC_FAKE_IP_FILTER, ESSENTIAL_SNIFF_SKIP_DOMAINS,
+    EngineMode, GroupId, NodeDialOptions, NodeId, OutboundTarget, ProtocolConfig, ProxyGroup,
+    ProxyGroupKind, RoutingMode, StandaloneNode, TlsSettings, TrafficRuleKind, TransportSettings,
+    UnifiedIrBundle, normalize_ruleset_format, sanitize_ruleset_stem,
 };
 use serde_json::{Value, json};
 
@@ -15,8 +15,8 @@ use crate::compiler::{
     CompileOptions, CompiledArtifact, CoreCompiler, GroupDefaultDisposition, OutboundIndex,
     SINGBOX_DEFAULT_SELECTOR, active_default_outbound_sub_id,
     build_dynamic_inbound_map_with_options, chain_hop_tag, collect_group_compatible_nodes,
-    group_tag, is_traffic_rule_active_for_default_sub, node_tag, resolve_dialer_tag,
-    resolve_group_default_disposition, resolved_group_ordered_entries,
+    group_tag, is_catch_all_traffic_rule, is_traffic_rule_active_for_default_sub, node_tag,
+    resolve_dialer_tag, resolve_group_default_disposition, resolved_group_ordered_entries,
     should_redirect_sub_group_rule, singbox_clash_mode_name,
 };
 use crate::override_engine::{deep_merge_json, run_js_override};
@@ -97,16 +97,27 @@ impl CoreCompiler for SingBoxCompiler {
         if tun_active {
             // Do NOT exclude `172.19.0.0/16` (contains TUN IPv4 `172.19.0.1/30`) or `fc00::/7`
             // (contains IPv6 Fake-IP `fc00::/18` and TUN IPv6 `fdfe:dcba:9876::1/126`).
-            #[cfg_attr(not(target_os = "macos"), allow(unused_mut))]
-            let mut tun = json!({
-                "type": "tun",
-                "tag": "tun-in",
-                "address": ["172.19.0.1/30", "fdfe:dcba:9876::1/126"],
-                "mtu": 1500,
-                "auto_route": true,
-                "strict_route": true,
-                "stack": rt.tun_stack.as_str(),
-                "route_exclude_address": [
+            // When `opts.disable_ipv6` is set, omit TUN IPv6 addresses and IPv6 exclude CIDRs so
+            // `utun88` installs zero IPv6 routes on IPv4-only networks.
+            let tun_addresses = if opts.disable_ipv6 {
+                json!(["172.19.0.1/30"])
+            } else {
+                json!(["172.19.0.1/30", "fdfe:dcba:9876::1/126"])
+            };
+            let route_exclude = if opts.disable_ipv6 {
+                json!([
+                    "127.0.0.0/8",
+                    "10.0.0.0/8",
+                    "172.16.0.0/15",
+                    "172.18.0.0/16",
+                    "172.20.0.0/14",
+                    "172.24.0.0/13",
+                    "192.168.0.0/16",
+                    "169.254.0.0/16",
+                    "224.0.0.0/4"
+                ])
+            } else {
+                json!([
                     "127.0.0.0/8",
                     "10.0.0.0/8",
                     "172.16.0.0/15",
@@ -119,7 +130,18 @@ impl CoreCompiler for SingBoxCompiler {
                     "::1/128",
                     "fe80::/10",
                     "ff00::/8"
-                ]
+                ])
+            };
+            #[cfg_attr(not(target_os = "macos"), allow(unused_mut))]
+            let mut tun = json!({
+                "type": "tun",
+                "tag": "tun-in",
+                "address": tun_addresses,
+                "mtu": 1500,
+                "auto_route": true,
+                "strict_route": true,
+                "stack": rt.tun_stack.as_str(),
+                "route_exclude_address": route_exclude
             });
             #[cfg(target_os = "macos")]
             if opts.outbound_interface.is_some() {
@@ -135,7 +157,7 @@ impl CoreCompiler for SingBoxCompiler {
         let mut compiled_node_ids: HashSet<NodeId> = HashSet::new();
         let mut failed_nodes: Vec<(NodeId, AdapterError)> = Vec::new();
         for node in &bundle.nodes {
-            match compile_singbox_target(node, node_tag(node.id), None, None) {
+            match compile_singbox_target(node, node_tag(node.id), None, None, opts.disable_ipv6) {
                 Ok(SingBoxTarget::Outbound(v)) => {
                     compiled_node_ids.insert(node.id);
                     outbounds.push(v);
@@ -245,6 +267,7 @@ impl CoreCompiler for SingBoxCompiler {
                                             &dns_tag,
                                             &rt.dns.remote_dns,
                                             Some(ptag),
+                                            opts.disable_ipv6,
                                         ),
                                     ));
                                 }
@@ -261,6 +284,7 @@ impl CoreCompiler for SingBoxCompiler {
                             tag.clone(),
                             detour,
                             domain_resolver.as_deref(),
+                            opts.disable_ipv6,
                         ) {
                             Ok(SingBoxTarget::Outbound(v)) => c_outs.push(v),
                             Ok(SingBoxTarget::Endpoint(v)) => c_eps.push(v),
@@ -312,6 +336,7 @@ impl CoreCompiler for SingBoxCompiler {
                                                 &dns_tag,
                                                 &rt.dns.remote_dns,
                                                 Some(ptag),
+                                                opts.disable_ipv6,
                                             ),
                                         ));
                                     }
@@ -324,6 +349,7 @@ impl CoreCompiler for SingBoxCompiler {
                                     mtag.clone(),
                                     Some(ptag.clone()),
                                     resolver_tag.as_deref(),
+                                    opts.disable_ipv6,
                                 ) {
                                     Ok(SingBoxTarget::Outbound(v)) => {
                                         hop_member_tags.push(mtag);
@@ -501,14 +527,20 @@ impl CoreCompiler for SingBoxCompiler {
                         &dns_tag,
                         &rt.dns.remote_dns,
                         Some(&detour),
+                        opts.disable_ipv6,
                     ));
                 }
                 Some(dns_tag)
             } else {
                 None
             };
-            match compile_singbox_target(node, tag.clone(), Some(detour), resolver_tag.as_deref())?
-            {
+            match compile_singbox_target(
+                node,
+                tag.clone(),
+                Some(detour),
+                resolver_tag.as_deref(),
+                opts.disable_ipv6,
+            )? {
                 SingBoxTarget::Outbound(v) => {
                     if let Some(slot) = outbounds.iter_mut().find(|o| o["tag"] == tag.as_str()) {
                         *slot = v;
@@ -739,26 +771,50 @@ impl CoreCompiler for SingBoxCompiler {
 
         let mut dns_servers: Vec<Value> = vec![
             json!({ "type": "local", "tag": "local-dns" }),
-            build_singbox_dns_server("domestic-dns", &rt.dns.domestic_dns, None),
-            build_singbox_dns_server("remote-dns", &rt.dns.remote_dns, remote_detour),
+            build_singbox_dns_server(
+                "domestic-dns",
+                &rt.dns.domestic_dns,
+                None,
+                opts.disable_ipv6,
+            ),
+            build_singbox_dns_server(
+                "remote-dns",
+                &rt.dns.remote_dns,
+                remote_detour,
+                opts.disable_ipv6,
+            ),
         ];
         dns_servers.extend(chain_hop_dns_servers);
 
         let fakeip_enabled =
             tun_active && rt.dns.enable_fake_ip && rt.routing_mode != RoutingMode::Direct;
         if fakeip_enabled {
-            dns_servers.push(json!({
+            let mut fip = json!({
                 "type": "fakeip",
                 "tag": "fakeip",
                 "inet4_range": rt.dns.fake_ip_v4_range,
-                "inet6_range": rt.dns.fake_ip_v6_range
-            }));
+            });
+            if !opts.disable_ipv6 {
+                fip["inet6_range"] = json!(rt.dns.fake_ip_v6_range);
+            }
+            dns_servers.push(fip);
         }
 
         let mut seen_suffixes = HashSet::new();
         let mut local_suffixes: Vec<String> = Vec::new();
         let mut domestic_filter_suffixes: Vec<String> = Vec::new();
-        for s in &rt.dns.fake_ip_filter {
+        let essential_iter: &[&str] = if rt.geo_routing.bypass_cn {
+            ESSENTIAL_DOMESTIC_FAKE_IP_FILTER
+        } else {
+            &[]
+        };
+        for s in rt
+            .dns
+            .fake_ip_filter
+            .iter()
+            .map(String::as_str)
+            .chain(essential_iter.iter().copied())
+        {
             let clean = s
                 .trim()
                 .trim_start_matches("*.")
@@ -779,7 +835,22 @@ impl CoreCompiler for SingBoxCompiler {
             }
         }
 
+        let fakeip_query_types = if opts.disable_ipv6 {
+            json!(["A"])
+        } else {
+            json!(["A", "AAAA"])
+        };
+
         let mut dns_rules: Vec<Value> = Vec::new();
+        if opts.disable_ipv6 {
+            // Suppress AAAA and HTTPS (SVCB type 65 `ipv6hint`) queries immediately with NOERROR
+            // so Happy Eyeballs clients never attempt dead IPv6 handshakes on IPv4-only networks.
+            dns_rules.push(json!({
+                "query_type": ["AAAA", "HTTPS"],
+                "action": "predefined",
+                "rcode": "NOERROR"
+            }));
+        }
         if !local_suffixes.is_empty() {
             dns_rules.push(json!({
                 "domain_suffix": local_suffixes,
@@ -806,7 +877,7 @@ impl CoreCompiler for SingBoxCompiler {
                 dns_rules.push(json!({
                     "clash_mode": "Global",
                     "inbound": ["tun-in"],
-                    "query_type": ["A", "AAAA"],
+                    "query_type": fakeip_query_types.clone(),
                     "server": "fakeip"
                 }));
             }
@@ -859,16 +930,20 @@ impl CoreCompiler for SingBoxCompiler {
         if fakeip_enabled {
             dns_rules.push(json!({
                 "inbound": ["tun-in"],
-                "query_type": ["A", "AAAA"],
+                "query_type": fakeip_query_types,
                 "server": "fakeip"
             }));
         }
 
-        let dns = json!({
+        let mut dns = json!({
             "servers": dns_servers,
             "rules": dns_rules,
-            "final": dns_final
+            "final": dns_final,
+            "reverse_mapping": true
         });
+        if opts.disable_ipv6 {
+            dns["strategy"] = json!("ipv4_only");
+        }
 
         // 4. Route rules & remote/local/inline rule_set synthesis (sing-box 1.14+ schema)
         let mut rules: Vec<Value> = Vec::new();
@@ -884,11 +959,15 @@ impl CoreCompiler for SingBoxCompiler {
                 sniffers.push("quic");
             }
             if !sniffers.is_empty() {
-                rules.push(json!({
-                    "action": "sniff",
-                    "sniffer": sniffers,
-                    "timeout": "300ms"
-                }));
+                // Note: `sing-box 1.13+/1.14` removed `override_destination` from `RuleActionSniff`
+                // (`unknown field "override_destination"` in `sing-box check`) because `action: "sniff"`
+                // is routing-only on real-IP flows, while `dns.reverse_mapping: true` restores
+                // `metadata.Domain` before `route.rules` so `skip_domains` and port `5223` (Apple Push)
+                // bypass the 300ms TCP sniff stall for WeChat binary MMTLS & server-speaks-first streams.
+                rules.push(build_singbox_sniff_rule(
+                    &sniffers,
+                    &rt.sniffer.skip_domains,
+                ));
             }
         }
         // `protocol: dns` needs the sniff action; the port match and `dns-local-in` inbound match
@@ -1063,6 +1142,97 @@ impl CoreCompiler for SingBoxCompiler {
                     }
                 }
 
+                let fakeip_resolve_cidrs: Vec<String> = if fakeip_enabled {
+                    let mut cidrs = Vec::with_capacity(2);
+                    let v4 = normalize_cidr(&rt.dns.fake_ip_v4_range);
+                    if !v4.is_empty() {
+                        cidrs.push(v4);
+                    }
+                    if !opts.disable_ipv6 {
+                        let v6 = normalize_cidr(&rt.dns.fake_ip_v6_range);
+                        if !v6.is_empty() {
+                            cidrs.push(v6);
+                        }
+                    }
+                    cidrs
+                } else {
+                    Vec::new()
+                };
+                let mut fakeip_resolve_emitted = false;
+                let mut geo_emitted = false;
+
+                let emit_fakeip_resolve = |rules_out: &mut Vec<Value>, emitted: &mut bool| {
+                    if !*emitted && !fakeip_resolve_cidrs.is_empty() {
+                        *emitted = true;
+                        let mut resolve_rule = json!({
+                            "ip_cidr": fakeip_resolve_cidrs,
+                            "action": "resolve"
+                        });
+                        if opts.disable_ipv6 {
+                            resolve_rule["strategy"] = json!("ipv4_only");
+                        }
+                        rules_out.push(resolve_rule);
+                    }
+                };
+
+                let emit_geo_rules = |rules_out: &mut Vec<Value>,
+                                      rule_sets_out: &mut Vec<Value>,
+                                      seen_rs: &mut HashSet<String>,
+                                      resolve_emitted: &mut bool,
+                                      done: &mut bool| {
+                    if *done {
+                        return;
+                    }
+                    *done = true;
+                    if rt.geo_routing.block_ads {
+                        let ads_tag = "geosite-category-ads-all";
+                        if seen_rs.insert(ads_tag.to_string()) {
+                            rule_sets_out.push(make_remote_rule_set(
+                                ads_tag,
+                                "https://raw.githubusercontent.com/SagerNet/sing-geosite/rule-set/geosite-category-ads-all.srs",
+                            ));
+                        }
+                        rules_out.push(json!({
+                            "rule_set": [ads_tag],
+                            "action": "reject"
+                        }));
+                    }
+                    if rt.geo_routing.bypass_cn {
+                        let essential_direct: Vec<&str> = ESSENTIAL_DOMESTIC_FAKE_IP_FILTER
+                            .iter()
+                            .map(|s| s.trim_start_matches("+.").trim_start_matches('.'))
+                            .filter(|s| !s.is_empty())
+                            .collect();
+                        if !essential_direct.is_empty() {
+                            rules_out.push(json!({
+                                "domain_suffix": essential_direct,
+                                "outbound": "direct"
+                            }));
+                        }
+                        if seen_rs.insert("geosite-cn".to_string()) {
+                            rule_sets_out.push(make_remote_rule_set(
+                                "geosite-cn",
+                                "https://raw.githubusercontent.com/SagerNet/sing-geosite/rule-set/geosite-cn.srs",
+                            ));
+                        }
+                        rules_out.push(json!({
+                            "rule_set": ["geosite-cn"],
+                            "outbound": "direct"
+                        }));
+                        emit_fakeip_resolve(rules_out, resolve_emitted);
+                        if seen_rs.insert("geoip-cn".to_string()) {
+                            rule_sets_out.push(make_remote_rule_set(
+                                "geoip-cn",
+                                "https://raw.githubusercontent.com/SagerNet/sing-geoip/rule-set/geoip-cn.srs",
+                            ));
+                        }
+                        rules_out.push(json!({
+                            "rule_set": ["geoip-cn"],
+                            "outbound": "direct"
+                        }));
+                    }
+                };
+
                 let active_default_sub = active_default_outbound_sub_id(bundle);
                 let mut sorted_traffic: Vec<_> = bundle
                     .traffic_rules
@@ -1074,6 +1244,26 @@ impl CoreCompiler for SingBoxCompiler {
                     let payload = tr.payload.trim();
                     if payload.is_empty() {
                         continue;
+                    }
+                    if !geo_emitted
+                        && (rt.geo_routing.bypass_cn || rt.geo_routing.block_ads)
+                        && is_catch_all_traffic_rule(tr)
+                    {
+                        emit_geo_rules(
+                            &mut rules,
+                            &mut rule_sets,
+                            &mut seen_rule_sets,
+                            &mut fakeip_resolve_emitted,
+                            &mut geo_emitted,
+                        );
+                    }
+                    let needs_fakeip_resolve = !tr.no_resolve
+                        && !tr.source_match
+                        && (matches!(tr.kind, TrafficRuleKind::IpCidr | TrafficRuleKind::GeoIp)
+                            || (tr.kind == TrafficRuleKind::RuleSet
+                                && payload.to_ascii_lowercase().starts_with("geoip-")));
+                    if needs_fakeip_resolve {
+                        emit_fakeip_resolve(&mut rules, &mut fakeip_resolve_emitted);
                     }
                     let outbound = if should_redirect_sub_group_rule(
                         &rt.default_outbound,
@@ -1088,7 +1278,15 @@ impl CoreCompiler for SingBoxCompiler {
                     let rule_val = match tr.kind {
                         TrafficRuleKind::Domain => Some(json!({ "domain": [payload] })),
                         TrafficRuleKind::DomainSuffix => {
-                            Some(json!({ "domain_suffix": [payload.trim_start_matches('.')] }))
+                            let clean = payload
+                                .trim_start_matches("*.")
+                                .trim_start_matches("+.")
+                                .trim_start_matches('.');
+                            if clean.is_empty() || clean == "*" {
+                                Some(json!({ "domain_regex": [".+"] }))
+                            } else {
+                                Some(json!({ "domain_suffix": [clean] }))
+                            }
                         }
                         TrafficRuleKind::DomainKeyword => {
                             Some(json!({ "domain_keyword": [payload] }))
@@ -1198,38 +1396,13 @@ impl CoreCompiler for SingBoxCompiler {
                     }
                 }
 
-                if rt.geo_routing.block_ads {
-                    let ads_tag = "geosite-category-ads-all";
-                    if seen_rule_sets.insert(ads_tag.to_string()) {
-                        rule_sets.push(make_remote_rule_set(
-                            ads_tag,
-                            "https://raw.githubusercontent.com/SagerNet/sing-geosite/rule-set/geosite-category-ads-all.srs",
-                        ));
-                    }
-                    rules.push(json!({
-                        "rule_set": [ads_tag],
-                        "action": "reject"
-                    }));
-                }
-
-                if rt.geo_routing.bypass_cn {
-                    if seen_rule_sets.insert("geosite-cn".to_string()) {
-                        rule_sets.push(make_remote_rule_set(
-                            "geosite-cn",
-                            "https://raw.githubusercontent.com/SagerNet/sing-geosite/rule-set/geosite-cn.srs",
-                        ));
-                    }
-                    if seen_rule_sets.insert("geoip-cn".to_string()) {
-                        rule_sets.push(make_remote_rule_set(
-                            "geoip-cn",
-                            "https://raw.githubusercontent.com/SagerNet/sing-geoip/rule-set/geoip-cn.srs",
-                        ));
-                    }
-                    rules.push(json!({
-                        "rule_set": ["geosite-cn", "geoip-cn"],
-                        "outbound": "direct"
-                    }));
-                }
+                emit_geo_rules(
+                    &mut rules,
+                    &mut rule_sets,
+                    &mut seen_rule_sets,
+                    &mut fakeip_resolve_emitted,
+                    &mut geo_emitted,
+                );
             }
         }
 
@@ -1257,7 +1430,7 @@ impl CoreCompiler for SingBoxCompiler {
         };
 
         let mut route = json!({
-            "default_domain_resolver": "domestic-dns",
+            "default_domain_resolver": build_domain_resolver_value("domestic-dns", opts.disable_ipv6),
             "rules": rules,
             "final": final_outbound
         });
@@ -1964,7 +2137,75 @@ fn apply_route_target(mut rule: Value, target_tag: &str) -> Value {
     rule
 }
 
-fn build_singbox_dns_server(tag: &str, raw_addr: &str, detour: Option<&str>) -> Value {
+fn build_domain_resolver_value(server_tag: &str, disable_ipv6: bool) -> Value {
+    if disable_ipv6 {
+        json!({
+            "server": server_tag,
+            "strategy": "ipv4_only"
+        })
+    } else {
+        json!(server_tag)
+    }
+}
+
+fn build_singbox_sniff_rule(sniffers: &[&'static str], skip_domains: &[String]) -> Value {
+    let mut seen = HashSet::new();
+    let mut exact_domains: Vec<String> = Vec::new();
+    let mut suffixes: Vec<String> = Vec::new();
+    let mut regexes: Vec<String> = Vec::new();
+
+    for raw in skip_domains
+        .iter()
+        .map(String::as_str)
+        .chain(ESSENTIAL_SNIFF_SKIP_DOMAINS.iter().copied())
+    {
+        let pat = raw.trim();
+        if pat.is_empty() || !seen.insert(pat.to_string()) {
+            continue;
+        }
+        if let Some(rest) = pat.strip_prefix("+.").or_else(|| pat.strip_prefix('.')) {
+            let clean = rest.trim_start_matches('.');
+            if !clean.is_empty() && !suffixes.iter().any(|s| s == clean) {
+                suffixes.push(clean.to_string());
+            }
+        } else if pat.contains('*') || pat.contains('?') {
+            let rx = wildcard_domain_to_regex(pat);
+            if !regexes.iter().any(|r| r == &rx) {
+                regexes.push(rx);
+            }
+        } else if !exact_domains.iter().any(|d| d == pat) {
+            exact_domains.push(pat.to_string());
+        }
+    }
+
+    let mut skip_sub_rules: Vec<Value> = vec![json!({ "port": [5223] })];
+    if !exact_domains.is_empty() {
+        skip_sub_rules.push(json!({ "domain": exact_domains }));
+    }
+    if !suffixes.is_empty() {
+        skip_sub_rules.push(json!({ "domain_suffix": suffixes }));
+    }
+    if !regexes.is_empty() {
+        skip_sub_rules.push(json!({ "domain_regex": regexes }));
+    }
+
+    json!({
+        "type": "logical",
+        "mode": "or",
+        "invert": true,
+        "rules": skip_sub_rules,
+        "action": "sniff",
+        "sniffer": sniffers,
+        "timeout": "300ms"
+    })
+}
+
+fn build_singbox_dns_server(
+    tag: &str,
+    raw_addr: &str,
+    detour: Option<&str>,
+    disable_ipv6: bool,
+) -> Value {
     let trimmed = raw_addr.trim().split('#').next().unwrap_or("").trim();
     if trimmed.is_empty()
         || trimmed.eq_ignore_ascii_case("local")
@@ -2018,7 +2259,7 @@ fn build_singbox_dns_server(tag: &str, raw_addr: &str, detour: Option<&str>) -> 
     }
 
     if server.parse::<IpAddr>().is_err() {
-        obj["domain_resolver"] = json!("local-dns");
+        obj["domain_resolver"] = build_domain_resolver_value("local-dns", disable_ipv6);
     }
 
     if let Some(d) = detour
@@ -2103,6 +2344,7 @@ fn compile_singbox_target(
     tag: String,
     detour: Option<String>,
     domain_resolver: Option<&str>,
+    disable_ipv6: bool,
 ) -> Result<SingBoxTarget> {
     if let ProtocolConfig::WireGuard(cfg) = &node.protocol {
         let addresses: Vec<String> = if cfg.local_addresses.is_empty() {
@@ -2139,7 +2381,7 @@ fn compile_singbox_target(
             ep["detour"] = json!(detour_tag);
         }
         if let Some(dr) = domain_resolver {
-            ep["domain_resolver"] = json!(dr);
+            ep["domain_resolver"] = build_domain_resolver_value(dr, disable_ipv6);
         }
         return Ok(SingBoxTarget::Endpoint(ep));
     }
@@ -2254,7 +2496,7 @@ fn compile_singbox_target(
                     o["plugin_opts"] = json!(opts);
                 }
             }
-            if node.dial_opts.udp_over_tcp && !node.dial_opts.mux_enabled {
+            if node.dial_opts.udp && node.dial_opts.udp_over_tcp && !node.dial_opts.mux_enabled {
                 o["udp_over_tcp"] = json!(true);
             }
             o
@@ -2299,7 +2541,7 @@ fn compile_singbox_target(
             {
                 o["password"] = json!(p);
             }
-            if node.dial_opts.udp_over_tcp {
+            if node.dial_opts.udp && node.dial_opts.udp_over_tcp {
                 o["udp_over_tcp"] = json!(true);
             }
             o
@@ -2420,6 +2662,22 @@ fn compile_singbox_target(
         }
     };
 
+    if !node.dial_opts.udp
+        && matches!(
+            &node.protocol,
+            ProtocolConfig::Vless(_)
+                | ProtocolConfig::Vmess(_)
+                | ProtocolConfig::Trojan(_)
+                | ProtocolConfig::Shadowsocks(_)
+                | ProtocolConfig::Socks5(_)
+                | ProtocolConfig::Hysteria2(_)
+                | ProtocolConfig::TuicV5(_)
+                | ProtocolConfig::Hysteria(_)
+        )
+    {
+        obj["network"] = json!("tcp");
+    }
+
     obj["tcp_keep_alive"] = json!("2m");
     obj["tcp_keep_alive_interval"] = json!("30s");
 
@@ -2454,7 +2712,7 @@ fn compile_singbox_target(
         obj["detour"] = json!(detour_tag);
     }
     if let Some(dr) = domain_resolver {
-        obj["domain_resolver"] = json!(dr);
+        obj["domain_resolver"] = build_domain_resolver_value(dr, disable_ipv6);
     }
     Ok(SingBoxTarget::Outbound(obj))
 }

@@ -7,7 +7,7 @@ use std::collections::{HashMap, HashSet};
 
 use coreflow_ir::{
     ChainId, CompatDiagnostic, ConfigBundle, CoreKind, GroupId, NodeId, OutboundTarget, ProxyGroup,
-    RoutingMode, TrafficRule, UnifiedIrBundle,
+    RoutingMode, TrafficRule, TrafficRuleKind, UnifiedIrBundle,
 };
 use serde::{Deserialize, Serialize};
 
@@ -59,6 +59,10 @@ pub struct CompileOptions {
     /// when userspace `WinDivert` TUN is active with `tun_enabled == false`.
     #[serde(default)]
     pub local_dns_listen_port: Option<u16>,
+    /// Disables IPv6 TUN addresses/routes, Fake-IPv6 allocation, and AAAA/HTTPS(SVCB) DNS
+    /// resolution when the host lacks usable global IPv6 connectivity.
+    #[serde(default)]
+    pub disable_ipv6: bool,
 }
 
 fn default_dynamic_port_base() -> u16 {
@@ -79,6 +83,7 @@ impl Default for CompileOptions {
             mihomo_smart_supported: false,
             reuse_dynamic_inbounds: Vec::new(),
             local_dns_listen_port: None,
+            disable_ipv6: false,
         }
     }
 }
@@ -632,6 +637,34 @@ pub(crate) fn is_traffic_rule_active_for_default_sub(
     match (active_default_sub, rule.source_sub_id) {
         (Some(active_sid), Some(rule_sid)) => active_sid == rule_sid,
         _ => true,
+    }
+}
+
+/// Detects catch-all wildcard `TrafficRule`s (such as `DOMAIN-KEYWORD,.`, `DOMAIN-SUFFIX,.`,
+/// `DOMAIN-WILDCARD,*`, `DOMAIN-REGEX,.*`, or `IP-CIDR,0.0.0.0/0`) so `bypass_cn` (`geosite-cn` /
+/// `geoip-cn` -> `direct`) and `block_ads` can be emitted BEFORE them instead of being shadowed.
+pub(crate) fn is_catch_all_traffic_rule(rule: &TrafficRule) -> bool {
+    let p = rule.payload.trim();
+    match rule.kind {
+        TrafficRuleKind::DomainKeyword => p == ".",
+        TrafficRuleKind::DomainSuffix => matches!(p, "." | "*" | "*." | "+."),
+        TrafficRuleKind::DomainWildcard => matches!(p, "*" | "*.*" | "+.*" | "."),
+        TrafficRuleKind::DomainRegex => matches!(
+            p,
+            ".*" | "^.*$"
+                | ".+"
+                | "^.+$"
+                | "^.*"
+                | ".*$"
+                | "^.+"
+                | ".+$"
+                | ".*\\..*"
+                | "^.*\\..*$"
+                | ".+\\..+"
+                | "^.+\\..+$"
+        ),
+        TrafficRuleKind::IpCidr if !rule.source_match => matches!(p, "0.0.0.0/0" | "::/0"),
+        _ => false,
     }
 }
 
