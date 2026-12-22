@@ -2571,3 +2571,129 @@ fn test_wave1_storage_dialer_scrub_sub_chains_provider_collision_and_disabled_su
         .is_client_only()
     );
 }
+
+#[test]
+fn test_node_dial_options_udp_toggle_clash_singbox_uri_storage_and_wechat_defaults() {
+    // 1. Default `NodeDialOptions::udp` is `true` and omitted in public JSON when default
+    let default_opts = NodeDialOptions::default();
+    assert!(
+        default_opts.udp,
+        "NodeDialOptions::udp must default to true"
+    );
+    let vless_default = parse_share_link(
+        "vless://11111111-2222-3333-4444-555555555555@vless.example.com:443?security=tls&sni=vless.example.com#VLESS-Default",
+    )
+    .unwrap();
+    assert!(vless_default.dial_opts.udp);
+    let default_json = serde_json::to_string(&vless_default).unwrap();
+    assert!(
+        !default_json.contains("\"dial_opts\""),
+        "default dial_opts (udp=true) must stay skipped in serialized JSON"
+    );
+
+    // 2. Essential WeChat / QQ / Apple Push domains in `DnsConfig::default()` and `SnifferConfig::default()`
+    let dns_default = DnsConfig::default();
+    for dom in ESSENTIAL_DOMESTIC_FAKE_IP_FILTER {
+        assert!(
+            dns_default.fake_ip_filter.iter().any(|d| d == dom),
+            "DnsConfig::default().fake_ip_filter missing {dom}"
+        );
+    }
+    let sniffer_default = SnifferConfig::default();
+    for dom in ESSENTIAL_SNIFF_SKIP_DOMAINS {
+        assert!(
+            sniffer_default.skip_domains.iter().any(|d| d == dom),
+            "SnifferConfig::default().skip_domains missing {dom}"
+        );
+    }
+
+    // 3. Clash YAML `udp: false` / `udp: true` / omitted + Sub-Store deduplication preservation
+    let clash_yaml = r#"
+proxies:
+  - { name: "SS-TCP-Only", type: ss, server: edge.ikuuu.example, port: 8388, cipher: aes-256-gcm, password: pw, udp: false }
+  - { name: "SS-UDP-Enabled", type: ss, server: edge.ikuuu.example, port: 8388, cipher: aes-256-gcm, password: pw, udp: true }
+  - { name: "Trojan-Default-UDP", type: trojan, server: tr.ikuuu.example, port: 443, password: pw, skip-cert-verify: true }
+proxy-groups:
+  - { name: "Proxy", type: select, proxies: ["SS-TCP-Only", "SS-UDP-Enabled", "Trojan-Default-UDP"] }
+rules:
+  - GEOIP,CN,DIRECT
+  - DOMAIN-KEYWORD,.,Proxy
+  - MATCH,Proxy
+"#;
+    let pipe = SubStorePipeline {
+        enabled: true,
+        deduplicate: true,
+        ..Default::default()
+    };
+    let parsed = parse_subscription_full(clash_yaml, "IkuuuTest", Some(&pipe)).unwrap();
+    assert_eq!(
+        parsed.nodes.len(),
+        3,
+        "Sub-Store dedup must keep both udp:false and udp:true nodes on identical endpoint"
+    );
+    let tcp_only = parsed
+        .nodes
+        .iter()
+        .find(|n| n.name == "SS-TCP-Only")
+        .unwrap();
+    let udp_on = parsed
+        .nodes
+        .iter()
+        .find(|n| n.name == "SS-UDP-Enabled")
+        .unwrap();
+    let tr_def = parsed
+        .nodes
+        .iter()
+        .find(|n| n.name == "Trojan-Default-UDP")
+        .unwrap();
+    assert!(!tcp_only.dial_opts.udp);
+    assert!(udp_on.dial_opts.udp);
+    assert!(tr_def.dial_opts.udp);
+
+    // 4. sing-box JSON `"network": "tcp"` and `["tcp"]` import into `dial_opts.udp = false`
+    let sb_json = r#"{
+      "outbounds": [
+        { "type": "shadowsocks", "tag": "SB-TCP-Str", "server": "1.1.1.1", "server_port": 8388, "method": "aes-256-gcm", "password": "pw", "network": "tcp" },
+        { "type": "vless", "tag": "SB-TCP-Arr", "server": "2.2.2.2", "server_port": 443, "uuid": "11111111-2222-3333-4444-555555555555", "network": ["tcp"] },
+        { "type": "vless", "tag": "SB-Dual", "server": "3.3.3.3", "server_port": 443, "uuid": "11111111-2222-3333-4444-555555555555" }
+      ]
+    }"#;
+    let sb_nodes = parse_subscription_payload(sb_json, "SBImport").unwrap();
+    assert_eq!(sb_nodes.len(), 3);
+    assert!(!sb_nodes[0].dial_opts.udp);
+    assert!(!sb_nodes[1].dial_opts.udp);
+    assert!(sb_nodes[2].dial_opts.udp);
+
+    // 5. URI share-link + SQLite storage round-trip for `udp = false` (and clean URI when `udp = true`)
+    let clean_uri = to_share_link(&vless_default).unwrap();
+    assert!(!clean_uri.contains("udp="));
+
+    let mut ss_no_udp = tcp_only.clone();
+    ss_no_udp.dial_opts.udp = false;
+    let ss_uri = to_share_link(&ss_no_udp).unwrap();
+    assert!(ss_uri.contains("udp=0"));
+    let ss_reparsed = parse_share_link(&ss_uri).unwrap();
+    assert!(!ss_reparsed.dial_opts.udp);
+
+    let mut vm_cfg = VmessConfig::default();
+    vm_cfg.uuid = "11111111-2222-3333-4444-555555555555".to_string();
+    let mut vmess_no_udp = StandaloneNode::new(
+        "VMess-TCP-Only",
+        "vm.example.com",
+        443,
+        ProtocolConfig::Vmess(vm_cfg),
+    );
+    vmess_no_udp.dial_opts.udp = false;
+    let vmess_uri = to_share_link(&vmess_no_udp).unwrap();
+    let vmess_reparsed = parse_share_link(&vmess_uri).unwrap();
+    assert!(!vmess_reparsed.dial_opts.udp);
+
+    let tmp = tempdir().unwrap();
+    let provider = InMemoryKeyProvider::random();
+    let vault = SecretVault::from_provider(&provider).unwrap();
+    let store = CoreFlowStore::open_with_vault(tmp.path().join("udp.db"), vault).unwrap();
+    store.upsert_node(&ss_no_udp).unwrap();
+    let loaded = store.list_nodes().unwrap();
+    assert_eq!(loaded.len(), 1);
+    assert!(!loaded[0].dial_opts.udp);
+}

@@ -504,6 +504,9 @@ pub fn to_share_link(node: &StandaloneNode) -> Result<String> {
                     doc["spx"] = serde_json::json!(spx);
                 }
             }
+            if !node.dial_opts.udp {
+                doc["udp"] = serde_json::json!(false);
+            }
             if node.dial_opts.tfo {
                 doc["tfo"] = serde_json::json!(true);
             }
@@ -1623,6 +1626,21 @@ fn parse_vmess(raw: &str) -> Result<StandaloneNode> {
             transport,
         }),
     );
+    if let Some(udp_val) = v.get("udp") {
+        match udp_val {
+            serde_json::Value::Bool(b) => node.dial_opts.udp = *b,
+            serde_json::Value::Number(n) => node.dial_opts.udp = n.as_u64() != Some(0),
+            serde_json::Value::String(s) => {
+                let t = s.trim().to_ascii_lowercase();
+                if matches!(t.as_str(), "0" | "false" | "no" | "off") {
+                    node.dial_opts.udp = false;
+                } else if matches!(t.as_str(), "1" | "true" | "yes" | "on") {
+                    node.dial_opts.udp = true;
+                }
+            }
+            _ => {}
+        }
+    }
     node.dial_opts.tfo = json_bool(&v, "tfo");
     node.dial_opts.udp_over_tcp = json_bool(&v, "uot");
     node.dial_opts.mux_enabled = json_bool(&v, "mux");
@@ -1843,6 +1861,9 @@ fn push_common_tls_params(tls: &TlsSettings, params: &mut Vec<(String, String)>)
 }
 
 fn push_dial_opt_params(opts: &NodeDialOptions, params: &mut Vec<(String, String)>) {
+    if !opts.udp {
+        params.push(("udp".to_string(), "0".to_string()));
+    }
     if opts.tfo {
         params.push(("tfo".to_string(), "1".to_string()));
     }
@@ -1881,6 +1902,14 @@ fn push_dial_opt_params(opts: &NodeDialOptions, params: &mut Vec<(String, String
 }
 
 fn apply_dial_opt_params(q: &HashMap<String, String>, opts: &mut NodeDialOptions) {
+    if let Some(u) = q.get("udp") {
+        let v = u.trim().to_ascii_lowercase();
+        if matches!(v.as_str(), "0" | "false" | "no" | "off") {
+            opts.udp = false;
+        } else if matches!(v.as_str(), "1" | "true" | "yes" | "on") {
+            opts.udp = true;
+        }
+    }
     if is_truthy(
         q.get("tfo")
             .or_else(|| q.get("fast-open"))

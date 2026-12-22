@@ -3,7 +3,7 @@ use serde::{Deserialize, Serialize};
 use uuid::Uuid;
 use zeroize::Zeroize;
 
-use crate::model::is_false;
+use crate::model::{default_true, is_false, is_true};
 
 pub type NodeId = Uuid;
 
@@ -885,9 +885,12 @@ impl Drop for MieruConfig {
     }
 }
 
-/// Optional dialer-level enhancements (smux/yamux/h2mux multiplexing, ECH, mTLS, TCP Fast Open).
-#[derive(Clone, PartialEq, Eq, Serialize, Deserialize, Default)]
+/// Optional dialer-level enhancements (UDP relay toggle, smux/yamux/h2mux multiplexing, ECH, mTLS, TCP Fast Open).
+#[derive(Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct NodeDialOptions {
+    /// Enables UDP relay on this node (`true` by default; `false` restricts the node to TCP-only).
+    #[serde(default = "default_true", skip_serializing_if = "is_true")]
+    pub udp: bool,
     #[serde(default, skip_serializing_if = "is_false")]
     pub mux_enabled: bool,
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -911,9 +914,28 @@ pub struct NodeDialOptions {
     pub dialer: Option<crate::OutboundTarget>,
 }
 
+impl Default for NodeDialOptions {
+    fn default() -> Self {
+        Self {
+            udp: true,
+            mux_enabled: false,
+            mux_protocol: None,
+            mux_max_streams: None,
+            ech_enabled: false,
+            ech_config: None,
+            mtls_cert_pem: None,
+            mtls_key_pem: None,
+            tfo: false,
+            udp_over_tcp: false,
+            dialer: None,
+        }
+    }
+}
+
 impl std::fmt::Debug for NodeDialOptions {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         f.debug_struct("NodeDialOptions")
+            .field("udp", &self.udp)
             .field("mux_enabled", &self.mux_enabled)
             .field("mux_protocol", &self.mux_protocol)
             .field("mux_max_streams", &self.mux_max_streams)

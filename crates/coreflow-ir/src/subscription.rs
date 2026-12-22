@@ -1856,6 +1856,9 @@ fn parse_clash_proxy_item(item: &serde_yaml::Value) -> Result<StandaloneNode> {
     };
 
     let mut node = StandaloneNode::new(name, server, port, protocol);
+    if let Some(udp) = yaml_bool(item, "udp") {
+        node.dial_opts.udp = udp;
+    }
     if let Some(smux) = item.get("smux")
         && yaml_bool(smux, "enabled").unwrap_or(false)
     {
@@ -2534,6 +2537,21 @@ fn parse_singbox_item(item: &serde_json::Value) -> Result<StandaloneNode> {
     };
 
     let mut node = StandaloneNode::new(name, server, port, protocol);
+    if let Some(net) = item.get("network") {
+        let tcp_only = net
+            .as_str()
+            .is_some_and(|s| s.trim().eq_ignore_ascii_case("tcp"))
+            || net.as_array().is_some_and(|arr| {
+                !arr.is_empty()
+                    && arr.iter().all(|v| {
+                        v.as_str()
+                            .is_some_and(|s| s.trim().eq_ignore_ascii_case("tcp"))
+                    })
+            });
+        if tcp_only {
+            node.dial_opts.udp = false;
+        }
+    }
     if let Some(mux) = item.get("multiplex")
         && mux
             .get("enabled")

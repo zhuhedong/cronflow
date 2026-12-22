@@ -149,11 +149,30 @@ pub struct SnifferConfig {
     pub skip_domains: Vec<String>,
 }
 
+/// Essential WeChat / QQ / Apple Push domains that must bypass Fake-IP allocation and resolve
+/// via domestic DNS when `bypass_cn` is enabled (even for pre-existing saved `DnsConfig`s).
+pub const ESSENTIAL_DOMESTIC_FAKE_IP_FILTER: &[&str] = &[
+    "+.weixin.qq.com",
+    "+.wechat.com",
+    "+.qq.com",
+    "+.qpic.cn",
+    "+.qlogo.cn",
+    "+.servicewechat.com",
+    "+.wxqcloud.qq.com.cn",
+    "+.tenpay.com",
+    "+.push.apple.com",
+];
+
+/// Essential domains that must always skip 300ms TCP sniffing (WeChat MMTLS & Apple Push).
+pub const ESSENTIAL_SNIFF_SKIP_DOMAINS: &[&str] =
+    &["+.push.apple.com", "+.wechat.com", "+.weixin.qq.com"];
+
 fn default_sniff_skip_domains() -> Vec<String> {
     vec![
         "Mijia Cloud".to_string(),
         "+.push.apple.com".to_string(),
         "+.wechat.com".to_string(),
+        "+.weixin.qq.com".to_string(),
     ]
 }
 
@@ -207,7 +226,16 @@ impl Default for DnsConfig {
                 "mesu.apple.com".to_string(),
                 "swscan.apple.com".to_string(),
                 "*.push.apple.com".to_string(),
+                "+.push.apple.com".to_string(),
                 "captive.apple.com".to_string(),
+                "+.weixin.qq.com".to_string(),
+                "+.wechat.com".to_string(),
+                "+.qq.com".to_string(),
+                "+.qpic.cn".to_string(),
+                "+.qlogo.cn".to_string(),
+                "+.servicewechat.com".to_string(),
+                "+.wxqcloud.qq.com.cn".to_string(),
+                "+.tenpay.com".to_string(),
             ],
             nameserver_policy: default_nameserver_policy(),
         }
