@@ -159,7 +159,8 @@ pub struct NodeEditorState {
     pub mieru_multiplexing_input: Entity<InputState>,
     pub mieru_port_range_input: Entity<InputState>,
 
-    // Dialer-level enhancements (Mux / TFO / UoT / Upstream Dialer)
+    // Dialer-level enhancements (UDP / Mux / TFO / UoT / Upstream Dialer)
+    pub dial_udp: bool,
     pub dial_mux_enabled: bool,
     pub dial_tfo: bool,
     pub dial_udp_over_tcp: bool,
@@ -315,6 +316,7 @@ impl NodeEditorState {
                 window,
                 cx,
             ),
+            dial_udp: true,
             dial_mux_enabled: false,
             dial_tfo: false,
             dial_udp_over_tcp: false,
@@ -360,6 +362,7 @@ impl NodeEditorState {
         st.port_input = make_input(node.port.to_string(), "端口", window, cx);
         st.tags_input = make_input(node.tags.join(", "), "标签", window, cx);
         st.notes_input = make_input(&node.notes, "备注", window, cx);
+        st.dial_udp = node.dial_opts.udp;
         st.dial_mux_enabled = node.dial_opts.mux_enabled;
         st.dial_tfo = node.dial_opts.tfo;
         st.dial_udp_over_tcp = node.dial_opts.udp_over_tcp;
@@ -1137,11 +1140,14 @@ impl NodeEditorState {
             reality_handshake_dest,
         };
 
-        let mut dial_opts = existing.map(|o| o.dial_opts.clone()).unwrap_or_default();
-        dial_opts.mux_enabled = self.dial_mux_enabled;
-        dial_opts.tfo = self.dial_tfo;
-        dial_opts.udp_over_tcp = self.dial_udp_over_tcp;
-        dial_opts.dialer = self.dial_upstream.clone();
+        let dial_opts = merge_editor_dial_opts(
+            existing.map(|o| &o.dial_opts),
+            self.dial_udp,
+            self.dial_mux_enabled,
+            self.dial_tfo,
+            self.dial_udp_over_tcp,
+            self.dial_upstream.clone(),
+        );
 
         let now = Utc::now();
         let node = match existing {
@@ -1963,6 +1969,21 @@ pub fn render_node_editor_drawer(
                 .items_center()
                 .gap_4()
                 .child(
+                    Switch::new("ed-dial-udp")
+                        .checked(editor.dial_udp)
+                        .label(tr(
+                            lang,
+                            "启用 UDP 转发 (QUIC / 语音)",
+                            "Enable UDP Relay (QUIC / Voice)",
+                        ))
+                        .on_click(cx.listener(|this, _, _, cx| {
+                            if let Some(ed) = &mut this.node_editor {
+                                ed.dial_udp = !ed.dial_udp;
+                                cx.notify();
+                            }
+                        })),
+                )
+                .child(
                     Switch::new("ed-dial-mux")
                         .checked(editor.dial_mux_enabled)
                         .label("多路复用 (smux / h2mux)")
@@ -2737,4 +2758,21 @@ fn parse_opt_u32(state: &Entity<InputState>, field: &str, cx: &App) -> Result<Op
             .map(Some)
             .map_err(|_| format!("{field} 必须为正整数"))
     }
+}
+
+pub(crate) fn merge_editor_dial_opts(
+    existing: Option<&coreflow_ir::NodeDialOptions>,
+    dial_udp: bool,
+    dial_mux_enabled: bool,
+    dial_tfo: bool,
+    dial_udp_over_tcp: bool,
+    dial_upstream: Option<OutboundTarget>,
+) -> coreflow_ir::NodeDialOptions {
+    let mut dial_opts = existing.cloned().unwrap_or_default();
+    dial_opts.udp = dial_udp;
+    dial_opts.mux_enabled = dial_mux_enabled;
+    dial_opts.tfo = dial_tfo;
+    dial_opts.udp_over_tcp = dial_udp_over_tcp;
+    dial_opts.dialer = dial_upstream;
+    dial_opts
 }

@@ -351,6 +351,31 @@ pub fn discover_offline_ruleset_paths(providers: &[RuleProvider]) -> HashMap<Str
     map
 }
 
+/// Builds offline `CompileOptions` for GUI configuration previews, matching the daemon's
+/// physical interface and host IPv6 capability detection (`disable_ipv6`).
+pub fn build_offline_preview_compile_options(
+    bundle: &UnifiedIrBundle,
+    target_core: CoreKind,
+) -> coreflow_adapter::CompileOptions {
+    let local_ruleset_paths = discover_offline_ruleset_paths(&bundle.rule_providers);
+    let tun_enabled = bundle.runtime.tun_enabled;
+    let engine_mode = bundle.runtime.engine_mode;
+    let use_dynamic = target_core == CoreKind::Xray
+        || (tun_enabled
+            && ((engine_mode == EngineMode::UtunSplit && target_core == CoreKind::Xray)
+                || engine_mode == EngineMode::WinDivert))
+        || engine_mode == EngineMode::NeAppProxy;
+    let primary_iface = coreflow_divert::macos::detect_network_environment().primary_interface;
+    let disable_ipv6 = !coreflow_divert::host_has_usable_ipv6(primary_iface.as_deref());
+    coreflow_adapter::CompileOptions {
+        outbound_interface: primary_iface,
+        local_ruleset_paths,
+        use_dynamic_inbound_mapping: use_dynamic,
+        disable_ipv6,
+        ..coreflow_adapter::CompileOptions::default()
+    }
+}
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum DaemonEndpointKind {
     Privileged,
@@ -1259,20 +1284,7 @@ async fn handle_offline_command(cmd: GuiCommand, msg_tx: &flume::Sender<BridgeMe
             target_core,
         } => {
             let res = tokio::task::spawn_blocking(move || {
-                let local_ruleset_paths = discover_offline_ruleset_paths(&bundle.rule_providers);
-                let tun_enabled = bundle.runtime.tun_enabled;
-                let engine_mode = bundle.runtime.engine_mode;
-                let use_dynamic = target_core == CoreKind::Xray
-                    || (tun_enabled
-                        && ((engine_mode == EngineMode::UtunSplit
-                            && target_core == CoreKind::Xray)
-                            || engine_mode == EngineMode::WinDivert))
-                    || engine_mode == EngineMode::NeAppProxy;
-                let opts = coreflow_adapter::CompileOptions {
-                    local_ruleset_paths,
-                    use_dynamic_inbound_mapping: use_dynamic,
-                    ..coreflow_adapter::CompileOptions::default()
-                };
+                let opts = build_offline_preview_compile_options(&bundle, target_core);
                 coreflow_adapter::compile_bundle(&bundle, target_core, &opts)
             })
             .await;
@@ -2673,5 +2685,16 @@ mod tests {
             r"\Device\HarddiskVolume3\Users\alice\Program Files\CoreFlow\coreflow-service.exe",
             &pfs
         ));
+    }
+
+    #[test]
+    fn test_build_offline_preview_compile_options_wires_disable_ipv6() {
+        let mut bundle = UnifiedIrBundle::default();
+        bundle.runtime.engine_mode = EngineMode::UtunSplit;
+        bundle.runtime.tun_enabled = true;
+        let opts = build_offline_preview_compile_options(&bundle, CoreKind::SingBox);
+        let expected_disable =
+            !coreflow_divert::host_has_usable_ipv6(opts.outbound_interface.as_deref());
+        assert_eq!(opts.disable_ipv6, expected_disable);
     }
 }

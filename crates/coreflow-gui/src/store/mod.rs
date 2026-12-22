@@ -4965,9 +4965,27 @@ socks5://homeuser:homepass@us-home.example.com:1080#美国-住宅家宽-落地�
 
 fn is_catch_all_traffic_rule(r: &TrafficRule) -> bool {
     let p = r.payload.trim();
-    (r.kind == TrafficRuleKind::DomainRegex && (p == ".*" || p == "^.*$"))
-        || (r.kind == TrafficRuleKind::DomainWildcard && p == "*")
-        || (r.kind == TrafficRuleKind::IpCidr && (p == "0.0.0.0/0" || p == "::/0"))
+    match r.kind {
+        TrafficRuleKind::DomainKeyword => p == ".",
+        TrafficRuleKind::DomainSuffix => matches!(p, "." | "*" | "*." | "+."),
+        TrafficRuleKind::DomainWildcard => matches!(p, "*" | "*.*" | "+.*" | "."),
+        TrafficRuleKind::DomainRegex => matches!(
+            p,
+            ".*" | "^.*$"
+                | ".+"
+                | "^.+$"
+                | "^.*"
+                | ".*$"
+                | "^.+"
+                | ".+$"
+                | ".*\\..*"
+                | "^.*\\..*$"
+                | ".+\\..+"
+                | "^.+\\..+$"
+        ),
+        TrafficRuleKind::IpCidr if !r.source_match => matches!(p, "0.0.0.0/0" | "::/0"),
+        _ => false,
+    }
 }
 
 pub fn mask_sensitive_config_preview(raw: &str) -> String {
@@ -5963,5 +5981,82 @@ rules:
             .unwrap();
         assert_eq!(r1.priority, 510);
         assert_eq!(r2.priority, 520);
+    }
+
+    #[test]
+    fn node_dial_opts_udp_is_preserved_across_clash_import_editor_merge_and_sqlite_save() {
+        let (mut store, _cmd_rx) = make_test_store();
+
+        let clash_yaml = r#"
+proxies:
+  - { name: "TCP-Only 节点", type: ss, server: tcp.example.com, port: 8388, cipher: aes-256-gcm, password: pw1, udp: false }
+  - { name: "UDP 双通节点", type: ss, server: udp.example.com, port: 8388, cipher: aes-256-gcm, password: pw2, udp: true }
+"#;
+        assert!(store.import_links(clash_yaml));
+        assert_eq!(store.bundle.nodes.len(), 2);
+
+        let tcp_only = store
+            .bundle
+            .nodes
+            .iter()
+            .find(|n| n.name == "TCP-Only 节点")
+            .unwrap()
+            .clone();
+        let udp_ok = store
+            .bundle
+            .nodes
+            .iter()
+            .find(|n| n.name == "UDP 双通节点")
+            .unwrap()
+            .clone();
+        assert!(!tcp_only.dial_opts.udp);
+        assert!(udp_ok.dial_opts.udp);
+
+        // Editing name/port/TFO in NodeEditor while keeping `dial_udp = tcp_only.dial_opts.udp` (`false`)
+        // MUST preserve `udp: false` in RAM, SQLite, and share-link export!
+        let mut edited = tcp_only.clone();
+        edited.name = "TCP-Only 已编辑".to_string();
+        edited.port = 9443;
+        edited.dial_opts = crate::views::node_editor::merge_editor_dial_opts(
+            Some(&tcp_only.dial_opts),
+            tcp_only.dial_opts.udp,
+            false,
+            true,
+            false,
+            None,
+        );
+        assert!(store.upsert_node_direct(edited));
+
+        let in_ram = store
+            .bundle
+            .nodes
+            .iter()
+            .find(|n| n.id == tcp_only.id)
+            .unwrap();
+        assert!(!in_ram.dial_opts.udp);
+        assert!(in_ram.dial_opts.tfo);
+
+        let loaded = store.db.as_ref().unwrap().load_bundle().unwrap();
+        let in_db = loaded.nodes.iter().find(|n| n.id == tcp_only.id).unwrap();
+        assert!(!in_db.dial_opts.udp);
+        assert!(in_db.dial_opts.tfo);
+
+        let share_uri = store.export_node_share_link(tcp_only.id).unwrap();
+        assert!(share_uri.contains("udp=0"));
+
+        // Toggling `dial_udp` ON (`true`) in NodeEditor and saving updates both RAM and SQLite!
+        let mut reenabled = in_db.clone();
+        reenabled.dial_opts = crate::views::node_editor::merge_editor_dial_opts(
+            Some(&in_db.dial_opts),
+            true,
+            in_db.dial_opts.mux_enabled,
+            in_db.dial_opts.tfo,
+            in_db.dial_opts.udp_over_tcp,
+            in_db.dial_opts.dialer.clone(),
+        );
+        assert!(store.upsert_node_direct(reenabled));
+        let loaded2 = store.db.as_ref().unwrap().load_bundle().unwrap();
+        let in_db2 = loaded2.nodes.iter().find(|n| n.id == tcp_only.id).unwrap();
+        assert!(in_db2.dial_opts.udp);
     }
 }
