@@ -19,6 +19,7 @@ jobs:
     name: macOS (${{ matrix.label }})
     strategy:
       fail-fast: false
+      max-parallel: 1
       matrix:
         include:
           - label: arm64
