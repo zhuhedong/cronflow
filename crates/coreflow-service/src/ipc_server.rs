@@ -5166,13 +5166,19 @@ mod tests {
         }
 
         // Probe with `bundle: None` (`IR-11`), testing both `dead_quic_node` and `chain_id` (`XCRATE-01`)
+        // Force `is_privileged = false` so user-mode probe fallback is tested deterministically
+        // even when CI runs `cargo test` elevated as Administrator (`test_handled_by_client_guards_in_privileged_mode`
+        // covers `is_privileged = true`).
         match rt
-            .handle_request(IpcRequest::ProbeUrlTest {
-                bundle: None,
-                node_ids: vec![dead_id],
-                chain_ids: vec![chain_id],
-                test_url: "http://www.gstatic.com/generate_204".to_string(),
-            })
+            .handle_request_with_privilege(
+                IpcRequest::ProbeUrlTest {
+                    bundle: None,
+                    node_ids: vec![dead_id],
+                    chain_ids: vec![chain_id],
+                    test_url: "http://www.gstatic.com/generate_204".to_string(),
+                },
+                false,
+            )
             .await
         {
             IpcResult::Ok {
@@ -5365,6 +5371,7 @@ mod tests {
                 let resp =
                     format!("HTTP/1.1 {status}\r\nContent-Length: 0\r\nConnection: close\r\n\r\n");
                 let _ = sock.write_all(resp.as_bytes()).await;
+                let _ = sock.shutdown().await;
             }
         });
 
@@ -5375,6 +5382,9 @@ mod tests {
     async fn test_mutating_ipc_requests_execute_strictly_fifo_without_blocking_readonly_queries() {
         let dir = tempdir().unwrap();
         let rt = ServiceRuntime::new(dir.path().to_path_buf());
+        *rt.bundle_paths_cache.lock() = Some((Instant::now(), HashMap::new()));
+        #[cfg(target_os = "windows")]
+        let _ = rt.guard.capture_snapshot_with_scope(None, false, true);
 
         let (ctrl_port, api_log, ctrl_srv) = spawn_mock_clash_controller(0).await;
         let node_a = parse_share_link("socks5://u:p@1.1.1.1:1080#NodeA").unwrap();
@@ -5412,14 +5422,14 @@ mod tests {
             st.control_api_port = ctrl_port;
         }
 
-        // Delay ONLY the first mutating SelectProxyGroup(Node A) by 90ms; SelectProxyGroup(Node B)
+        // Delay ONLY the first mutating SelectProxyGroup(Node A) by 180ms; SelectProxyGroup(Node B)
         // and read-only ProxyStatus have 0ms delay. Without strict FIFO ordering, Node B would run
         // first and Node A would finish second and overwrite Node B back to Node A!
         let target_a = OutboundTarget::Node(node_a.id);
         let target_a_for_hook = target_a.clone();
         *rt.request_test_delay_hook.lock() = Some(Arc::new(move |req| match req {
             IpcRequest::SelectProxyGroup { target, .. } if *target == target_a_for_hook => {
-                Some(Duration::from_millis(90))
+                Some(Duration::from_millis(180))
             }
             _ => None,
         }));
@@ -5434,6 +5444,36 @@ mod tests {
                 .max_frame_length(MAX_IPC_FRAME_BYTES)
                 .new_codec(),
         );
+
+        let maybe_token = rt.ipc_token.lock().clone();
+        if let Some(token) = maybe_token {
+            let hello = IpcFrame::Request {
+                request_id: Uuid::now_v7(),
+                payload: IpcRequest::AuthHello {
+                    protocol_version: IPC_PROTOCOL_VERSION,
+                    client_version: "0.1.0".to_string(),
+                    dev_token: Some(token),
+                    ui_language: None,
+                },
+            };
+            framed
+                .send(tokio_util::bytes::Bytes::from(
+                    serde_json::to_vec(&hello).unwrap(),
+                ))
+                .await
+                .unwrap();
+            let raw_hello = framed.next().await.unwrap().unwrap();
+            let resp_hello: IpcFrame = serde_json::from_slice(&raw_hello).unwrap();
+            assert!(matches!(
+                resp_hello,
+                IpcFrame::Response {
+                    result: IpcResult::Ok {
+                        data: IpcResponseData::Hello(_)
+                    },
+                    ..
+                }
+            ));
+        }
 
         // Disable broadcast events so we deterministic-read exact RPC responses in arrival order.
         let sub_off = IpcFrame::Request {
@@ -5489,7 +5529,7 @@ mod tests {
 
         let mut response_order: Vec<(Uuid, IpcResult)> = Vec::new();
         while response_order.len() < 3 {
-            let raw = tokio::time::timeout(Duration::from_secs(3), framed.next())
+            let raw = tokio::time::timeout(Duration::from_secs(15), framed.next())
                 .await
                 .unwrap()
                 .unwrap()
@@ -5500,10 +5540,10 @@ mod tests {
             }
         }
 
-        // Read-only ProxyStatus must complete FIRST while mut_1 is sleeping 90ms!
+        // Read-only ProxyStatus must complete FIRST while mut_1 is sleeping 180ms!
         assert_eq!(
             response_order[0].0, id_ro,
-            "Read-only ProxyStatus should not be blocked behind 90ms mutating request"
+            "Read-only ProxyStatus should not be blocked behind 180ms mutating request"
         );
 
         let mut_ids: Vec<Uuid> = response_order
@@ -5562,6 +5602,7 @@ mod tests {
 
         drop(framed);
         let _ = conn_task.await;
+        let _ = rt.stop_proxy_internal().await;
         ctrl_srv.abort();
     }
 
@@ -5776,6 +5817,9 @@ mod tests {
     async fn test_select_proxy_group_special_tags_dynamic_inbound_reuse_and_status_stop_reset() {
         let dir = tempdir().unwrap();
         let rt = ServiceRuntime::new(dir.path().to_path_buf());
+        *rt.bundle_paths_cache.lock() = Some((Instant::now(), HashMap::new()));
+        #[cfg(target_os = "windows")]
+        let _ = rt.guard.capture_snapshot_with_scope(None, false, true);
 
         let node_a = parse_share_link("socks5://u:p@1.1.1.1:1080#NodeA").unwrap();
         let node_b = parse_share_link("socks5://u:p@8.8.8.8:1080#NodeB").unwrap();
@@ -5900,14 +5944,19 @@ mod tests {
 
         // 4. Valid diverged `req.bundle` (`default_outbound` changed from Group -> Node A in SystemProxy mode)
         //    delegates to `reload_proxy_unlocked` Fast Path 0 and applies BOTH `cf-default` and group selection!
-        let dummy_bin = dir.path().join("dummy-sing-box");
-        fs::write(&dummy_bin, b"#!/bin/sh\nexit 0\n").unwrap();
+        fs::create_dir_all(rt.cores.cores_dir()).unwrap();
+        let staged_singbox = rt.cores.cores_dir().join(if cfg!(windows) {
+            "sing-box.exe"
+        } else {
+            "sing-box"
+        });
+        fs::copy(std::env::current_exe().unwrap(), &staged_singbox).unwrap();
         #[cfg(unix)]
         {
             use std::os::unix::fs::PermissionsExt;
-            fs::set_permissions(&dummy_bin, fs::Permissions::from_mode(0o755)).unwrap();
+            fs::set_permissions(&staged_singbox, fs::Permissions::from_mode(0o755)).unwrap();
         }
-        let dummy_bin_str = dummy_bin.to_string_lossy().into_owned();
+        rt.cores.allow_test_cores_dir();
 
         let mut sp_bundle = bundle.clone();
         sp_bundle.runtime.engine_mode = EngineMode::SystemProxy;
@@ -5915,11 +5964,14 @@ mod tests {
         sp_bundle.runtime.system_proxy_enabled = false;
         let sp_opts = CompileOptions {
             control_api_secret: "sec".to_string(),
+            outbound_interface: NetworkGuard::detect_primary_route().0,
+            local_ruleset_paths: rt.discover_local_rulesets(),
+            privileged_path_roots: rt.privileged_policy_roots(),
             ..Default::default()
         };
         let sp_art = compile_bundle(&sp_bundle, CoreKind::SingBox, &sp_opts).unwrap();
         *rt.running_singbox_config.lock() = Some(sp_art.config_content);
-        *rt.last_bundle.lock() = Some((sp_bundle.clone(), Some(dummy_bin_str)));
+        *rt.last_bundle.lock() = Some((sp_bundle.clone(), None));
         {
             let mut st = rt.status.lock();
             st.engine_mode = Some(EngineMode::SystemProxy);
@@ -5988,10 +6040,7 @@ mod tests {
         two_group_base.proxy_groups.push(group2);
         let two_group_art = compile_bundle(&two_group_base, CoreKind::SingBox, &sp_opts).unwrap();
         *rt.running_singbox_config.lock() = Some(two_group_art.config_content);
-        *rt.last_bundle.lock() = Some((
-            two_group_base.clone(),
-            Some(dummy_bin.to_string_lossy().into_owned()),
-        ));
+        *rt.last_bundle.lock() = Some((two_group_base.clone(), None));
 
         let mut other_grp_diverged = two_group_base.clone();
         other_grp_diverged

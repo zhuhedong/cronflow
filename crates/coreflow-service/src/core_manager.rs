@@ -128,6 +128,8 @@ struct CachedBinaryMeta {
 pub struct CoreBinaryManager {
     cores_dir: PathBuf,
     meta_cache: Mutex<HashMap<PathBuf, CachedBinaryMeta>>,
+    #[cfg(test)]
+    allow_test_cores_dir: std::sync::atomic::AtomicBool,
 }
 
 impl CoreBinaryManager {
@@ -148,12 +150,42 @@ impl CoreBinaryManager {
         Self {
             cores_dir,
             meta_cache: Mutex::new(HashMap::new()),
+            #[cfg(test)]
+            allow_test_cores_dir: std::sync::atomic::AtomicBool::new(false),
         }
     }
 
     #[allow(dead_code)]
     pub fn cores_dir(&self) -> &Path {
         &self.cores_dir
+    }
+
+    /// Allows a hermetic `tempdir()` unit test to resolve native binaries staged inside its own
+    /// `self.cores_dir` even when the CI runner executes `cargo test` elevated (where `%TEMP%` and
+    /// `/tmp` are rejected by production `is_trusted_binary_path(..., true)`).
+    #[cfg(test)]
+    pub fn allow_test_cores_dir(&self) {
+        self.allow_test_cores_dir
+            .store(true, std::sync::atomic::Ordering::Relaxed);
+    }
+
+    fn is_trusted_in_search_dir(
+        &self,
+        dir: &Path,
+        candidate: &Path,
+        require_privileged: bool,
+    ) -> bool {
+        #[cfg(test)]
+        if self
+            .allow_test_cores_dir
+            .load(std::sync::atomic::Ordering::Relaxed)
+            && dir == self.cores_dir
+        {
+            return is_trusted_binary_path(candidate, false)
+                && validate_core_executable(candidate).is_ok();
+        }
+        let _ = dir;
+        is_trusted_binary_path(candidate, require_privileged)
     }
 
     /// Returns the SHA-256 digest of `path`, reusing the cached digest when canonical path,
@@ -305,7 +337,7 @@ impl CoreBinaryManager {
             let bin_name = platform_binary_filename(kind);
             for dir in &search_dirs {
                 let candidate = dir.join(&bin_name);
-                if !is_trusted_binary_path(&candidate, require_privileged)
+                if !self.is_trusted_in_search_dir(dir, &candidate, require_privileged)
                     || !self.matches_trusted_digest(&candidate)
                 {
                     continue;
@@ -385,7 +417,7 @@ impl CoreBinaryManager {
         let bin_name = platform_binary_filename(kind);
         for dir in self.candidate_search_dirs() {
             let candidate = dir.join(&bin_name);
-            if is_trusted_binary_path(&candidate, require_privileged)
+            if self.is_trusted_in_search_dir(&dir, &candidate, require_privileged)
                 && self.matches_trusted_digest(&candidate)
             {
                 return Some(candidate);
